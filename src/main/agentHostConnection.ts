@@ -67,6 +67,7 @@ const ledgerSchema = z.object({ schemaVersion: z.literal(2), target: agentHostTa
 const legacyReadLedgerSchema = z.object({ schemaVersion: z.literal(2), target: agentHostTargetSchema, commands: z.array(legacyReadCommandSchema).max(1000) }).strict()
 const MAX_EVICTED_QUEUE_IDS = 10_000
 const MAX_UNTRACKED_DEDUP_PAGES = 8
+const MAX_UNTRACKED_DEDUP_MS = 8_000
 const queueLedgerReadSchema = z.discriminatedUnion('schemaVersion', [
   z.object({
     schemaVersion: z.literal(1),
@@ -720,9 +721,11 @@ export class AgentHostConnection {
       }
       return true
     }
+    const scanStarted = performance.now()
     let scannedPages = 0
     while (this.chat.nativeHistoryCursor && !this.chat.hasSubmission(id)) {
-      if (scannedPages >= MAX_UNTRACKED_DEDUP_PAGES) {
+      const remainingMs = Math.floor(MAX_UNTRACKED_DEDUP_MS - (performance.now() - scanStarted))
+      if (scannedPages >= MAX_UNTRACKED_DEDUP_PAGES || remainingMs <= 50) {
         throw new AgentHostQueueNotDispatchedError(
           'unavailable',
           undefined,
@@ -730,7 +733,18 @@ export class AgentHostConnection {
         )
       }
       scannedPages += 1
-      await this.fetchNativeHistory(active)
+      try {
+        await abortable(this.fetchNativeHistory(active), AbortSignal.timeout(remainingMs))
+      } catch (error) {
+        if (error instanceof DOMException && error.name === 'TimeoutError' || (error as { name?: string })?.name === 'TimeoutError') {
+          throw new AgentHostQueueNotDispatchedError(
+            'unavailable',
+            { cause: error },
+            'Earlier chat history check timed out before queueing. Load earlier messages before queueing.',
+          )
+        }
+        throw error
+      }
       if (this.current !== active) throw new Error('The connection changed before queueing. Nothing was queued.')
     }
     const found = this.chat.hasSubmission(id)
@@ -1468,8 +1482,8 @@ export class AgentHostConnection {
       let forwardBoundedCheckToOwner = false
       if (this.untrackedQueueEviction || remoteOrigin?.requireBoundedHistoryCheck) {
         if (isGateway) {
-          if (!this.historyPage?.beforeTurnId) {
-            // Entire history is already present in caller's loaded window; harvest locally with zero RPCs.
+          if (!this.historyPage?.beforeTurnId && !this.chat.nativeHistoryCursor) {
+            // Entire history is genuinely present in caller's loaded window (both cursors empty); harvest locally with zero RPCs.
             this.harvestKnownQueueIdsFromLoadedHistory()
             await this.save()
           } else if (this.initialized?._meta?.taskcontinuumBoundedQueueDedup === BOUNDED_QUEUE_DEDUP_CAPABILITY.taskcontinuumBoundedQueueDedup) {
@@ -1569,7 +1583,17 @@ export class AgentHostConnection {
       }
       dispatched = true
       if (isGateway) {
+        const currentRecord = record
         const submission = this.requestExtension(active, SUBMIT_QUEUE_METHOD, { channel: this.target.chatId, action })
+        // If confirmation times out locally first, still settle a late authoritative rejection receipt from the same active connection.
+        void submission.then(async (raw) => {
+          const parsed = queueDeliveryReceiptSchema.safeParse(raw)
+          if (!parsed.success || parsed.data.status !== 'rejected' || parsed.data.id !== id) return
+          if (this.current !== active || currentRecord.state !== 'uncertain' || this.hasVerifiedQueue(id)) return
+          currentRecord.state = 'failed'
+          await this.save().catch(() => undefined)
+          this.emit({ type: 'state' })
+        }).catch(() => undefined)
         this.emit({ type: 'state' })
         step = 'confirmation'
         try {

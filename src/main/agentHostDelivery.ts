@@ -53,7 +53,9 @@ export const queueDeliveryReceiptSchema = z.discriminatedUnion('status', [
   z.object({
     status: z.literal('rejected'),
     id: z.uuid(),
-    reason: z.enum(['models', 'authorization', 'validation', 'busy', 'limit', 'unavailable']),
+    // Accept and normalize legacy preview `duplicate` on read while emitting only capability-1 reasons on send.
+    reason: z.enum(['models', 'authorization', 'validation', 'duplicate', 'busy', 'limit', 'unavailable'])
+      .transform((reason): QueueRejectionReason => (reason === 'duplicate' ? 'validation' : reason)),
   }).strict(),
 ])
 

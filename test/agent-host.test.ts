@@ -17,6 +17,7 @@ import { attachAgentHostGateway } from '../src/main/agentHostGateway'
 import { startAgentHostFixture } from './agent-host-fixture'
 import { modelConfigFixture } from './agent-host-model-fixture'
 import { agentHostModelInfoSchema, agentHostTargetSchema, requireAgentHostProtocolVersion } from '../src/main/agentHostProtocol'
+import { queueDeliveryReceiptSchema } from '../src/main/agentHostDelivery'
 import { agentHostKey, agentHostProtocolVersions } from '../src/shared/agentHost'
 
 describe('AHP original chat connection', () => {
@@ -1043,12 +1044,115 @@ describe('Agent Host endpoints', () => {
         await rm(cleanOwnerDir, { recursive: true, force: true })
         await rm(legacyCallerDir, { recursive: true, force: true })
       }
+
+      // 4. Slow Native history pages (2.1s/page -> 8 pages would take 16.8s > 15s receipt deadline):
+      //    Owner enforces its 8s time budget and returns deterministic `unavailable` so caller settles as `failed`, NEVER `uncertain`!
+      const slowOwnerDir = await mkdtemp(join(tmpdir(), 'continuum-ahp-slow-owner-'))
+      const slowCallerDir = await mkdtemp(join(tmpdir(), 'continuum-ahp-slow-caller-'))
+      const slowCallerStem = join(slowCallerDir, 'agent-host', createHash('sha256').update(agentHostKey(target)).digest('hex'))
+      await mkdir(join(slowCallerDir, 'agent-host'), { recursive: true })
+      await writeFile(`${slowCallerStem}.queue-commands.json`, JSON.stringify({ schemaVersion: 1, target, commands: v1Commands }))
+
+      host.historyText(60, 'Slow history turn')
+      host.historyWindow(5, 5)
+      host.setFetchTurnsDelay(2_100)
+      currentOwner = new AgentHostConnection(target, slowOwnerDir, (signal) => connectLocalAgentHost(host.endpoint, signal), true)
+      const slowCallerConn = new AgentHostConnection(target, slowCallerDir, (signal) =>
+        connectAgentHostWebSocket(
+          `ws://127.0.0.1:${gatewayPort}/device/agent-host?target=${encodedTarget}`,
+          { headers: { Authorization: `Bearer ${token}` } },
+          signal,
+        ),
+      )
+      try {
+        await currentOwner.open()
+        await slowCallerConn.open()
+        const dispatchesBeforeSlow = host.dispatches.filter((item) => (item as { type?: string }).type === 'chat/pendingMessageSet').length
+        await expect(
+          slowCallerConn.queue(randomUUID(), 'Slow pages must not leave caller uncertain', undefined, async () => {}, undefined, { id: 'gpt-6' }),
+        ).rejects.toThrow(/not ready|timed out|budget/i)
+        expect(host.dispatches.filter((item) => (item as { type?: string }).type === 'chat/pendingMessageSet').length).toBe(dispatchesBeforeSlow)
+        expect(slowCallerConn.view.pendingTurn).toBeUndefined()
+      } finally {
+        host.setFetchTurnsDelay(0)
+        await slowCallerConn.close()
+        await rm(slowOwnerDir, { recursive: true, force: true })
+        await rm(slowCallerDir, { recursive: true, force: true })
+      }
     } finally {
       await remoteConnection.close()
       await currentOwner.close()
       await new Promise<void>((resolve) => gatewayServer.close(() => resolve()))
       await host.close()
       await rm(ownerDir, { recursive: true, force: true })
+      await rm(callerDir, { recursive: true, force: true })
+    }
+  }, 30_000)
+
+  it('guards standard subscribe gateways with nativeHistoryCursor and normalizes legacy duplicate receipts on read', async () => {
+    // Reader-side normalization for reverse rolling upgrades from preview builds that emitted `reason: "duplicate"`:
+    const sampleId = randomUUID()
+    expect(queueDeliveryReceiptSchema.parse({ status: 'rejected', id: sampleId, reason: 'duplicate' })).toEqual({
+      status: 'rejected',
+      id: sampleId,
+      reason: 'validation',
+    })
+
+    // Standard `subscribe` gateway (queue capability 1, NO paged/chunked/bounded capability) with nativeHistoryCursor set (`hasMore: true`):
+    const stdGatewayHost = await startAgentHostFixture({
+      taskcontinuumCanSend: true,
+      taskcontinuumModelSelection: true,
+      taskcontinuumModelConfig: true,
+      taskcontinuumQueueDelivery: 1,
+    })
+    const callerDir = await mkdtemp(join(tmpdir(), 'continuum-ahp-std-sub-gw-'))
+    const target = { sessionId: stdGatewayHost.sessionId, chatId: stdGatewayHost.chatId, owner: { clientId: randomUUID(), machineName: 'Std-Owner' } }
+    const callerStem = join(callerDir, 'agent-host', createHash('sha256').update(agentHostKey(target)).digest('hex'))
+    await mkdir(join(callerDir, 'agent-host'), { recursive: true })
+
+    const oldCompletedId = randomUUID()
+    stdGatewayHost.action({
+      type: 'chat/turnStarted',
+      turnId: oldCompletedId,
+      startedAt: new Date().toISOString(),
+      message: { text: 'Completed turn in native older page', origin: { kind: 0 } },
+    })
+    stdGatewayHost.action({ type: 'chat/turnComplete', turnId: oldCompletedId, duration: 2 })
+    for (let i = 0; i < 4; i++) {
+      const tid = randomUUID()
+      stdGatewayHost.action({ type: 'chat/turnStarted', turnId: tid, startedAt: new Date().toISOString(), message: { text: `Recent ${i}`, origin: { kind: 0 } } })
+      stdGatewayHost.action({ type: 'chat/turnComplete', turnId: tid, duration: 1 })
+    }
+    stdGatewayHost.historyWindow(2, 5)
+    // Active turn so queueing is attempted:
+    stdGatewayHost.action({
+      type: 'chat/turnStarted',
+      turnId: randomUUID(),
+      startedAt: new Date().toISOString(),
+      message: { text: 'Running turn', origin: { kind: 0 } },
+    })
+
+    const v1Commands = Array.from({ length: 1000 }, (_, idx) => ({
+      id: randomUUID(),
+      hash: createHash('sha256').update(`std-v1-${idx}`).digest('hex'),
+      state: 'confirmed',
+    }))
+    await writeFile(`${callerStem}.queue-commands.json`, JSON.stringify({ schemaVersion: 1, target, commands: v1Commands }))
+
+    const callerConn = new AgentHostConnection(target, callerDir, (signal) => connectLocalAgentHost(stdGatewayHost.endpoint, signal))
+    try {
+      await callerConn.open()
+      expect(callerConn.view.history?.hasMore).toBe(true)
+
+      // Must NOT falsely treat empty `historyPage.beforeTurnId` as complete when `nativeHistoryCursor` is present!
+      await expect(
+        callerConn.queue(oldCompletedId, 'Completed turn in native older page', undefined, async () => {}, undefined, { id: 'gpt-6' }),
+      ).rejects.toThrow(/Update Task Continuum on the owner device|load earlier messages/i)
+      expect(stdGatewayHost.dispatches).toHaveLength(0)
+      expect(callerConn.view.pendingTurn).toBeUndefined()
+    } finally {
+      await callerConn.close()
+      await stdGatewayHost.close()
       await rm(callerDir, { recursive: true, force: true })
     }
   })

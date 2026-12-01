@@ -51,6 +51,7 @@ export async function startAgentHostFixture(initializeMeta?: Record<string, unkn
   let consumeWithRejectOnNextRemove = false
   let withdrawOnNextRemove = false
   let stallRoot = false
+  let fetchTurnsDelayMs = 0
   let modelQueries = 0
   let failModels = false
   const terminals = new Map<string, TerminalState>()
@@ -143,6 +144,18 @@ export async function startAgentHostFixture(initializeMeta?: Record<string, unkn
       else if (message.method === 'fetchTurns') {
         if (message.params.channel !== chatId || message.params.cursor !== chat.turnsNextCursor || !chat.turnsNextCursor) {
           socket.send(JSON.stringify({ jsonrpc: '2.0', id: message.id, error: { code: -32602, message: 'Invalid fixture history cursor.' } }))
+          return
+        }
+        const respondFetch = () => {
+          const turns = olderTurns.slice(-historyPageSize)
+          olderTurns = olderTurns.slice(0, -turns.length)
+          action({ type: 'chat/turnsLoaded', turns, ...(olderTurns.length ? { turnsNextCursor: `fixture-before-${olderTurns.length}` } : {}) })
+          if (message.id !== undefined && socket.readyState === socket.OPEN) {
+            socket.send(JSON.stringify({ jsonrpc: '2.0', id: message.id, result: {} }))
+          }
+        }
+        if (fetchTurnsDelayMs > 0) {
+          setTimeout(respondFetch, fetchTurnsDelayMs).unref()
           return
         }
         const turns = olderTurns.slice(-historyPageSize)
@@ -275,5 +288,6 @@ export async function startAgentHostFixture(initializeMeta?: Record<string, unkn
       terminals.set(resource, { ...state, claim: { kind: 'session', session: sessionId, chat: 'ahp-chat:/private-other' } } as TerminalState)
     },
     terminalSubscriptions: (resource: string) => terminalSubscriptions.get(resource) ?? 0,
+    setFetchTurnsDelay: (ms: number) => { fetchTurnsDelayMs = ms },
     drop: () => { for (const socket of sockets.clients) socket.terminate() }, loseNextSend: () => { loseNextSend = true }, acceptAndLoseNextSend: () => { acceptAndLoseNextSend = true }, consumeOnNextRemove: () => { consumeOnNextRemove = true }, consumeWithRejectOnNextRemove: () => { consumeWithRejectOnNextRemove = true }, withdrawOnNextRemove: () => { withdrawOnNextRemove = true }, stallRoot: () => { stallRoot = true }, draft: (text: string, selection: Pick<Message, 'model' | 'agent'> = {}) => { chat = { ...chat, draft: { ...selection, text, origin: { kind: MessageKind.User } } } }, close: async () => { for (const socket of sockets.clients) socket.terminate(); sockets.close(); await new Promise<void>((resolve) => server.close(() => resolve())) } }
 }
