@@ -682,6 +682,12 @@ describe('Agent Host endpoints', () => {
       await connection.queue(withdrawnQueuedId, 'Withdrawn by Host automation without starting turn', undefined, async () => {}, undefined, { id: 'gpt-6' })
       host.withdrawOnNextRemove()
       await expect(connection.removeQueued(withdrawnQueuedId, async () => {})).rejects.toThrow(/no longer in the queue/i)
+
+      // Verify sequence: origin:undefined removal (0ms) -> client cancel rejected (3ms) -> turnStarted (23ms) still reports AlreadyStarted!
+      const rejectThenPromoteId = randomUUID()
+      await connection.queue(rejectThenPromoteId, 'Consumed with rejection echo before turnStarted', undefined, async () => {}, undefined, { id: 'gpt-6' })
+      host.consumeWithRejectOnNextRemove()
+      await expect(connection.removeQueued(rejectThenPromoteId, async () => {})).rejects.toThrow(/already started as a turn/i)
     } finally {
       await connection.close()
       await host.close()
@@ -842,12 +848,30 @@ describe('Agent Host endpoints', () => {
         await secondConn.queue(triggerEvictId, 'Triggers eviction of oldest confirmed queue entry', undefined, async () => {}, undefined, { id: 'gpt-6' })
 
         const countBefore = host.dispatches.filter((item) => (item as { type?: string }).type === 'chat/pendingMessageSet').length
-        // Retrying the evicted `executedQueueId` (same content!) MUST check Host history (`containsTurn`), find `_meta.taskcontinuumSubmissionId`, and refuse without dispatching!
+        // Retrying the evicted `executedQueueId` (same content!) MUST hit O(1) evictedIds without fetching pages or dispatching!
+        const methodsBeforeRetry = host.methods.filter((m) => m === 'fetchTurns').length
         await expect(
           secondConn.queue(executedQueueId, 'Execute once and never replay', undefined, async () => {}, undefined, { id: 'gpt-6' }),
         ).rejects.toThrow(/already exists in the original chat/i)
+        expect(host.methods.filter((m) => m === 'fetchTurns').length).toBe(methodsBeforeRetry)
         const countAfter = host.dispatches.filter((item) => (item as { type?: string }).type === 'chat/pendingMessageSet').length
         expect(countAfter).toBe(countBefore)
+
+        // Queueing a brand-new UUID on a 205-turn long session after v2 eviction must NOT trigger any fetchTurns calls!
+        await secondConn.close()
+        host.historyText(205, 'Historical message')
+        host.historyWindow(5, 5)
+        const longSessionConn = new AgentHostConnection(target, root, (signal) => connectLocalAgentHost(host.endpoint, signal))
+        try {
+          await longSessionConn.open()
+          const fetchCountBefore = host.methods.filter((m) => m === 'fetchTurns').length
+          const freshNewQueueId = randomUUID()
+          await longSessionConn.queue(freshNewQueueId, 'Brand new UUID after eviction', undefined, async () => {}, undefined, { id: 'gpt-6' })
+          expect(host.methods.filter((m) => m === 'fetchTurns').length).toBe(fetchCountBefore)
+          expect(longSessionConn.view.chat?.turns).toHaveLength(5)
+        } finally {
+          await longSessionConn.close()
+        }
       } finally {
         await secondConn.close()
       }
@@ -855,6 +879,101 @@ describe('Agent Host endpoints', () => {
       await firstConn.close()
       await host.close()
       await rm(root, { recursive: true, force: true })
+    }
+  })
+
+  it('migrates legacy v1 1000-entry queue ledgers without re-enqueueing evicted IDs and returns structured duplicate receipts over the gateway', async () => {
+    const ownerDir = await mkdtemp(join(tmpdir(), 'continuum-ahp-v1-migration-owner-'))
+    const callerDir = await mkdtemp(join(tmpdir(), 'continuum-ahp-v1-migration-caller-'))
+    const host = await startAgentHostFixture()
+    const ownerClientId = randomUUID()
+    const target = { sessionId: host.sessionId, chatId: host.chatId, owner: { clientId: ownerClientId, machineName: 'Owner-B' } }
+    const ownerFileStem = join(ownerDir, 'agent-host', createHash('sha256').update(agentHostKey(target)).digest('hex'))
+    await mkdir(join(ownerDir, 'agent-host'), { recursive: true })
+
+    // Simulate a turn on Host that was promoted from `legacyEvictedId` on e8f9534, then pushed into an older page!
+    const legacyEvictedId = randomUUID()
+    const legacyPromotedTurnId = randomUUID()
+    host.action({
+      type: 'chat/turnStarted',
+      turnId: legacyPromotedTurnId,
+      startedAt: new Date().toISOString(),
+      message: { text: 'Legacy promoted turn', origin: { kind: 0 }, _meta: { taskcontinuumSubmissionId: legacyEvictedId } },
+    })
+    host.action({ type: 'chat/turnComplete', turnId: legacyPromotedTurnId, duration: 3 })
+    for (let idx = 0; idx < 6; idx++) {
+      const tid = randomUUID()
+      host.action({ type: 'chat/turnStarted', turnId: tid, startedAt: new Date().toISOString(), message: { text: `Recent ${idx}`, origin: { kind: 0 } } })
+      host.action({ type: 'chat/turnComplete', turnId: tid, duration: 1 })
+    }
+    host.historyWindow(2, 5)
+
+    // Write a legacy schemaVersion: 1 .queue-commands.json with 1,000 entries and NO `evicted` property (exact e8f9534 post-eviction file!).
+    const v1Commands = Array.from({ length: 1000 }, (_, idx) => ({
+      id: randomUUID(),
+      hash: createHash('sha256').update(`legacy-${idx}`).digest('hex'),
+      state: 'confirmed',
+    }))
+    await writeFile(`${ownerFileStem}.queue-commands.json`, JSON.stringify({ schemaVersion: 1, target, commands: v1Commands }))
+
+    const ownerConnection = new AgentHostConnection(target, ownerDir, (signal) => connectLocalAgentHost(host.endpoint, signal), true)
+    const gatewayServer = createServer()
+    gatewayServer.listen(0, '127.0.0.1')
+    await once(gatewayServer, 'listening')
+    const gatewayPort = (gatewayServer.address() as { port: number }).port
+    const token = randomUUID()
+    attachAgentHostGateway(gatewayServer, {
+      port: () => gatewayPort,
+      authorize: async (suppliedToken, requestedTarget) => {
+        expect(suppliedToken).toBe(token)
+        expect(requestedTarget).toEqual(target)
+        return {
+          canSend: true,
+          actor: { clientId: randomUUID(), machineName: 'Caller-Device', displayName: 'Alice' },
+        }
+      },
+      connection: async () => ownerConnection,
+    })
+    const encodedTarget = Buffer.from(JSON.stringify(target)).toString('base64url')
+    const remoteConnection = new AgentHostConnection(target, callerDir, (signal) =>
+      connectAgentHostWebSocket(
+        `ws://127.0.0.1:${gatewayPort}/device/agent-host?target=${encodedTarget}`,
+        { headers: { Authorization: `Bearer ${token}` } },
+        signal,
+      ),
+    )
+
+    try {
+      await ownerConnection.open()
+      const activeId = randomUUID()
+      await ownerConnection.send(activeId, 'Owner active turn', undefined, async () => {}, undefined, { id: 'gpt-6' })
+
+      // 1. Direct owner upgrade retry of `legacyEvictedId` (not in v1 ledger, in Host older page!) must NOT dispatch a 2nd pendingMessageSet!
+      const beforeDispatches = host.dispatches.filter((item) => (item as { type?: string }).type === 'chat/pendingMessageSet').length
+      await expect(
+        ownerConnection.queue(legacyEvictedId, 'Legacy promoted turn', undefined, async () => {}, undefined, { id: 'gpt-6' }),
+      ).rejects.toThrow(/already exists in the original chat/i)
+      expect(host.dispatches.filter((item) => (item as { type?: string }).type === 'chat/pendingMessageSet').length).toBe(beforeDispatches)
+
+      // 2. Remote caller queueing `legacyEvictedId` receives structured `duplicate` rejection — NOT `-32602` and NOT locked in `uncertain`!
+      await remoteConnection.open()
+      await expect(
+        remoteConnection.queue(legacyEvictedId, 'Legacy promoted turn', undefined, async () => {}, undefined, { id: 'gpt-6' }),
+      ).rejects.toThrow(/already exists in the original chat/i)
+      expect(remoteConnection.view.state).toBe('connected')
+      expect(remoteConnection.view.pendingTurn).toBeUndefined()
+
+      // Remote caller can immediately queue a brand-new UUID afterwards without being blocked!
+      const freshRemoteQueueId = randomUUID()
+      await remoteConnection.queue(freshRemoteQueueId, 'Fresh follow-up after duplicate rejection', undefined, async () => {}, undefined, { id: 'gpt-6' })
+      await expect.poll(() => remoteConnection.view.chat?.queuedMessages?.map((item) => item.id)).toEqual([freshRemoteQueueId])
+    } finally {
+      await remoteConnection.close()
+      await ownerConnection.close()
+      await new Promise<void>((resolve) => gatewayServer.close(() => resolve()))
+      await host.close()
+      await rm(ownerDir, { recursive: true, force: true })
+      await rm(callerDir, { recursive: true, force: true })
     }
   })
 })

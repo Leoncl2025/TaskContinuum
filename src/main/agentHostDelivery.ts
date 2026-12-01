@@ -39,6 +39,7 @@ const queueRejectionMessages = {
   models: 'No message was queued. The model or its configuration was rejected by the owner Host.',
   authorization: 'No message was queued. Access to the owner chat changed.',
   validation: 'No message was queued. The message parameters were rejected before dispatch.',
+  duplicate: 'This message ID already exists in the original chat; it was not replayed.',
   busy: 'Another delivery or review is in progress for this chat. Retry once it settles.',
   limit: 'Queue limit reached on the owner chat. Wait for queued items to run or cancel one first.',
   unavailable: 'No message was queued. The owner chat was not ready for this message.',
@@ -51,7 +52,7 @@ export const queueDeliveryReceiptSchema = z.discriminatedUnion('status', [
   z.object({
     status: z.literal('rejected'),
     id: z.uuid(),
-    reason: z.enum(['models', 'authorization', 'validation', 'busy', 'limit', 'unavailable']),
+    reason: z.enum(['models', 'authorization', 'validation', 'duplicate', 'busy', 'limit', 'unavailable']),
   }).strict(),
 ])
 

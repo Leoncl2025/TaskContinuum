@@ -686,16 +686,19 @@ function Responses({ parts, isActiveTurn = false, ...context }: ResponseContext 
   const [wasActive, setWasActive] = useState(isActiveTurn)
   const [modeChoices, setModeChoices] = useState<Readonly<Record<string, ThinkingModeChoice>>>({})
   const focusedTargetRef = useRef<ThinkingFocusTarget | undefined>(undefined)
+  const focusedElementRef = useRef<HTMLElement | null>(null)
   if (isActiveTurn && !wasActive) setWasActive(true)
 
   const handleFocusCapture = useCallback((event: FocusEvent<HTMLElement>, primaryReasoningKey: string) => {
     const target = event.target
     if (!(target instanceof HTMLElement)) return
     if (target.classList.contains('ahp-thinking-expand-btn')) {
+      focusedElementRef.current = target
       focusedTargetRef.current = { kind: 'header', buttonClass: 'ahp-thinking-expand-btn', reasoningKey: primaryReasoningKey }
       return
     }
     if (target.classList.contains('ahp-thinking-summary')) {
+      focusedElementRef.current = target
       focusedTargetRef.current = { kind: 'header', buttonClass: 'ahp-thinking-summary', reasoningKey: primaryReasoningKey }
       return
     }
@@ -705,28 +708,44 @@ function Responses({ parts, isActiveTurn = false, ...context }: ResponseContext 
       const buttons = stepEl.matches('button') ? [stepEl] : [...stepEl.querySelectorAll<HTMLElement>('button, a[href], summary')]
       const buttonIndex = buttons.indexOf(target)
       if (buttonIndex >= 0) {
+        focusedElementRef.current = target
         focusedTargetRef.current = { kind: 'step', stepKey, buttonIndex }
       }
     }
   }, [])
 
   const handleBlurCapture = useCallback((event: FocusEvent<HTMLElement>) => {
-    // Only clear when focus intentionally moves to another live element; if unmount drops focus to body/null, keep ref for layout restore.
+    const blurred = event.target
     if (event.relatedTarget instanceof HTMLElement && event.relatedTarget !== document.body) {
+      focusedElementRef.current = null
       focusedTargetRef.current = undefined
+      return
     }
+    // Distinguish intentional blur (e.g. clicking non-focusable paragraph text while the button stays connected)
+    // from unmount-induced blur caused by React replacing a split/merged group!
+    queueMicrotask(() => {
+      if (blurred instanceof HTMLElement && blurred.isConnected && document.activeElement !== blurred) {
+        if (focusedElementRef.current === blurred) {
+          focusedElementRef.current = null
+          focusedTargetRef.current = undefined
+        }
+      }
+    })
   }, [])
 
   useLayoutEffect(() => {
     const saved = focusedTargetRef.current
-    if (!saved) return
+    const prevEl = focusedElementRef.current
+    // Only restore focus when a group split/merge actually unmounted the previously focused element!
+    if (!saved || !prevEl || prevEl.isConnected) return
     if (document.activeElement && document.activeElement !== document.body) return
     const cards = [...document.querySelectorAll<HTMLElement>('.ahp-thinking-card')].filter(
       (card) => card.dataset.responsesScope === responsesScopeId,
     )
+    let replacement: HTMLElement | undefined
     if (saved.kind === 'header') {
       const matchingCard = cards.find((card) => (card.dataset.thinkingReasoningKeys ?? '').split(' ').includes(saved.reasoningKey))
-      matchingCard?.querySelector<HTMLElement>(`.${saved.buttonClass}`)?.focus({ preventScroll: true })
+      replacement = matchingCard?.querySelector<HTMLElement>(`.${saved.buttonClass}`) ?? undefined
     } else {
       for (const card of cards) {
         const stepEl = [...card.querySelectorAll<HTMLElement>('[data-thinking-step-key]')].find(
@@ -734,10 +753,17 @@ function Responses({ parts, isActiveTurn = false, ...context }: ResponseContext 
         )
         if (stepEl) {
           const focusables = stepEl.matches('button') ? [stepEl] : [...stepEl.querySelectorAll<HTMLElement>('button, a[href], summary')]
-          focusables[saved.buttonIndex]?.focus({ preventScroll: true })
+          replacement = focusables[saved.buttonIndex]
           break
         }
       }
+    }
+    if (replacement) {
+      focusedElementRef.current = replacement
+      replacement.focus({ preventScroll: true })
+    } else {
+      focusedElementRef.current = null
+      focusedTargetRef.current = undefined
     }
   }, [parts, responsesScopeId])
 
@@ -772,7 +798,10 @@ function Responses({ parts, isActiveTurn = false, ...context }: ResponseContext 
     }
     const reasoningKeys = reasoningEntries.map((entry) => reasoningPartKey(entry.part, entry.originalIndex))
     const thinkingKey = `thinking:${reasoningKeys[0]}`
-    const resolvedChoice = [...reasoningKeys].reverse().map((rKey) => modeChoices[rKey]).find((choice) => choice !== undefined) ?? 'auto'
+    const explicitChoices = reasoningKeys.map((rKey) => modeChoices[rKey]).filter((choice): choice is ThinkingModeChoice => choice !== undefined)
+    const resolvedChoice: ThinkingModeChoice = explicitChoices.includes('expanded')
+      ? 'expanded'
+      : explicitChoices.at(-1) ?? 'auto'
     return (
       <ThinkingActivity
         key={thinkingKey}

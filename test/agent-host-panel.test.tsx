@@ -845,6 +845,22 @@ describe('Compact chat activity', () => {
     const mergedToggle = screen.getByRole('button', { name: 'Restore rolling thinking window' })
     expect(mergedToggle).toHaveAttribute('aria-pressed', 'true')
     expect(document.activeElement).toBe(mergedToggle)
+
+    // Intentionally blur the button while it stays mounted (e.g. clicking non-focusable body text), then stream markdown: must NOT steal focus back!
+    act(() => {
+      mergedToggle.blur()
+    })
+    await Promise.resolve()
+    expect(document.activeElement).toBe(document.body)
+
+    act(() => {
+      const secondReasoning = setup.view.chat!.activeTurn!.responseParts[2]
+      if (secondReasoning.kind === 'reasoning') {
+        secondReasoning.content += '\nAppending more thought lines without unmounting.'
+      }
+      setup.emit()
+    })
+    expect(document.activeElement).toBe(document.body)
   })
 
   it('memoizes queued message image validation across streaming markdown deltas while invalidating on attachment change', async () => {

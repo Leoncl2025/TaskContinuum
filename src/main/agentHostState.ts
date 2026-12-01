@@ -67,6 +67,18 @@ export class AgentHostChatState {
   hasSubmission(id: string): boolean {
     return this.hasQueuedMessage(id) || this.hasPromotedOrTurn(id)
   }
+  knownSubmissionIds(): string[] {
+    const ids = new Set<string>(this.turnBySubmissionId.keys())
+    for (const item of this.state?.queuedMessages ?? []) {
+      ids.add(item.id)
+      const metaId = messageSubmissionId(item.message)
+      if (metaId) ids.add(metaId)
+    }
+    const activeMetaId = this.state?.activeTurn ? messageSubmissionId(this.state.activeTurn.message) : undefined
+    if (activeMetaId) ids.add(activeMetaId)
+    for (const queuedId of this.livePromotedByQueueId.keys()) ids.add(queuedId)
+    return [...ids]
+  }
   get selection(): Pick<Message, 'agent' | 'model'> | undefined {
     const message = this.state?.draft ?? this.state?.turns.at(-1)?.message
     if (!message) return undefined

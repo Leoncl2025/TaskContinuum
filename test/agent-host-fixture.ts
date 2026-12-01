@@ -48,6 +48,7 @@ export async function startAgentHostFixture(initializeMeta?: Record<string, unkn
   let loseNextSend = false
   let acceptAndLoseNextSend = false
   let consumeOnNextRemove = false
+  let consumeWithRejectOnNextRemove = false
   let withdrawOnNextRemove = false
   let stallRoot = false
   let modelQueries = 0
@@ -166,14 +167,33 @@ export async function startAgentHostFixture(initializeMeta?: Record<string, unkn
           action({ type: 'chat/pendingMessageRemoved', kind: 'queued', id: dispatched.id })
           return
         }
-        if (consumeOnNextRemove && dispatched.type === 'chat/pendingMessageRemoved') {
+        if ((consumeOnNextRemove || consumeWithRejectOnNextRemove) && dispatched.type === 'chat/pendingMessageRemoved') {
+          const sendReject = consumeWithRejectOnNextRemove
           consumeOnNextRemove = false
+          consumeWithRejectOnNextRemove = false
           const queuedEntry = chat.queuedMessages?.find((item) => item.id === dispatched.id)
           if (chat.activeTurn) {
             action({ type: 'chat/turnComplete', turnId: chat.activeTurn.id, duration: 5 })
           }
-          // Server consumes the queued message first (origin: undefined), then starts the turn slightly later.
+          // Server consumes the queued message first (origin: undefined), optionally rejects the client cancel at 3ms, then starts the turn at 23ms.
           action({ type: 'chat/pendingMessageRemoved', kind: 'queued', id: dispatched.id })
+          if (sendReject) {
+            const rejectOrigin = { clientId: identities.get(socket)!, clientSeq }
+            setTimeout(() => {
+              const rejectEnvelope = {
+                channel: chatId,
+                serverSeq: ++sequence,
+                origin: rejectOrigin,
+                action: dispatched,
+                rejectionReason: 'Queued message is no longer pending.',
+              }
+              for (const [peer, subscribed] of subscriptions) {
+                if (subscribed.has(chatId) && peer.readyState === peer.OPEN) {
+                  peer.send(JSON.stringify({ jsonrpc: '2.0', method: 'action', params: rejectEnvelope }))
+                }
+              }
+            }, 3).unref()
+          }
           if (queuedEntry) {
             setTimeout(() => {
               action({
@@ -183,7 +203,7 @@ export async function startAgentHostFixture(initializeMeta?: Record<string, unkn
                 message: queuedEntry.message,
                 queuedMessageId: dispatched.id,
               })
-            }, 15).unref()
+            }, 23).unref()
           }
           return
         }
@@ -255,5 +275,5 @@ export async function startAgentHostFixture(initializeMeta?: Record<string, unkn
       terminals.set(resource, { ...state, claim: { kind: 'session', session: sessionId, chat: 'ahp-chat:/private-other' } } as TerminalState)
     },
     terminalSubscriptions: (resource: string) => terminalSubscriptions.get(resource) ?? 0,
-    drop: () => { for (const socket of sockets.clients) socket.terminate() }, loseNextSend: () => { loseNextSend = true }, acceptAndLoseNextSend: () => { acceptAndLoseNextSend = true }, consumeOnNextRemove: () => { consumeOnNextRemove = true }, withdrawOnNextRemove: () => { withdrawOnNextRemove = true }, stallRoot: () => { stallRoot = true }, draft: (text: string, selection: Pick<Message, 'model' | 'agent'> = {}) => { chat = { ...chat, draft: { ...selection, text, origin: { kind: MessageKind.User } } } }, close: async () => { for (const socket of sockets.clients) socket.terminate(); sockets.close(); await new Promise<void>((resolve) => server.close(() => resolve())) } }
+    drop: () => { for (const socket of sockets.clients) socket.terminate() }, loseNextSend: () => { loseNextSend = true }, acceptAndLoseNextSend: () => { acceptAndLoseNextSend = true }, consumeOnNextRemove: () => { consumeOnNextRemove = true }, consumeWithRejectOnNextRemove: () => { consumeWithRejectOnNextRemove = true }, withdrawOnNextRemove: () => { withdrawOnNextRemove = true }, stallRoot: () => { stallRoot = true }, draft: (text: string, selection: Pick<Message, 'model' | 'agent'> = {}) => { chat = { ...chat, draft: { ...selection, text, origin: { kind: MessageKind.User } } } }, close: async () => { for (const socket of sockets.clients) socket.terminate(); sockets.close(); await new Promise<void>((resolve) => server.close(() => resolve())) } }
 }
