@@ -1,5 +1,5 @@
-import { memo, useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import type { ReactNode } from 'react'
+import { memo, useCallback, useEffect, useEffectEvent, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import type { FocusEvent, ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import stripAnsi from 'strip-ansi'
 import type { PendingMessage, ResponsePart, TerminalState, Turn } from '@microsoft/agent-host-protocol'
@@ -377,12 +377,12 @@ function ToolResponse({ part, terminals, terminalStatus, owner, bridge, watchId 
   </div>
 }
 
-function ThinkingThoughtItem({ part, compact }: { part: ReasoningPart; compact: boolean }) {
+function ThinkingThoughtItem({ stepKey, part, compact }: { stepKey: string; part: ReasoningPart; compact: boolean }) {
   const [manualOpen, setManualOpen] = useState(false)
   const trimmed = part.content.trim()
   if (!trimmed) {
     return (
-      <div className="ahp-thinking-thought">
+      <div className="ahp-thinking-thought" data-thinking-step-key={stepKey}>
         <Icon name="lightbulb" />
         <p className="ahp-thinking-placeholder muted">Thinking...</p>
       </div>
@@ -394,6 +394,7 @@ function ThinkingThoughtItem({ part, compact }: { part: ReasoningPart; compact: 
       <button
         type="button"
         className="ahp-thinking-thought is-compact"
+        data-thinking-step-key={stepKey}
         title="Click to expand this reasoning step"
         onClick={() => setManualOpen(true)}
       >
@@ -404,7 +405,7 @@ function ThinkingThoughtItem({ part, compact }: { part: ReasoningPart; compact: 
     )
   }
   return (
-    <div className="ahp-thinking-thought">
+    <div className="ahp-thinking-thought" data-thinking-step-key={stepKey}>
       <Icon name="lightbulb" />
       <div className="ahp-thinking-thought-body">
         <ChatMarkdown source={part.content} />
@@ -425,6 +426,9 @@ function ThinkingThoughtItem({ part, compact }: { part: ReasoningPart; compact: 
 }
 
 type ThinkingModeChoice = 'auto' | 'rolling' | 'expanded' | 'collapsed'
+type ThinkingFocusTarget =
+  | { kind: 'header'; buttonClass: 'ahp-thinking-expand-btn' | 'ahp-thinking-summary'; reasoningKey: string }
+  | { kind: 'step'; stepKey: string; buttonIndex: number }
 
 function reasoningPartKey(part: ReasoningPart, fallbackIndex: number): string {
   return 'id' in part && typeof part.id === 'string' && part.id ? part.id : `idx-${fallbackIndex}`
@@ -433,14 +437,22 @@ function reasoningPartKey(part: ReasoningPart, fallbackIndex: number): string {
 function ThinkingActivity({
   steps,
   isLive,
+  responsesScopeId,
+  reasoningKeys,
   modeChoice: controlledModeChoice,
   onModeChoiceChange,
+  onFocusCaptureTarget,
+  onBlurCaptureTarget,
   ...context
 }: ResponseContext & {
   steps: ThinkingStepPart[]
   isLive: boolean
+  responsesScopeId?: string
+  reasoningKeys?: readonly string[]
   modeChoice?: ThinkingModeChoice
   onModeChoiceChange?: (next: ThinkingModeChoice) => void
+  onFocusCaptureTarget?: (event: FocusEvent<HTMLElement>, primaryReasoningKey: string) => void
+  onBlurCaptureTarget?: (event: FocusEvent<HTMLElement>) => void
 }) {
   const viewportRef = useRef<HTMLDivElement>(null)
   const stickToBottomRef = useRef(true)
@@ -559,12 +571,18 @@ function ThinkingActivity({
     }
   }
 
+  const primaryReasoningKey = reasoningKeys?.[0] ?? (reasoningParts[0] ? reasoningPartKey(reasoningParts[0], 0) : 'idx-0')
+
   return (
     <section
       className={`ahp-thinking-card mode-${effectiveMode}`}
       data-live={isLive || undefined}
       data-mode={effectiveMode}
+      data-responses-scope={responsesScopeId}
+      data-thinking-reasoning-keys={reasoningKeys?.join(' ')}
       aria-label="Agent thinking process"
+      onFocusCapture={onFocusCaptureTarget ? (event) => onFocusCaptureTarget(event, primaryReasoningKey) : undefined}
+      onBlurCapture={onBlurCaptureTarget}
     >
       <div className="ahp-thinking-header">
         <button
@@ -625,6 +643,7 @@ function ThinkingActivity({
               entry.kind === 'reasoning' ? (
                 <ThinkingThoughtItem
                   key={entry.key}
+                  stepKey={entry.key}
                   part={entry.part}
                   compact={effectiveMode === 'rolling' && !entry.isLatestReasoning}
                 />
@@ -663,9 +682,65 @@ function Response({ part, ...context }: ResponseContext & { part: ResponsePart }
 }
 
 function Responses({ parts, isActiveTurn = false, ...context }: ResponseContext & { parts: ResponsePart[]; isActiveTurn?: boolean }) {
+  const responsesScopeId = useId()
   const [wasActive, setWasActive] = useState(isActiveTurn)
   const [modeChoices, setModeChoices] = useState<Readonly<Record<string, ThinkingModeChoice>>>({})
+  const focusedTargetRef = useRef<ThinkingFocusTarget | undefined>(undefined)
   if (isActiveTurn && !wasActive) setWasActive(true)
+
+  const handleFocusCapture = useCallback((event: FocusEvent<HTMLElement>, primaryReasoningKey: string) => {
+    const target = event.target
+    if (!(target instanceof HTMLElement)) return
+    if (target.classList.contains('ahp-thinking-expand-btn')) {
+      focusedTargetRef.current = { kind: 'header', buttonClass: 'ahp-thinking-expand-btn', reasoningKey: primaryReasoningKey }
+      return
+    }
+    if (target.classList.contains('ahp-thinking-summary')) {
+      focusedTargetRef.current = { kind: 'header', buttonClass: 'ahp-thinking-summary', reasoningKey: primaryReasoningKey }
+      return
+    }
+    const stepEl = target.closest<HTMLElement>('[data-thinking-step-key]')
+    const stepKey = stepEl?.dataset.thinkingStepKey
+    if (stepEl && stepKey) {
+      const buttons = stepEl.matches('button') ? [stepEl] : [...stepEl.querySelectorAll<HTMLElement>('button, a[href], summary')]
+      const buttonIndex = buttons.indexOf(target)
+      if (buttonIndex >= 0) {
+        focusedTargetRef.current = { kind: 'step', stepKey, buttonIndex }
+      }
+    }
+  }, [])
+
+  const handleBlurCapture = useCallback((event: FocusEvent<HTMLElement>) => {
+    // Only clear when focus intentionally moves to another live element; if unmount drops focus to body/null, keep ref for layout restore.
+    if (event.relatedTarget instanceof HTMLElement && event.relatedTarget !== document.body) {
+      focusedTargetRef.current = undefined
+    }
+  }, [])
+
+  useLayoutEffect(() => {
+    const saved = focusedTargetRef.current
+    if (!saved) return
+    if (document.activeElement && document.activeElement !== document.body) return
+    const cards = [...document.querySelectorAll<HTMLElement>('.ahp-thinking-card')].filter(
+      (card) => card.dataset.responsesScope === responsesScopeId,
+    )
+    if (saved.kind === 'header') {
+      const matchingCard = cards.find((card) => (card.dataset.thinkingReasoningKeys ?? '').split(' ').includes(saved.reasoningKey))
+      matchingCard?.querySelector<HTMLElement>(`.${saved.buttonClass}`)?.focus({ preventScroll: true })
+    } else {
+      for (const card of cards) {
+        const stepEl = [...card.querySelectorAll<HTMLElement>('[data-thinking-step-key]')].find(
+          (node) => node.dataset.thinkingStepKey === saved.stepKey,
+        )
+        if (stepEl) {
+          const focusables = stepEl.matches('button') ? [stepEl] : [...stepEl.querySelectorAll<HTMLElement>('button, a[href], summary')]
+          focusables[saved.buttonIndex]?.focus({ preventScroll: true })
+          break
+        }
+      }
+    }
+  }, [parts, responsesScopeId])
+
   const blocks: ({ key: string; steps: { part: ThinkingStepPart; originalIndex: number }[] } | { key: string; part: ResponsePart })[] = []
   for (const [index, part] of parts.entries()) {
     if (part.kind === 'reasoning' || part.kind === 'toolCall' && routineTool(part.toolCall)) {
@@ -697,13 +772,17 @@ function Responses({ parts, isActiveTurn = false, ...context }: ResponseContext 
     }
     const reasoningKeys = reasoningEntries.map((entry) => reasoningPartKey(entry.part, entry.originalIndex))
     const thinkingKey = `thinking:${reasoningKeys[0]}`
-    const resolvedChoice = reasoningKeys.map((rKey) => modeChoices[rKey]).find((choice) => choice !== undefined) ?? 'auto'
+    const resolvedChoice = [...reasoningKeys].reverse().map((rKey) => modeChoices[rKey]).find((choice) => choice !== undefined) ?? 'auto'
     return (
       <ThinkingActivity
         key={thinkingKey}
         steps={steps}
         isLive={isLive}
+        responsesScopeId={responsesScopeId}
+        reasoningKeys={reasoningKeys}
         modeChoice={resolvedChoice}
+        onFocusCaptureTarget={handleFocusCapture}
+        onBlurCaptureTarget={handleBlurCapture}
         onModeChoiceChange={(next) => {
           setModeChoices((prior) => {
             const updated = { ...prior }

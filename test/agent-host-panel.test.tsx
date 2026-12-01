@@ -759,6 +759,94 @@ describe('Compact chat activity', () => {
     expect(document.querySelector('.ahp-thinking-body')).toHaveTextContent('Evaluating approval requirements before mutating state...')
   })
 
+  it('preserves focused inner Copy code button across middle-tool splits and header focus across reverse merges', async () => {
+    const setup = fixture()
+    const user = userEvent.setup()
+    setup.view.canSend = false
+    setup.view.chat!.activeTurn = {
+      id: 'turn-mid-tool-split-merge',
+      startedAt: '2026-04-20T09:07:00.000Z',
+      message: { text: 'Audit patches', origin: { kind: MessageKind.User } },
+      responseParts: [
+        {
+          kind: 'reasoning' as ResponsePartKind.Reasoning,
+          id: 'r-first',
+          content: 'Step 1 reasoning.',
+        },
+        {
+          kind: 'toolCall' as ResponsePartKind.ToolCall,
+          toolCall: {
+            toolCallId: 'mid-tool-1',
+            toolName: 'runCommand',
+            displayName: 'Run command',
+            status: 'running' as ToolCallStatus.Running,
+            confirmed: 'not-needed' as ToolCallConfirmationReason.NotNeeded,
+            invocationMessage: 'Running check',
+          },
+        },
+        {
+          kind: 'reasoning' as ResponsePartKind.Reasoning,
+          id: 'r-second',
+          content: 'Step 2 snippet:\n\n```ts\nconst safe = true\n```',
+        },
+      ],
+      usage: undefined,
+    }
+
+    render(<AgentHostPanel task={demoTasks[1]} target={setup.target} onDetach={vi.fn()} onClose={vi.fn()} />)
+    await user.click(await screen.findByRole('button', { name: 'Expand full thinking process' }))
+
+    const copyBtnBefore = screen.getByRole('button', { name: 'Copy code' })
+    copyBtnBefore.focus()
+    expect(document.activeElement).toBe(copyBtnBefore)
+
+    // Middle tool transitions to pending-confirmation -> splits into [thinking:r-first, tool:mid-tool-1, thinking:r-second]!
+    act(() => {
+      const midPart = setup.view.chat!.activeTurn!.responseParts[1]
+      if (midPart.kind === 'toolCall') {
+        midPart.toolCall = {
+          toolCallId: 'mid-tool-1',
+          toolName: 'runCommand',
+          displayName: 'Run command',
+          status: 'pending-confirmation' as ToolCallStatus.PendingConfirmation,
+          invocationMessage: 'Running check',
+        }
+      }
+      setup.emit()
+    })
+
+    // Second reasoning card stays expanded AND restores focus to its Copy code button!
+    const copyBtnAfterSplit = screen.getByRole('button', { name: 'Copy code' })
+    expect(copyBtnAfterSplit).toBeVisible()
+    expect(document.activeElement).toBe(copyBtnAfterSplit)
+
+    // Now focus the second card's expand/collapse toggle button, then approve the middle tool back to `running` (reverse merge)!
+    const toggleButtons = screen.getAllByRole('button', { name: /thinking window|thinking process/i })
+    const secondCardToggle = toggleButtons.at(-1)!
+    secondCardToggle.focus()
+    expect(document.activeElement).toBe(secondCardToggle)
+
+    act(() => {
+      const midPart = setup.view.chat!.activeTurn!.responseParts[1]
+      if (midPart.kind === 'toolCall') {
+        midPart.toolCall = {
+          toolCallId: 'mid-tool-1',
+          toolName: 'runCommand',
+          displayName: 'Run command',
+          status: 'running' as ToolCallStatus.Running,
+          confirmed: 'not-needed' as ToolCallConfirmationReason.NotNeeded,
+          invocationMessage: 'Running check',
+        }
+      }
+      setup.emit()
+    })
+
+    // Merged card retains expanded mode AND restores focus to the merged card's expand/rolling toggle button!
+    const mergedToggle = screen.getByRole('button', { name: 'Restore rolling thinking window' })
+    expect(mergedToggle).toHaveAttribute('aria-pressed', 'true')
+    expect(document.activeElement).toBe(mergedToggle)
+  })
+
   it('memoizes queued message image validation across streaming markdown deltas while invalidating on attachment change', async () => {
     const setup = fixture()
     const tinyPngBase64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='

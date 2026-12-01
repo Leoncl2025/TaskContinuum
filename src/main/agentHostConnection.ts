@@ -63,7 +63,12 @@ const legacyReadCommandSchema = commandSchema.extend({
 }).strict()
 const ledgerSchema = z.object({ schemaVersion: z.literal(2), target: agentHostTargetSchema, commands: z.array(commandSchema).max(1000) }).strict()
 const legacyReadLedgerSchema = z.object({ schemaVersion: z.literal(2), target: agentHostTargetSchema, commands: z.array(legacyReadCommandSchema).max(1000) }).strict()
-const queueLedgerSchema = z.object({ schemaVersion: z.literal(1), target: agentHostTargetSchema, commands: z.array(commandSchema).max(1000) }).strict()
+const queueLedgerSchema = z.object({
+  schemaVersion: z.literal(1),
+  target: agentHostTargetSchema,
+  commands: z.array(commandSchema).max(1000),
+  evicted: z.boolean().optional(),
+}).strict()
 const cacheSchema = z.discriminatedUnion('schemaVersion', [
   z.object({ schemaVersion: z.literal(2), target: agentHostTargetSchema, chat: z.unknown() }).strict(),
   z.object({ schemaVersion: z.literal(3), target: agentHostTargetSchema, chat: z.unknown(), history: snapshotHistoryPageSchema.optional() }).strict(),
@@ -107,6 +112,7 @@ export class AgentHostConnection {
   private activeTerminals = new Set<string>()
   private commands: Command[] = []
   private queueCommands: Command[] = []
+  private queueEvicted = false
   private loaded?: Promise<void>
   private writing: Promise<void> = Promise.resolve()
   private sending = false
@@ -559,6 +565,7 @@ export class AgentHostConnection {
       try {
         const savedQueue = queueLedgerSchema.parse(await readJsonBounded(`${this.file}.queue-commands.json`))
         if (agentHostKey(savedQueue.target) !== agentHostKey(this.target)) throw new Error('Queue ledger identity changed.')
+        if (savedQueue.evicted) this.queueEvicted = true
         for (const item of savedQueue.commands) {
           queueById.set(item.id, item.state === 'pending' ? { ...item, state: 'uncertain' } : item)
         }
@@ -594,6 +601,7 @@ export class AgentHostConnection {
           throw new Error('Agent Host delivery records are unreadable. No message was sent.')
         }
       }
+      if (queueById.size > 1000) this.queueEvicted = true
       this.queueCommands = [...queueById.values()].slice(-1000)
       try {
         const saved = cacheSchema.parse(await readJsonBounded(`${this.file}.cache.json`, AGENT_HOST_LIMITS.cacheBytes))
@@ -625,9 +633,14 @@ export class AgentHostConnection {
       }
     }
     const ledger = ledgerSchema.parse({ schemaVersion: 2, target: this.target, commands: mainCommands })
-    const queueLedger = queueLedgerSchema.parse({ schemaVersion: 1, target: this.target, commands: this.queueCommands })
+    const queueLedger = queueLedgerSchema.parse({
+      schemaVersion: 1,
+      target: this.target,
+      commands: this.queueCommands,
+      ...(this.queueEvicted ? { evicted: true } : {}),
+    })
     const operation = this.writing.then(async () => {
-      if (queueLedger.commands.length > 0) {
+      if (queueLedger.commands.length > 0 || queueLedger.evicted) {
         await writeJsonAtomic(`${this.file}.queue-commands.json`, queueLedger)
       }
       await writeJsonAtomic(`${this.file}.commands.json`, ledger)
@@ -1350,13 +1363,33 @@ export class AgentHostConnection {
       if (this.readOnly || this.unresolvedCommand !== undefined) {
         throw new Error('The original chat is read-only or has an uncertain delivery.')
       }
+      // Check live + historical Host state on ledger miss so evicted or cross-client IDs can never be re-enqueued.
+      const alreadyOnHost = this.hasVerifiedQueue(id)
+        || this.hasVerifiedTurn(id)
+        || (this.queueEvicted && await this.originalHasTurn(id, active, true))
+      if (this.current !== active || !this.connected) {
+        throw new Error('The connection changed before queueing. Nothing was queued.')
+      }
+      if (alreadyOnHost) {
+        throw new Error('This message ID already exists in the original chat; it was not replayed.')
+      }
       if (this.chat.queuedCount >= MAX_QUEUED_CHAT_MESSAGES) {
         throw new AgentHostQueueLimitError(MAX_QUEUED_CHAT_MESSAGES)
       }
+      // Guarantee unresolved queue records always fit into .commands.json (<=1000) for strict v2 downgrade safety.
+      if (this.commands.length >= 1000) {
+        throw new Error('Delivery record limit reached. No message was queued.')
+      }
       while (this.queueCommands.length >= 1000) {
-        const evictIndex = this.queueCommands.findIndex((item) => item.state !== 'pending' && item.state !== 'uncertain')
-        if (evictIndex < 0) throw new Error('Delivery record limit reached. No message was queued.')
-        this.queueCommands.splice(evictIndex, 1)
+        const failedOrAbandonedIdx = this.queueCommands.findIndex(
+          (item) => (item.state === 'failed' || item.state === 'abandoned') && !this.chat.hasQueuedMessage(item.id),
+        )
+        const confirmedNotQueuedIdx = failedOrAbandonedIdx >= 0
+          ? failedOrAbandonedIdx
+          : this.queueCommands.findIndex((item) => item.state === 'confirmed' && !this.chat.hasQueuedMessage(item.id))
+        if (confirmedNotQueuedIdx < 0) throw new Error('Delivery record limit reached. No message was queued.')
+        if (this.queueCommands[confirmedNotQueuedIdx].state === 'confirmed') this.queueEvicted = true
+        this.queueCommands.splice(confirmedNotQueuedIdx, 1)
       }
       step = 'ledger'
       record = { id, hash, state: 'pending' }
@@ -1512,12 +1545,22 @@ export class AgentHostConnection {
         throw new Error('The queued message could not be cancelled.')
       }
       if (this.chat.hasQueuedMessage(checkedId)) await this.waitForQueuedRemoved(checkedId, active)
+      await this.markQueueRecordCancelled(checkedId)
       return
     }
     const expected: { seq?: number } = {}
     const confirmation = this.waitForQueuedRemoved(checkedId, active, expected)
     expected.seq = active.client.dispatch(this.target.chatId, action).clientSeq
     await confirmation
+    await this.markQueueRecordCancelled(checkedId)
+  }
+
+  private async markQueueRecordCancelled(id: string): Promise<void> {
+    const existing = this.queueCommands.find((item) => item.id === id)
+    if (existing && existing.state === 'confirmed') {
+      existing.state = 'abandoned'
+      await this.save()
+    }
   }
 
   private waitForQueued(id: string, active: NonNullable<typeof this.current>): Promise<void> {
@@ -1563,10 +1606,20 @@ export class AgentHostConnection {
     expected?: { readonly seq?: number },
   ): Promise<void> {
     return new Promise((resolve, reject) => {
+      let serverRemoveSettleTimer: ReturnType<typeof setTimeout> | undefined
+      let serverRemovedWithoutOrigin = false
       const timer = setTimeout(() => {
         stop()
         reject(new Error('Queued message removal was not confirmed by the Agent Host.'))
       }, TURN_CONFIRMATION_TIMEOUT_MS)
+      const settleServerRemoval = () => {
+        stop()
+        if (this.chat.hasPromotedOrTurn(id)) {
+          reject(new AgentHostQueuedMessageAlreadyStartedError())
+        } else {
+          reject(new AgentHostQueuedMessageNotFoundError())
+        }
+      }
       const check = (event?: AgentHostEvent) => {
         if (event?.type === 'action' && event.envelope.channel === this.target.chatId) {
           const { action, origin, rejectionReason } = event.envelope
@@ -1581,21 +1634,36 @@ export class AgentHostConnection {
           if (action.type === 'chat/pendingMessageRemoved' && 'id' in action && action.id === id) {
             if (rejectionReason !== undefined) {
               stop()
-              reject(
-                this.chat.hasPromotedOrTurn(id)
-                  ? new AgentHostQueuedMessageAlreadyStartedError()
-                  : new Error(rejectionReason || 'The Agent Host could not remove the queued message.'),
-              )
+              if (this.chat.hasPromotedOrTurn(id)) {
+                reject(new AgentHostQueuedMessageAlreadyStartedError())
+              } else if (serverRemovedWithoutOrigin) {
+                reject(new AgentHostQueuedMessageNotFoundError())
+              } else {
+                reject(new Error(rejectionReason || 'The Agent Host could not remove the queued message.'))
+              }
               return
             }
-            // Server-emitted pendingMessageRemoved (origin === undefined) means the Host consumed the queued message.
+            // Server-emitted pendingMessageRemoved (origin === undefined) indicates either turn consumption
+            // (followed shortly by chat/turnStarted) or Host-side withdrawal (no turnStarted).
             if (origin === undefined) {
-              stop()
-              reject(new AgentHostQueuedMessageAlreadyStartedError())
+              if (this.chat.hasPromotedOrTurn(id)) {
+                stop()
+                reject(new AgentHostQueuedMessageAlreadyStartedError())
+                return
+              }
+              serverRemovedWithoutOrigin = true
+              serverRemoveSettleTimer ??= setTimeout(settleServerRemoval, 60)
+              serverRemoveSettleTimer.unref?.()
               return
             }
             if (expected) {
               if (expected.seq !== undefined && origin.clientId === active.clientId && origin.clientSeq === expected.seq) {
+                if (serverRemovedWithoutOrigin) {
+                  // Server already removed/consumed the item before our cancel landed; wait for turnStarted or settle as NotFound.
+                  serverRemoveSettleTimer ??= setTimeout(settleServerRemoval, 60)
+                  serverRemoveSettleTimer.unref?.()
+                  return
+                }
                 stop()
                 if (this.chat.hasPromotedOrTurn(id)) {
                   reject(new AgentHostQueuedMessageAlreadyStartedError())
@@ -1608,7 +1676,7 @@ export class AgentHostConnection {
           }
         }
         // Only fall back to mirror disappearance after owner gateway already verified the exact origin receipt.
-        if (!expected && !this.chat.hasQueuedMessage(id)) {
+        if (!expected && !serverRemovedWithoutOrigin && !this.chat.hasQueuedMessage(id)) {
           stop()
           if (this.chat.hasPromotedOrTurn(id)) {
             reject(new AgentHostQueuedMessageAlreadyStartedError())
@@ -1621,7 +1689,11 @@ export class AgentHostConnection {
         }
       }
       const unlisten = this.listen(check)
-      const stop = () => { clearTimeout(timer); unlisten() }
+      const stop = () => {
+        clearTimeout(timer)
+        if (serverRemoveSettleTimer !== undefined) clearTimeout(serverRemoveSettleTimer)
+        unlisten()
+      }
       check()
     })
   }

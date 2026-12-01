@@ -48,6 +48,7 @@ export async function startAgentHostFixture(initializeMeta?: Record<string, unkn
   let loseNextSend = false
   let acceptAndLoseNextSend = false
   let consumeOnNextRemove = false
+  let withdrawOnNextRemove = false
   let stallRoot = false
   let modelQueries = 0
   let failModels = false
@@ -159,6 +160,12 @@ export async function startAgentHostFixture(initializeMeta?: Record<string, unkn
           socket.terminate()
           return
         }
+        if (withdrawOnNextRemove && dispatched.type === 'chat/pendingMessageRemoved') {
+          withdrawOnNextRemove = false
+          // Server withdraws the queued message without starting any turn (origin: undefined).
+          action({ type: 'chat/pendingMessageRemoved', kind: 'queued', id: dispatched.id })
+          return
+        }
         if (consumeOnNextRemove && dispatched.type === 'chat/pendingMessageRemoved') {
           consumeOnNextRemove = false
           const queuedEntry = chat.queuedMessages?.find((item) => item.id === dispatched.id)
@@ -248,5 +255,5 @@ export async function startAgentHostFixture(initializeMeta?: Record<string, unkn
       terminals.set(resource, { ...state, claim: { kind: 'session', session: sessionId, chat: 'ahp-chat:/private-other' } } as TerminalState)
     },
     terminalSubscriptions: (resource: string) => terminalSubscriptions.get(resource) ?? 0,
-    drop: () => { for (const socket of sockets.clients) socket.terminate() }, loseNextSend: () => { loseNextSend = true }, acceptAndLoseNextSend: () => { acceptAndLoseNextSend = true }, consumeOnNextRemove: () => { consumeOnNextRemove = true }, stallRoot: () => { stallRoot = true }, draft: (text: string, selection: Pick<Message, 'model' | 'agent'> = {}) => { chat = { ...chat, draft: { ...selection, text, origin: { kind: MessageKind.User } } } }, close: async () => { for (const socket of sockets.clients) socket.terminate(); sockets.close(); await new Promise<void>((resolve) => server.close(() => resolve())) } }
+    drop: () => { for (const socket of sockets.clients) socket.terminate() }, loseNextSend: () => { loseNextSend = true }, acceptAndLoseNextSend: () => { acceptAndLoseNextSend = true }, consumeOnNextRemove: () => { consumeOnNextRemove = true }, withdrawOnNextRemove: () => { withdrawOnNextRemove = true }, stallRoot: () => { stallRoot = true }, draft: (text: string, selection: Pick<Message, 'model' | 'agent'> = {}) => { chat = { ...chat, draft: { ...selection, text, origin: { kind: MessageKind.User } } } }, close: async () => { for (const socket of sockets.clients) socket.terminate(); sockets.close(); await new Promise<void>((resolve) => server.close(() => resolve())) } }
 }

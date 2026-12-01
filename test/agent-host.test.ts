@@ -675,6 +675,13 @@ describe('Agent Host endpoints', () => {
       await connection.queue(secondQueuedId, 'Consumed by Host before cancel lands', undefined, async () => {}, undefined, { id: 'gpt-6' })
       host.consumeOnNextRemove()
       await expect(connection.removeQueued(secondQueuedId, async () => {})).rejects.toThrow(/already started as a turn/i)
+
+      // Wait for that promoted turn to become active, then verify Host-side withdrawal WITHOUT turnStarted reports NotFound (not AlreadyStarted)!
+      await expect.poll(() => connection.view.chat?.activeTurn).toBeDefined()
+      const withdrawnQueuedId = randomUUID()
+      await connection.queue(withdrawnQueuedId, 'Withdrawn by Host automation without starting turn', undefined, async () => {}, undefined, { id: 'gpt-6' })
+      host.withdrawOnNextRemove()
+      await expect(connection.removeQueued(withdrawnQueuedId, async () => {})).rejects.toThrow(/no longer in the queue/i)
     } finally {
       await connection.close()
       await host.close()
@@ -739,6 +746,11 @@ describe('Agent Host endpoints', () => {
       const finalSendId = randomUUID()
       await connection.send(finalSendId, 'Immediate send #1000 still works', undefined, async () => {}, undefined, { id: 'gpt-6' })
 
+      // Once .commands.json reaches all 1,000 send slots, queue() refuses up-front so an un-mirrorable uncertain record can never be created!
+      await expect(
+        connection.queue(randomUUID(), 'Cannot mirror at 1000 send slots', undefined, async () => {}, undefined, { id: 'gpt-6' }),
+      ).rejects.toThrow(/Delivery record limit reached/i)
+
       // Also verify an uncertain queue record on a fresh profile stays readable AND preserves uncertain block for fe19922!
       const uncertainRoot = await mkdtemp(join(tmpdir(), 'continuum-ahp-downgrade-uncertain-'))
       const uncertainStem = join(uncertainRoot, 'agent-host', createHash('sha256').update(agentHostKey(target)).digest('hex'))
@@ -761,6 +773,86 @@ describe('Agent Host endpoints', () => {
       }
     } finally {
       await connection.close()
+      await host.close()
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
+  it('prevents re-enqueueing an already-executed queue ID even after .queue-commands.json capacity eviction and across paged history', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'continuum-ahp-queue-eviction-guard-'))
+    const host = await startAgentHostFixture()
+    const target = { sessionId: host.sessionId, chatId: host.chatId, owner: { clientId: randomUUID(), machineName: 'Owner-B' } }
+    const fileStem = join(root, 'agent-host', createHash('sha256').update(agentHostKey(target)).digest('hex'))
+
+    const firstConn = new AgentHostConnection(target, root, (signal) => connectLocalAgentHost(host.endpoint, signal))
+    try {
+      await firstConn.open()
+      const initialTurnId = randomUUID()
+      await firstConn.send(initialTurnId, 'Initial turn', undefined, async () => {}, undefined, { id: 'gpt-6' })
+
+      // Queue, promote to a brand-new turnId, and complete `executedQueueId`.
+      const executedQueueId = randomUUID()
+      await firstConn.queue(executedQueueId, 'Execute once and never replay', undefined, async () => {}, undefined, { id: 'gpt-6' })
+      const queuedMsg = firstConn.view.chat!.queuedMessages![0].message
+      host.action({ type: 'chat/turnComplete', turnId: initialTurnId, duration: 5 })
+      const promotedTurnId = randomUUID()
+      host.action({
+        type: 'chat/turnStarted',
+        turnId: promotedTurnId,
+        startedAt: new Date().toISOString(),
+        message: queuedMsg,
+        queuedMessageId: executedQueueId,
+      })
+      host.action({ type: 'chat/turnComplete', turnId: promotedTurnId, duration: 5 })
+      await expect.poll(() => firstConn.view.chat?.activeTurn).toBeUndefined()
+      await firstConn.close()
+
+      // Pad .queue-commands.json to 1,000 confirmed entries (with executedQueueId at index 0) AND page older history on the Host!
+      const existingQueueLedger = JSON.parse(await readFile(`${fileStem}.queue-commands.json`, 'utf8')) as {
+        schemaVersion: 1
+        target: typeof target
+        commands: { id: string; hash: string; state: string }[]
+      }
+      expect(existingQueueLedger.commands[0]?.id).toBe(executedQueueId)
+      while (existingQueueLedger.commands.length < 1000) {
+        existingQueueLedger.commands.push({
+          id: randomUUID(),
+          hash: createHash('sha256').update(`pad-${existingQueueLedger.commands.length}`).digest('hex'),
+          state: 'confirmed',
+        })
+      }
+      await writeFile(`${fileStem}.queue-commands.json`, JSON.stringify(existingQueueLedger))
+
+      // Add newer turns and window Host history so `promotedTurnId` sits behind `turnsNextCursor` (paged older history)!
+      for (let i = 0; i < 4; i++) {
+        const tid = randomUUID()
+        host.action({ type: 'chat/turnStarted', turnId: tid, startedAt: new Date().toISOString(), message: { text: `Later ${i}`, origin: { kind: 0 } } })
+        host.action({ type: 'chat/turnComplete', turnId: tid, duration: 1 })
+      }
+      host.historyWindow(2, 5)
+
+      const secondConn = new AgentHostConnection(target, root, (signal) => connectLocalAgentHost(host.endpoint, signal))
+      try {
+        await secondConn.open()
+        const activeId = randomUUID()
+        await secondConn.send(activeId, 'Active turn during eviction', undefined, async () => {}, undefined, { id: 'gpt-6' })
+
+        // Enqueue one new item -> triggers eviction of index 0 (`executedQueueId`) from .queue-commands.json!
+        const triggerEvictId = randomUUID()
+        await secondConn.queue(triggerEvictId, 'Triggers eviction of oldest confirmed queue entry', undefined, async () => {}, undefined, { id: 'gpt-6' })
+
+        const countBefore = host.dispatches.filter((item) => (item as { type?: string }).type === 'chat/pendingMessageSet').length
+        // Retrying the evicted `executedQueueId` (same content!) MUST check Host history (`containsTurn`), find `_meta.taskcontinuumSubmissionId`, and refuse without dispatching!
+        await expect(
+          secondConn.queue(executedQueueId, 'Execute once and never replay', undefined, async () => {}, undefined, { id: 'gpt-6' }),
+        ).rejects.toThrow(/already exists in the original chat/i)
+        const countAfter = host.dispatches.filter((item) => (item as { type?: string }).type === 'chat/pendingMessageSet').length
+        expect(countAfter).toBe(countBefore)
+      } finally {
+        await secondConn.close()
+      }
+    } finally {
+      await firstConn.close()
       await host.close()
       await rm(root, { recursive: true, force: true })
     }
