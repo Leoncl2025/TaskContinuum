@@ -1,3 +1,4 @@
+import { z } from 'zod'
 import { chatReducer } from '@microsoft/agent-host-protocol'
 import type { ActionEnvelope, ChatAction, ChatState, ChatTurnStartedAction, ChatTurnsLoadedAction, Message, ResponsePart, Snapshot } from '@microsoft/agent-host-protocol'
 import { sanitizeInheritedModelSelection } from '../shared/agentHostModelConfig'
@@ -68,15 +69,21 @@ export class AgentHostChatState {
     return this.hasQueuedMessage(id) || this.hasPromotedOrTurn(id)
   }
   knownSubmissionIds(): string[] {
-    const ids = new Set<string>(this.turnBySubmissionId.keys())
-    for (const item of this.state?.queuedMessages ?? []) {
-      ids.add(item.id)
-      const metaId = messageSubmissionId(item.message)
-      if (metaId) ids.add(metaId)
+    const ids = new Set<string>()
+    const addIfUuid = (candidate: string | undefined): void => {
+      if (candidate && z.uuid().safeParse(candidate).success) ids.add(candidate)
     }
-    const activeMetaId = this.state?.activeTurn ? messageSubmissionId(this.state.activeTurn.message) : undefined
-    if (activeMetaId) ids.add(activeMetaId)
-    for (const queuedId of this.livePromotedByQueueId.keys()) ids.add(queuedId)
+    for (const turnId of this.turnIds) addIfUuid(turnId)
+    for (const subId of this.turnBySubmissionId.keys()) addIfUuid(subId)
+    for (const item of this.state?.queuedMessages ?? []) {
+      addIfUuid(item.id)
+      addIfUuid(messageSubmissionId(item.message))
+    }
+    if (this.state?.activeTurn) {
+      addIfUuid(this.state.activeTurn.id)
+      addIfUuid(messageSubmissionId(this.state.activeTurn.message))
+    }
+    for (const queuedId of this.livePromotedByQueueId.keys()) addIfUuid(queuedId)
     return [...ids]
   }
   get selection(): Pick<Message, 'agent' | 'model'> | undefined {

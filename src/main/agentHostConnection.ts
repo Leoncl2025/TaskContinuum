@@ -26,6 +26,7 @@ import {
   AgentHostQueuedMessageAlreadyStartedError,
   AgentHostQueuedMessageNotFoundError,
   AgentHostTurnNotDispatchedError,
+  BOUNDED_QUEUE_DEDUP_CAPABILITY,
   QUEUE_DELIVERY_CAPABILITY,
   queueDeliveryReceiptSchema,
   REMOVE_QUEUE_METHOD,
@@ -35,6 +36,7 @@ import {
   SUBMIT_TURN_METHOD,
   TURN_DELIVERY_CAPABILITY,
   turnDeliveryReceiptSchema,
+  VERIFY_HISTORY_META_KEY,
 } from './agentHostDelivery'
 import {
   AgentHostSnapshotSupersededError, SNAPSHOT_TRANSFER_LIMITS, SNAPSHOT_TRANSFER_METHODS, chatSnapshotCacheCapabilitySchema, chunkedSnapshotCapabilitySchema,
@@ -683,51 +685,59 @@ export class AgentHostConnection {
     return operation
   }
 
-  private recordEvictedQueueId(id: string): void {
-    if (this.evictedQueueIds.has(id)) return
+  private recordEvictedQueueId(id: string): boolean {
+    if (!z.uuid().safeParse(id).success) return false
+    if (this.evictedQueueIds.has(id)) return false
+    let overflowed = false
     if (this.evictedQueueIds.size >= MAX_EVICTED_QUEUE_IDS) {
       const oldest = this.evictedQueueIds.values().next().value
       if (oldest !== undefined) this.evictedQueueIds.delete(oldest)
       this.untrackedQueueEviction = true
+      overflowed = true
     }
     this.evictedQueueIds.add(id)
+    return overflowed
+  }
+
+  private harvestKnownQueueIdsFromLoadedHistory(): void {
+    let overflowed = false
+    for (const knownId of this.chat.knownSubmissionIds()) {
+      if (!this.queueCommands.some((item) => item.id === knownId)) {
+        if (this.recordEvictedQueueId(knownId)) overflowed = true
+      }
+    }
+    if (!overflowed && this.evictedQueueIds.size <= MAX_EVICTED_QUEUE_IDS) {
+      this.untrackedQueueEviction = false
+    }
   }
 
   private async verifyUntrackedQueueMembership(id: string, active: ActiveConnection): Promise<boolean> {
     if (this.current !== active) throw new Error('The connection changed before queueing. Nothing was queued.')
-    if (this.historyPage && this.pagedHistory) {
-      const found = historyContainsTurnResponseSchema.parse(await this.requestExtension(active, SNAPSHOT_TRANSFER_METHODS.containsTurn, {
-        channel: this.target.chatId, turnId: id,
-      }))
-      if (this.current !== active || found.epoch !== this.historyPage.epoch) {
-        throw new Error('The original history changed while checking delivery. Reconnect before queueing.')
+    if (this.chat.hasSubmission(id)) {
+      if (!this.chat.nativeHistoryCursor && !this.historyPage?.beforeTurnId && this.untrackedQueueEviction) {
+        this.harvestKnownQueueIdsFromLoadedHistory()
+        await this.save()
       }
-      return found.found
+      return true
     }
-    if (this.chat.hasSubmission(id)) return true
     let scannedPages = 0
     while (this.chat.nativeHistoryCursor && !this.chat.hasSubmission(id)) {
       if (scannedPages >= MAX_UNTRACKED_DEDUP_PAGES) {
-        throw new AgentHostQueueNotDispatchedError('unavailable', {
-          cause: new Error('Earlier chat history exceeds the deduplication scan budget on this migrated profile. Load earlier messages before queueing.'),
-        })
+        throw new AgentHostQueueNotDispatchedError(
+          'unavailable',
+          undefined,
+          'Earlier chat history exceeds the deduplication scan budget on this migrated profile. Load earlier messages before queueing.',
+        )
       }
       scannedPages += 1
       await this.fetchNativeHistory(active)
       if (this.current !== active) throw new Error('The connection changed before queueing. Nothing was queued.')
     }
     const found = this.chat.hasSubmission(id)
-    if (!this.chat.nativeHistoryCursor) {
-      // Complete chat history is now indexed; capture all historical submission IDs into the O(1) evictedIds ring so future queues never page again.
-      for (const knownId of this.chat.knownSubmissionIds()) {
-        if (!this.queueCommands.some((item) => item.id === knownId)) {
-          this.recordEvictedQueueId(knownId)
-        }
-      }
-      if (this.evictedQueueIds.size < MAX_EVICTED_QUEUE_IDS) {
-        this.untrackedQueueEviction = false
-        await this.save()
-      }
+    if (!this.chat.nativeHistoryCursor && this.untrackedQueueEviction) {
+      // Complete chat history is now indexed; capture all historical turn/submission UUIDs into evictedIds so future queues never page again.
+      this.harvestKnownQueueIdsFromLoadedHistory()
+      await this.save()
     }
     return found
   }
@@ -1390,7 +1400,7 @@ export class AgentHostConnection {
     authorize: () => Promise<void>,
     actor?: { clientId: string; machineName: string; username?: string; displayName?: string },
     model?: ModelSelection,
-    remoteOrigin?: { relay?: RelayToolToCaller; acknowledgeDelivery?: boolean },
+    remoteOrigin?: { relay?: RelayToolToCaller; acknowledgeDelivery?: boolean; requireBoundedHistoryCheck?: boolean },
   ): Promise<void> {
     const command = {
       ...chatSubmissionSchema.parse({ id, text, ...(images?.length ? { images } : {}) }),
@@ -1440,11 +1450,11 @@ export class AgentHostConnection {
       const prior = this.queueCommands.find((item) => item.id === id) ?? this.commands.find((item) => item.id === id)
       if (prior) {
         if (prior.hash !== hash) {
-          throw new AgentHostQueueNotDispatchedError('validation', { cause: new Error('This message ID belongs to different content.') })
+          throw new AgentHostQueueNotDispatchedError('validation', undefined, 'This message ID belongs to different content.')
         }
         if (prior.state === 'confirmed') return
         if (prior.state === 'failed' || prior.state === 'abandoned') {
-          throw new AgentHostQueueNotDispatchedError('duplicate', { cause: new Error('This message was already attempted. Inspect the original; it was not replayed.') })
+          throw new AgentHostQueueNotDispatchedError('validation', undefined, 'This message was already attempted. Inspect the original; it was not replayed.')
         }
         throw new Error('This message was already attempted. Inspect the original; it was not replayed.')
       }
@@ -1452,15 +1462,33 @@ export class AgentHostConnection {
         throw new Error('The original chat is read-only or has an uncertain delivery.')
       }
       if (this.evictedQueueIds.has(id) || this.hasVerifiedQueue(id) || this.hasVerifiedTurn(id)) {
-        throw new AgentHostQueueNotDispatchedError('duplicate')
+        throw new AgentHostQueueNotDispatchedError('validation', undefined, 'This message ID already exists in the original chat; it was not replayed.')
       }
-      if (this.untrackedQueueEviction) {
-        const foundInHistory = await this.verifyUntrackedQueueMembership(id, active)
-        if (this.current !== active || !this.connected) {
-          throw new Error('The connection changed before queueing. Nothing was queued.')
-        }
-        if (foundInHistory) {
-          throw new AgentHostQueueNotDispatchedError('duplicate')
+      const isGateway = this.isGateway
+      let forwardBoundedCheckToOwner = false
+      if (this.untrackedQueueEviction || remoteOrigin?.requireBoundedHistoryCheck) {
+        if (isGateway) {
+          if (!this.historyPage?.beforeTurnId) {
+            // Entire history is already present in caller's loaded window; harvest locally with zero RPCs.
+            this.harvestKnownQueueIdsFromLoadedHistory()
+            await this.save()
+          } else if (this.initialized?._meta?.taskcontinuumBoundedQueueDedup === BOUNDED_QUEUE_DEDUP_CAPABILITY.taskcontinuumBoundedQueueDedup) {
+            forwardBoundedCheckToOwner = true
+          } else {
+            throw new AgentHostQueueNotDispatchedError(
+              'unavailable',
+              undefined,
+              'Update Task Continuum on the owner device or load earlier messages before queueing on this migrated session.',
+            )
+          }
+        } else {
+          const foundInHistory = await this.verifyUntrackedQueueMembership(id, active)
+          if (this.current !== active || !this.connected) {
+            throw new Error('The connection changed before queueing. Nothing was queued.')
+          }
+          if (foundInHistory) {
+            throw new AgentHostQueueNotDispatchedError('validation', undefined, 'This message ID already exists in the original chat; it was not replayed.')
+          }
         }
       }
       if (this.chat.queuedCount >= MAX_QUEUED_CHAT_MESSAGES) {
@@ -1501,7 +1529,6 @@ export class AgentHostConnection {
         }
         this.validateModel(command.model, catalog.models)
       }
-      const isGateway = this.isGateway
       const selection = isGateway ? undefined : this.chat.selection
       const selectedModel = command.model ?? (isGateway ? undefined : this.inheritedModel(selection?.model, active))
       const attachments: MessageEmbeddedResourceAttachment[] | undefined = command.images?.map((image) => ({
@@ -1525,6 +1552,7 @@ export class AgentHostConnection {
           _meta: {
             [SUBMISSION_ID_META_KEY]: id,
             ...(actor ? { taskcontinuumActor: actor } : {}),
+            ...(forwardBoundedCheckToOwner ? { [VERIFY_HISTORY_META_KEY]: true } : {}),
           },
         },
       }

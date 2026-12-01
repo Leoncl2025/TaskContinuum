@@ -5,7 +5,9 @@ export const TURN_DELIVERY_CAPABILITY = { taskcontinuumTurnDelivery: 1 } as cons
 export const SUBMIT_QUEUE_METHOD = 'taskcontinuum/submitQueuedMessage'
 export const REMOVE_QUEUE_METHOD = 'taskcontinuum/removeQueuedMessage'
 export const QUEUE_DELIVERY_CAPABILITY = { taskcontinuumQueueDelivery: 1 } as const
+export const BOUNDED_QUEUE_DEDUP_CAPABILITY = { taskcontinuumBoundedQueueDedup: 1 } as const
 export const SUBMISSION_ID_META_KEY = 'taskcontinuumSubmissionId'
+export const VERIFY_HISTORY_META_KEY = 'taskcontinuumVerifyHistory'
 
 const rejectionMessages = {
   models: 'No turn was sent. The model or its configuration was rejected by the owner Host.',
@@ -39,7 +41,6 @@ const queueRejectionMessages = {
   models: 'No message was queued. The model or its configuration was rejected by the owner Host.',
   authorization: 'No message was queued. Access to the owner chat changed.',
   validation: 'No message was queued. The message parameters were rejected before dispatch.',
-  duplicate: 'This message ID already exists in the original chat; it was not replayed.',
   busy: 'Another delivery or review is in progress for this chat. Retry once it settles.',
   limit: 'Queue limit reached on the owner chat. Wait for queued items to run or cancel one first.',
   unavailable: 'No message was queued. The owner chat was not ready for this message.',
@@ -52,13 +53,13 @@ export const queueDeliveryReceiptSchema = z.discriminatedUnion('status', [
   z.object({
     status: z.literal('rejected'),
     id: z.uuid(),
-    reason: z.enum(['models', 'authorization', 'validation', 'duplicate', 'busy', 'limit', 'unavailable']),
+    reason: z.enum(['models', 'authorization', 'validation', 'busy', 'limit', 'unavailable']),
   }).strict(),
 ])
 
 export class AgentHostQueueNotDispatchedError extends Error {
-  constructor(readonly reason: QueueRejectionReason, options?: ErrorOptions) {
-    super(queueRejectionMessages[reason], options)
+  constructor(readonly reason: QueueRejectionReason, options?: ErrorOptions, customMessage?: string) {
+    super(customMessage ?? queueRejectionMessages[reason], options)
     this.name = 'AgentHostQueueNotDispatchedError'
   }
 

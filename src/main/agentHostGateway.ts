@@ -23,11 +23,13 @@ import {
   AgentHostQueuedMessageAlreadyStartedError,
   AgentHostQueuedMessageNotFoundError,
   AgentHostTurnNotDispatchedError,
+  BOUNDED_QUEUE_DEDUP_CAPABILITY,
   QUEUE_DELIVERY_CAPABILITY,
   REMOVE_QUEUE_METHOD,
   SUBMIT_QUEUE_METHOD,
   SUBMIT_TURN_METHOD,
   TURN_DELIVERY_CAPABILITY,
+  VERIFY_HISTORY_META_KEY,
 } from './agentHostDelivery'
 import type { RemoveQueuedRejectionReason } from './agentHostDelivery'
 import {
@@ -505,7 +507,7 @@ export function attachAgentHostGateway(server: Server, options: AgentHostGateway
                 }
               }
               result = request.method === 'initialize'
-                ? { ...connection.handshake, snapshots: ready.map((item) => item.snapshot), _meta: { ...TURN_DELIVERY_CAPABILITY, ...QUEUE_DELIVERY_CAPABILITY, taskcontinuumCanSend: initialAccess.canSend, taskcontinuumModelSelection: true, taskcontinuumModelConfig: true, taskcontinuumStreamedSendValidation: true, taskcontinuumChunkedChatSnapshot: snapshotStore.capability, taskcontinuumPagedChatHistory: { version: 1 }, taskcontinuumChatSnapshotCache: { version: 1 }, taskcontinuumCollaboration: { version: 1, nativeSource: true, ...(detachTools ? TOOL_RELAY_CAPABILITY : {}) } } }
+                ? { ...connection.handshake, snapshots: ready.map((item) => item.snapshot), _meta: { ...TURN_DELIVERY_CAPABILITY, ...QUEUE_DELIVERY_CAPABILITY, ...BOUNDED_QUEUE_DEDUP_CAPABILITY, taskcontinuumCanSend: initialAccess.canSend, taskcontinuumModelSelection: true, taskcontinuumModelConfig: true, taskcontinuumStreamedSendValidation: true, taskcontinuumChunkedChatSnapshot: snapshotStore.capability, taskcontinuumPagedChatHistory: { version: 1 }, taskcontinuumChatSnapshotCache: { version: 1 }, taskcontinuumCollaboration: { version: 1, nativeSource: true, ...(detachTools ? TOOL_RELAY_CAPABILITY : {}) } } }
                 : { type: 'snapshot', snapshots: ready.map((item) => item.snapshot) }
             } else if (request.method === 'ping') {
               z.object({ channel: z.literal('ahp-root://') }).strict().parse(request.params)
@@ -684,12 +686,14 @@ export function attachAgentHostGateway(server: Server, options: AgentHostGateway
                     })) as ChatImageAttachment[] | undefined
                     const command = chatSubmissionSchema.parse({ id: action.id, text: action.message.text, ...(images?.length ? { images } : {}) })
                     const model = agentHostModelSelectionSchema.optional().parse(action.message.model)
-                    const parsedSenderDisplay = z.object({
+                    const parsedMeta = z.object({
                       taskcontinuumActor: z.object({
                         displayName: z.string().trim().min(1).max(80).optional(),
                       }).loose().optional(),
+                      [VERIFY_HISTORY_META_KEY]: z.boolean().optional(),
                     }).loose().safeParse(action.message._meta)
-                    const senderDisplay = parsedSenderDisplay.success ? parsedSenderDisplay.data.taskcontinuumActor?.displayName : undefined
+                    const senderDisplay = parsedMeta.success ? parsedMeta.data.taskcontinuumActor?.displayName : undefined
+                    const requireBoundedHistoryCheck = parsedMeta.success && parsedMeta.data[VERIFY_HISTORY_META_KEY] === true
                     const effectiveActor = senderDisplay
                       ? { ...access.actor, displayName: senderDisplay }
                       : access.actor
@@ -697,7 +701,11 @@ export function attachAgentHostGateway(server: Server, options: AgentHostGateway
                     enteredNativeSend = true
                     await connection.queue(command.id, command.text, command.images, async () => {
                       await requestAuthorization(true)
-                    }, effectiveActor, model, { relay: detachTools ? relayTool : undefined, acknowledgeDelivery: acknowledgeQueue })
+                    }, effectiveActor, model, {
+                      relay: detachTools ? relayTool : undefined,
+                      acknowledgeDelivery: acknowledgeQueue,
+                      requireBoundedHistoryCheck,
+                    })
                     if (acknowledgeQueue) result = { status: 'confirmed', id: command.id }
                   } else if (params.action.type === 'chat/pendingMessageRemoved') {
                     const action = z.object({

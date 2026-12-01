@@ -891,9 +891,18 @@ describe('Agent Host endpoints', () => {
     const ownerFileStem = join(ownerDir, 'agent-host', createHash('sha256').update(agentHostKey(target)).digest('hex'))
     await mkdir(join(ownerDir, 'agent-host'), { recursive: true })
 
-    // Simulate a turn on Host that was promoted from `legacyEvictedId` on e8f9534, then pushed into an older page!
+    // Simulate BOTH a turn promoted with `_meta.taskcontinuumSubmissionId` AND a historical turn identified ONLY by `turnId` (no _meta),
+    // PLUS a valid native non-UUID queued item on the Host!
     const legacyEvictedId = randomUUID()
+    const legacyTurnOnlyId = randomUUID()
     const legacyPromotedTurnId = randomUUID()
+    host.action({
+      type: 'chat/turnStarted',
+      turnId: legacyTurnOnlyId,
+      startedAt: new Date().toISOString(),
+      message: { text: 'Legacy turnId-only turn without _meta', origin: { kind: 0 } },
+    })
+    host.action({ type: 'chat/turnComplete', turnId: legacyTurnOnlyId, duration: 2 })
     host.action({
       type: 'chat/turnStarted',
       turnId: legacyPromotedTurnId,
@@ -907,6 +916,13 @@ describe('Agent Host endpoints', () => {
       host.action({ type: 'chat/turnComplete', turnId: tid, duration: 1 })
     }
     host.historyWindow(2, 5)
+    // Add a valid non-UUID PendingMessage.id on the Host before migration!
+    host.action({
+      type: 'chat/pendingMessageSet',
+      kind: 'queued',
+      id: 'native-non-uuid-queued-item',
+      message: { text: 'Native non-UUID queued item', origin: { kind: 0 } },
+    })
 
     // Write a legacy schemaVersion: 1 .queue-commands.json with 1,000 entries and NO `evicted` property (exact e8f9534 post-eviction file!).
     const v1Commands = Array.from({ length: 1000 }, (_, idx) => ({
@@ -916,7 +932,7 @@ describe('Agent Host endpoints', () => {
     }))
     await writeFile(`${ownerFileStem}.queue-commands.json`, JSON.stringify({ schemaVersion: 1, target, commands: v1Commands }))
 
-    const ownerConnection = new AgentHostConnection(target, ownerDir, (signal) => connectLocalAgentHost(host.endpoint, signal), true)
+    let currentOwner = new AgentHostConnection(target, ownerDir, (signal) => connectLocalAgentHost(host.endpoint, signal), true)
     const gatewayServer = createServer()
     gatewayServer.listen(0, '127.0.0.1')
     await once(gatewayServer, 'listening')
@@ -932,7 +948,7 @@ describe('Agent Host endpoints', () => {
           actor: { clientId: randomUUID(), machineName: 'Caller-Device', displayName: 'Alice' },
         }
       },
-      connection: async () => ownerConnection,
+      connection: async () => currentOwner,
     })
     const encodedTarget = Buffer.from(JSON.stringify(target)).toString('base64url')
     const remoteConnection = new AgentHostConnection(target, callerDir, (signal) =>
@@ -944,22 +960,44 @@ describe('Agent Host endpoints', () => {
     )
 
     try {
-      await ownerConnection.open()
-      const activeId = randomUUID()
-      await ownerConnection.send(activeId, 'Owner active turn', undefined, async () => {}, undefined, { id: 'gpt-6' })
+      await currentOwner.open()
 
-      // 1. Direct owner upgrade retry of `legacyEvictedId` (not in v1 ledger, in Host older page!) must NOT dispatch a 2nd pendingMessageSet!
+      // 1. Direct owner upgrade retry of `legacyTurnOnlyId` (identified ONLY by turnId without _meta, in Host older page!)
+      //    must NOT dispatch a 2nd pendingMessageSet AND must not fail on the non-UUID native queued item!
       const beforeDispatches = host.dispatches.filter((item) => (item as { type?: string }).type === 'chat/pendingMessageSet').length
       await expect(
-        ownerConnection.queue(legacyEvictedId, 'Legacy promoted turn', undefined, async () => {}, undefined, { id: 'gpt-6' }),
+        currentOwner.queue(legacyTurnOnlyId, 'Legacy turnId-only turn without _meta', undefined, async () => {}, undefined, { id: 'gpt-6' }),
       ).rejects.toThrow(/already exists in the original chat/i)
       expect(host.dispatches.filter((item) => (item as { type?: string }).type === 'chat/pendingMessageSet').length).toBe(beforeDispatches)
 
-      // 2. Remote caller queueing `legacyEvictedId` receives structured `duplicate` rejection — NOT `-32602` and NOT locked in `uncertain`!
+      // Host removes the non-UUID item -> normal immediate send() and close() succeed cleanly (evictedIds contains only valid UUIDs)!
+      host.action({ type: 'chat/pendingMessageRemoved', kind: 'queued', id: 'native-non-uuid-queued-item' })
+      await expect.poll(() => currentOwner.view.chat?.queuedMessages).toBeUndefined()
+      const postMigrationSendId = randomUUID()
+      await currentOwner.send(postMigrationSendId, 'Send after non-UUID migration', undefined, async () => {}, undefined, { id: 'gpt-6' })
+      host.action({ type: 'chat/turnComplete', turnId: postMigrationSendId, duration: 1 })
+      await expect.poll(() => currentOwner.view.chat?.activeTurn).toBeUndefined()
+      await currentOwner.close()
+
+      // Re-window Host history so `legacyTurnOnlyId` is once again behind turnsNextCursor, reopen a fresh Owner connection,
+      // and verify `legacyTurnOnlyId` is STILL rejected in 0 fetchTurns and 0 pendingMessageSet dispatches!
+      host.historyWindow(2, 5)
+      currentOwner = new AgentHostConnection(target, ownerDir, (signal) => connectLocalAgentHost(host.endpoint, signal), true)
+      await currentOwner.open()
+      const activeId = randomUUID()
+      await currentOwner.send(activeId, 'Owner active turn after reopen', undefined, async () => {}, undefined, { id: 'gpt-6' })
+      const fetchesBeforeReopenRetry = host.methods.filter((m) => m === 'fetchTurns').length
+      await expect(
+        currentOwner.queue(legacyTurnOnlyId, 'Legacy turnId-only turn without _meta', undefined, async () => {}, undefined, { id: 'gpt-6' }),
+      ).rejects.toThrow(/already exists in the original chat/i)
+      expect(host.methods.filter((m) => m === 'fetchTurns').length).toBe(fetchesBeforeReopenRetry)
+      expect(host.dispatches.filter((item) => (item as { type?: string }).type === 'chat/pendingMessageSet').length).toBe(beforeDispatches)
+
+      // 2. Remote caller queueing `legacyEvictedId` receives capability-1-compatible `validation` receipt — NOT `-32602` and NOT `uncertain`!
       await remoteConnection.open()
       await expect(
         remoteConnection.queue(legacyEvictedId, 'Legacy promoted turn', undefined, async () => {}, undefined, { id: 'gpt-6' }),
-      ).rejects.toThrow(/already exists in the original chat/i)
+      ).rejects.toThrow(/parameters were rejected before dispatch/i)
       expect(remoteConnection.view.state).toBe('connected')
       expect(remoteConnection.view.pendingTurn).toBeUndefined()
 
@@ -967,9 +1005,47 @@ describe('Agent Host endpoints', () => {
       const freshRemoteQueueId = randomUUID()
       await remoteConnection.queue(freshRemoteQueueId, 'Fresh follow-up after duplicate rejection', undefined, async () => {}, undefined, { id: 'gpt-6' })
       await expect.poll(() => remoteConnection.view.chat?.queuedMessages?.map((item) => item.id)).toEqual([freshRemoteQueueId])
+
+      // 3. Enforce the 8-page budget on Owner when ONLY the remote caller has a legacy v1 1,000-entry ledger and Owner has 205 turns (40 pages)!
+      await remoteConnection.close()
+      await currentOwner.close()
+      const cleanOwnerDir = await mkdtemp(join(tmpdir(), 'continuum-ahp-clean-owner-205-'))
+      const legacyCallerDir = await mkdtemp(join(tmpdir(), 'continuum-ahp-legacy-caller-205-'))
+      const legacyCallerStem = join(legacyCallerDir, 'agent-host', createHash('sha256').update(agentHostKey(target)).digest('hex'))
+      await mkdir(join(legacyCallerDir, 'agent-host'), { recursive: true })
+      await writeFile(`${legacyCallerStem}.queue-commands.json`, JSON.stringify({ schemaVersion: 1, target, commands: v1Commands }))
+
+      host.historyText(205, 'Long history turn')
+      host.historyWindow(5, 5)
+      currentOwner = new AgentHostConnection(target, cleanOwnerDir, (signal) => connectLocalAgentHost(host.endpoint, signal), true)
+      const legacyCallerConn = new AgentHostConnection(target, legacyCallerDir, (signal) =>
+        connectAgentHostWebSocket(
+          `ws://127.0.0.1:${gatewayPort}/device/agent-host?target=${encodedTarget}`,
+          { headers: { Authorization: `Bearer ${token}` } },
+          signal,
+        ),
+      )
+      try {
+        await currentOwner.open()
+        await legacyCallerConn.open()
+        const fetchesBefore205 = host.methods.filter((m) => m === 'fetchTurns').length
+        const dispatchesBefore205 = host.dispatches.filter((item) => (item as { type?: string }).type === 'chat/pendingMessageSet').length
+        await expect(
+          legacyCallerConn.queue(randomUUID(), 'Caller v1 budget check on 205-turn owner', undefined, async () => {}, undefined, { id: 'gpt-6' }),
+        ).rejects.toThrow(/not ready|budget/i)
+        const fetchesUsed = host.methods.filter((m) => m === 'fetchTurns').length - fetchesBefore205
+        expect(fetchesUsed).toBeLessThanOrEqual(8)
+        expect(currentOwner.view.chat?.turns.length ?? 0).toBeLessThanOrEqual(45)
+        expect(host.dispatches.filter((item) => (item as { type?: string }).type === 'chat/pendingMessageSet').length).toBe(dispatchesBefore205)
+        expect(legacyCallerConn.view.pendingTurn).toBeUndefined()
+      } finally {
+        await legacyCallerConn.close()
+        await rm(cleanOwnerDir, { recursive: true, force: true })
+        await rm(legacyCallerDir, { recursive: true, force: true })
+      }
     } finally {
       await remoteConnection.close()
-      await ownerConnection.close()
+      await currentOwner.close()
       await new Promise<void>((resolve) => gatewayServer.close(() => resolve()))
       await host.close()
       await rm(ownerDir, { recursive: true, force: true })
