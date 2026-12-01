@@ -460,4 +460,218 @@ describe('Agent Host endpoints', () => {
       await rm(callerDir, { recursive: true, force: true })
     }
   })
+
+  it('tracks lost queue confirmations durably across promotion to a new turnId and blocks duplicate replay', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'continuum-ahp-queue-uncertain-'))
+    const host = await startAgentHostFixture()
+    const target = { sessionId: host.sessionId, chatId: host.chatId, owner: { clientId: randomUUID(), machineName: 'Owner-B' } }
+    const connection = new AgentHostConnection(target, root, (signal) => connectLocalAgentHost(host.endpoint, signal))
+    try {
+      await connection.open()
+      const activeTurnId = randomUUID()
+      await connection.send(activeTurnId, 'Initial turn', undefined, async () => {}, undefined, { id: 'gpt-6' })
+
+      // Case A: Host accepts the queued message, then connection drops before ack AND Host promotes it to a new turnId.
+      const promotedQueueId = randomUUID()
+      host.acceptAndLoseNextSend()
+      await expect(
+        connection.queue(promotedQueueId, 'Accepted and promoted while disconnected', undefined, async () => {}, undefined, { id: 'gpt-6' }),
+      ).rejects.toThrow(/confirmation|disconnected|closed/i)
+      expect(connection.view.pendingTurn).toMatchObject({ id: promotedQueueId, state: 'uncertain' })
+
+      // While disconnected, Host finishes the initial turn, promotes the queued item under a brand-new turnId, and completes it.
+      const queuedOnHost = (host.snapshot(host.chatId).state as { queuedMessages?: { id: string; message: unknown }[] }).queuedMessages?.[0]
+      expect(queuedOnHost?.id).toBe(promotedQueueId)
+      host.action({ type: 'chat/turnComplete', turnId: activeTurnId, duration: 5 })
+      const brandNewTurnId = randomUUID()
+      host.action({
+        type: 'chat/turnStarted',
+        turnId: brandNewTurnId,
+        startedAt: new Date().toISOString(),
+        message: queuedOnHost!.message,
+        queuedMessageId: promotedQueueId,
+      })
+      host.action({ type: 'chat/turnComplete', turnId: brandNewTurnId, duration: 5 })
+
+      // Reconnect receives a fresh snapshot with NO queuedMessages and NO queuedMessageId on Turn — only _meta.taskcontinuumSubmissionId.
+      await expect.poll(() => connection.view.state).toBe('offline')
+      await connection.open()
+      expect(connection.view.state).toBe('connected')
+      expect(connection.view.pendingTurn).toBeUndefined()
+
+      // Retrying with the same ID must NOT re-enqueue on the Host!
+      const countBeforeRetry = host.dispatches.filter((item) => (item as { type?: string }).type === 'chat/pendingMessageSet').length
+      expect(countBeforeRetry).toBe(1)
+      await connection.queue(promotedQueueId, 'Accepted and promoted while disconnected', undefined, async () => {}, undefined, { id: 'gpt-6' })
+      const countAfterRetry = host.dispatches.filter((item) => (item as { type?: string }).type === 'chat/pendingMessageSet').length
+      expect(countAfterRetry).toBe(1)
+
+      // Case B: Host drops BEFORE applying the queued message -> stays uncertain across reconnect and blocks new-UUID queue attempts until resolved.
+      const secondActiveId = randomUUID()
+      await connection.send(secondActiveId, 'Second active turn', undefined, async () => {}, undefined, { id: 'gpt-6' })
+      const lostQueueId = randomUUID()
+      host.loseNextSend()
+      await expect(
+        connection.queue(lostQueueId, 'Dropped before Host received it', undefined, async () => {}, undefined, { id: 'gpt-6' }),
+      ).rejects.toThrow(/confirmation/i)
+      await expect.poll(() => connection.view.state).toBe('offline')
+      await connection.open()
+      expect(connection.view.pendingTurn).toMatchObject({ id: lostQueueId, state: 'uncertain' })
+      await expect(
+        connection.queue(lostQueueId, 'Dropped before Host received it', undefined, async () => {}, undefined, { id: 'gpt-6' }),
+      ).rejects.toThrow(/not replayed/i)
+      await expect(
+        connection.queue(randomUUID(), 'New UUID while uncertain', undefined, async () => {}, undefined, { id: 'gpt-6' }),
+      ).rejects.toThrow(/uncertain|not confirmed/i)
+      expect(await connection.resolveDelivery(lostQueueId, 'check', async () => {})).toBe('not-found')
+      expect(await connection.resolveDelivery(lostQueueId, 'abandon', async () => {})).toBe('abandoned')
+      expect(connection.view.pendingTurn).toBeUndefined()
+    } finally {
+      await connection.close()
+      await host.close()
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
+  it('keeps remote caller socket alive on owner busy rejection and blocks mixed-version gateways lacking queue capability', async () => {
+    const ownerDir = await mkdtemp(join(tmpdir(), 'continuum-ahp-gw-busy-owner-'))
+    const callerDir = await mkdtemp(join(tmpdir(), 'continuum-ahp-gw-busy-caller-'))
+    const oldGatewayHost = await startAgentHostFixture({
+      taskcontinuumCanSend: true,
+      taskcontinuumModelSelection: true,
+      taskcontinuumModelConfig: true,
+    })
+    const host = await startAgentHostFixture()
+    const ownerClientId = randomUUID()
+    const callerClientId = randomUUID()
+    const target = { sessionId: host.sessionId, chatId: host.chatId, owner: { clientId: ownerClientId, machineName: 'Owner-Machine' } }
+    const oldTarget = { sessionId: oldGatewayHost.sessionId, chatId: oldGatewayHost.chatId, owner: { clientId: randomUUID(), machineName: 'Old-Owner' } }
+
+    const oldRemoteConnection = new AgentHostConnection(oldTarget, callerDir, (signal) => connectLocalAgentHost(oldGatewayHost.endpoint, signal))
+    const ownerConnection = new AgentHostConnection(target, ownerDir, (signal) => connectLocalAgentHost(host.endpoint, signal), true)
+    await ownerConnection.open()
+    const gatewayServer = createServer()
+    gatewayServer.listen(0, '127.0.0.1')
+    await once(gatewayServer, 'listening')
+    const gatewayPort = (gatewayServer.address() as { port: number }).port
+    const token = randomUUID()
+    attachAgentHostGateway(gatewayServer, {
+      port: () => gatewayPort,
+      authorize: async (suppliedToken, requestedTarget) => {
+        expect(suppliedToken).toBe(token)
+        expect(requestedTarget).toEqual(target)
+        return {
+          canSend: true,
+          actor: { clientId: callerClientId, machineName: 'Remote-Caller', displayName: 'Bob' },
+        }
+      },
+      connection: async () => ownerConnection,
+    })
+    const encodedTarget = Buffer.from(JSON.stringify(target)).toString('base64url')
+    const remoteConnection = new AgentHostConnection(target, callerDir, (signal) =>
+      connectAgentHostWebSocket(
+        `ws://127.0.0.1:${gatewayPort}/device/agent-host?target=${encodedTarget}`,
+        { headers: { Authorization: `Bearer ${token}` } },
+        signal,
+      ),
+    )
+
+    try {
+      // Mixed-version gateway without taskcontinuumQueueDelivery fails fast without dispatching or dropping the socket.
+      await oldRemoteConnection.open()
+      expect(oldRemoteConnection.view.queueSupported).toBe(false)
+      await expect(
+        oldRemoteConnection.queue(randomUUID(), 'Unsupported queue', undefined, async () => {}, undefined, { id: 'gpt-6' }),
+      ).rejects.toThrow(/Update Task Continuum on the owner device to queue messages/i)
+      await expect(
+        oldRemoteConnection.removeQueued(randomUUID(), async () => {}),
+      ).rejects.toThrow(/Update Task Continuum on the owner device to cancel queued messages/i)
+      expect(oldGatewayHost.dispatches).toHaveLength(0)
+      expect(oldRemoteConnection.view.state).toBe('connected')
+
+      // Up-to-date gateway advertises queue capability and returns structured busy rejection without closing caller WebSocket.
+      await remoteConnection.open()
+      expect(remoteConnection.view.queueSupported).toBe(true)
+
+      let releaseOwnerAuth!: () => void
+      const holdOwnerAuth = new Promise<void>((resolve) => { releaseOwnerAuth = resolve })
+      let ownerEnteredAuth!: () => void
+      const waitForOwnerAuth = new Promise<void>((resolve) => { ownerEnteredAuth = resolve })
+
+      const ownerSendPromise = ownerConnection.send(
+        randomUUID(),
+        'Owner active submission holding sending lock',
+        undefined,
+        async () => {
+          ownerEnteredAuth()
+          await holdOwnerAuth
+        },
+        undefined,
+        { id: 'gpt-6' },
+      )
+      await waitForOwnerAuth
+
+      // While ownerConnection.sending is true, remote caller attempts to queue: should get structured rejection, NOT a dropped WebSocket or uncertain pendingTurn.
+      const rejectedQueueId = randomUUID()
+      await expect(
+        remoteConnection.queue(rejectedQueueId, 'Caller queue during owner busy', undefined, async () => {}, undefined, { id: 'gpt-6' }),
+      ).rejects.toThrow(/Another delivery or review is in progress/i)
+      expect(remoteConnection.view.state).toBe('connected')
+      expect(remoteConnection.view.pendingTurn).toBeUndefined()
+
+      releaseOwnerAuth()
+      await ownerSendPromise
+      await expect.poll(() => remoteConnection.view.chat?.activeTurn).toBeDefined()
+
+      // Immediately afterwards on the SAME uninterrupted socket, caller can queue cleanly!
+      const freshQueueId = randomUUID()
+      await remoteConnection.queue(freshQueueId, 'Caller queue after owner ready', undefined, async () => {}, undefined, { id: 'gpt-6' })
+      await expect.poll(() => remoteConnection.view.chat?.queuedMessages?.map((item) => item.id)).toEqual([freshQueueId])
+    } finally {
+      await oldRemoteConnection.close()
+      await remoteConnection.close()
+      await ownerConnection.close()
+      await new Promise<void>((resolve) => gatewayServer.close(() => resolve()))
+      await oldGatewayHost.close()
+      await host.close()
+      await rm(ownerDir, { recursive: true, force: true })
+      await rm(callerDir, { recursive: true, force: true })
+    }
+  })
+
+  it('rejects removeQueued when the queued message has already been promoted to an active turn', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'continuum-ahp-remove-promoted-'))
+    const host = await startAgentHostFixture()
+    const target = { sessionId: host.sessionId, chatId: host.chatId, owner: { clientId: randomUUID(), machineName: 'Owner-B' } }
+    const connection = new AgentHostConnection(target, root, (signal) => connectLocalAgentHost(host.endpoint, signal))
+    try {
+      await connection.open()
+      const firstTurnId = randomUUID()
+      await connection.send(firstTurnId, 'Turn 1', undefined, async () => {}, undefined, { id: 'gpt-6' })
+      const queuedId = randomUUID()
+      await connection.queue(queuedId, 'Promoted during cancel auth', undefined, async () => {}, undefined, { id: 'gpt-6' })
+      const queuedMessage = connection.view.chat!.queuedMessages![0].message
+
+      await expect(
+        connection.removeQueued(queuedId, async () => {
+          host.action({ type: 'chat/turnComplete', turnId: firstTurnId, duration: 5 })
+          host.action({
+            type: 'chat/turnStarted',
+            turnId: randomUUID(),
+            startedAt: new Date().toISOString(),
+            message: queuedMessage,
+            queuedMessageId: queuedId,
+          })
+          await expect.poll(() => connection.view.chat?.queuedMessages).toBeUndefined()
+        }),
+      ).rejects.toThrow(/already started as a turn/i)
+
+      const removeDispatches = host.dispatches.filter((item) => (item as { type?: string }).type === 'chat/pendingMessageRemoved')
+      expect(removeDispatches).toHaveLength(0)
+    } finally {
+      await connection.close()
+      await host.close()
+      await rm(root, { recursive: true, force: true })
+    }
+  })
 })

@@ -1,16 +1,24 @@
 import { chatReducer } from '@microsoft/agent-host-protocol'
-import type { ActionEnvelope, ChatAction, ChatState, ChatTurnsLoadedAction, Message, ResponsePart, Snapshot } from '@microsoft/agent-host-protocol'
+import type { ActionEnvelope, ChatAction, ChatState, ChatTurnStartedAction, ChatTurnsLoadedAction, Message, ResponsePart, Snapshot } from '@microsoft/agent-host-protocol'
 import { sanitizeInheritedModelSelection } from '../shared/agentHostModelConfig'
+import { SUBMISSION_ID_META_KEY } from './agentHostDelivery'
 import { agentHostTerminalIdSchema } from './agentHostProtocol'
 
 export const CHAT_HISTORY_PAGE_LIMITS = { turns: 20, bytes: 512 * 1024 } as const
 
 export class AgentHostHistoryCursorError extends Error {}
 
+function messageSubmissionId(message: Message | undefined): string | undefined {
+  const value = message?._meta?.[SUBMISSION_ID_META_KEY]
+  return typeof value === 'string' && value.length > 0 && value.length <= 128 ? value : undefined
+}
+
 export class AgentHostChatState {
   private state?: ChatState
   private sequence = -1
   private readonly turnIds = new Set<string>()
+  private readonly turnBySubmissionId = new Map<string, string>()
+  private readonly livePromotedByQueueId = new Map<string, string>()
   private readonly historicalTerminals = new Set<string>()
 
   constructor(readonly resource: string) {
@@ -39,6 +47,26 @@ export class AgentHostChatState {
   get queuedCount(): number { return this.state?.queuedMessages?.length ?? 0 }
   hasQueuedMessage(id: string): boolean { return Boolean(this.state?.queuedMessages?.some((item) => item.id === id)) }
   hasTurn(id: string): boolean { return this.state?.activeTurn?.id === id || this.turnIds.has(id) }
+  activeTurnMatchesSubmission(id: string): boolean {
+    const active = this.state?.activeTurn
+    if (!active) return false
+    return active.id === id
+      || messageSubmissionId(active.message) === id
+      || this.livePromotedByQueueId.get(id) === active.id
+  }
+  completedTurnIdForSubmission(id: string): string | undefined {
+    if (this.turnIds.has(id)) return id
+    const byMeta = this.turnBySubmissionId.get(id)
+    if (byMeta) return byMeta
+    const promoted = this.livePromotedByQueueId.get(id)
+    return promoted && this.turnIds.has(promoted) ? promoted : undefined
+  }
+  hasPromotedOrTurn(id: string): boolean {
+    return this.activeTurnMatchesSubmission(id) || this.completedTurnIdForSubmission(id) !== undefined
+  }
+  hasSubmission(id: string): boolean {
+    return this.hasQueuedMessage(id) || this.hasPromotedOrTurn(id)
+  }
   get selection(): Pick<Message, 'agent' | 'model'> | undefined {
     const message = this.state?.draft ?? this.state?.turns.at(-1)?.message
     if (!message) return undefined
@@ -124,9 +152,12 @@ export class AgentHostChatState {
 
   private indexHistory(): void {
     this.turnIds.clear()
+    this.turnBySubmissionId.clear()
     this.historicalTerminals.clear()
     for (const turn of this.state?.turns ?? []) {
       this.turnIds.add(turn.id)
+      const submissionId = messageSubmissionId(turn.message)
+      if (submissionId) this.turnBySubmissionId.set(submissionId, turn.id)
       for (const part of turn.responseParts) for (const resource of this.terminalsIn(part)) this.historicalTerminals.add(resource)
     }
   }
@@ -148,6 +179,15 @@ export class AgentHostChatState {
     if (!this.state) throw new Error('Agent Host chat needs a snapshot before incremental events.')
     if (!envelope.action.type.startsWith('chat/')) throw new Error('Agent Host returned a non-chat action for this chat.')
     if (envelope.rejectionReason === undefined) {
+      if (envelope.action.type === 'chat/turnStarted') {
+        const started = envelope.action as ChatTurnStartedAction
+        if (started.queuedMessageId) {
+          if (this.livePromotedByQueueId.size >= 1024) {
+            this.livePromotedByQueueId.delete(this.livePromotedByQueueId.keys().next().value!)
+          }
+          this.livePromotedByQueueId.set(started.queuedMessageId, started.turnId)
+        }
+      }
       const history = this.state.turns
       this.state = chatReducer(this.state, structuredClone(envelope.action) as ChatAction)
       if (history !== this.state.turns) this.indexHistory()

@@ -58,6 +58,7 @@ export interface AgentHostView {
   terminals: Record<string, TerminalState>
   terminalStatus?: Record<string, { state: 'loading' | 'error'; error?: string }>
   canSend: boolean
+  queueSupported?: boolean
   readOnly: boolean
   error?: string
   pendingTurn?: { id: string; state: 'pending' | 'uncertain' }

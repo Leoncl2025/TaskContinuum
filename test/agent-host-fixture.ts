@@ -46,6 +46,7 @@ export async function startAgentHostFixture(initializeMeta?: Record<string, unkn
   const methods: string[] = []
   const initializations: string[][] = []
   let loseNextSend = false
+  let acceptAndLoseNextSend = false
   let stallRoot = false
   let modelQueries = 0
   let failModels = false
@@ -150,6 +151,13 @@ export async function startAgentHostFixture(initializeMeta?: Record<string, unkn
         const { channel, clientSeq, action: dispatched } = message.params
         dispatchChannels.push({ channel, type: dispatched.type })
         if (loseNextSend) { loseNextSend = false; socket.terminate(); return }
+        if (acceptAndLoseNextSend) {
+          acceptAndLoseNextSend = false
+          ++sequence
+          chat = chatReducer(chat, dispatched as Parameters<typeof chatReducer>[1])
+          socket.terminate()
+          return
+        }
         if (channel === sessionId && (dispatched.type === 'session/activeClientSet' || dispatched.type === 'session/activeClientRemoved')) {
           sessionAction(dispatched, { clientId: identities.get(socket)!, clientSeq })
         } else if (dispatched.type === 'chat/toolCallComplete') {
@@ -217,5 +225,5 @@ export async function startAgentHostFixture(initializeMeta?: Record<string, unkn
       terminals.set(resource, { ...state, claim: { kind: 'session', session: sessionId, chat: 'ahp-chat:/private-other' } } as TerminalState)
     },
     terminalSubscriptions: (resource: string) => terminalSubscriptions.get(resource) ?? 0,
-    drop: () => { for (const socket of sockets.clients) socket.terminate() }, loseNextSend: () => { loseNextSend = true }, stallRoot: () => { stallRoot = true }, draft: (text: string, selection: Pick<Message, 'model' | 'agent'> = {}) => { chat = { ...chat, draft: { ...selection, text, origin: { kind: MessageKind.User } } } }, close: async () => { for (const socket of sockets.clients) socket.terminate(); sockets.close(); await new Promise<void>((resolve) => server.close(() => resolve())) } }
+    drop: () => { for (const socket of sockets.clients) socket.terminate() }, loseNextSend: () => { loseNextSend = true }, acceptAndLoseNextSend: () => { acceptAndLoseNextSend = true }, stallRoot: () => { stallRoot = true }, draft: (text: string, selection: Pick<Message, 'model' | 'agent'> = {}) => { chat = { ...chat, draft: { ...selection, text, origin: { kind: MessageKind.User } } } }, close: async () => { for (const socket of sockets.clients) socket.terminate(); sockets.close(); await new Promise<void>((resolve) => server.close(() => resolve())) } }
 }

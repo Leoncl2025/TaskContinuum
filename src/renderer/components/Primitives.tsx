@@ -49,7 +49,7 @@ export function Dialog({
       onClick={(event) => { if (event.target === event.currentTarget && !closeDisabled) onClose() }}>
       <div className="dialog-inner">
         <header className="dialog-header">
-          <h2>{title}</h2>
+          <h2 title={title}>{title}</h2>
           <div className="dialog-header-actions">
             {headerActions}
             <IconButton icon="close" label={`Close ${title}`} disabled={closeDisabled} onClick={onClose} />

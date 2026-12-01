@@ -17,7 +17,19 @@ import { isAgentHostTurnBoundary } from './agentHostConnection'
 import { AgentHostGatewayScheduler, GATEWAY_LIMITS } from './agentHostGatewayScheduler'
 import { abortable } from './shared/abortable'
 import { AGENT_HOST_LIMIT_HEADER, AGENT_HOST_LIMIT_RPC_CODE, AGENT_HOST_LIMITS, AgentHostSizeLimitError, agentHostSizeLimit } from './agentHostLimits'
-import { AgentHostTurnNotDispatchedError, SUBMIT_TURN_METHOD, TURN_DELIVERY_CAPABILITY } from './agentHostDelivery'
+import {
+  AgentHostQueueBusyError,
+  AgentHostQueueNotDispatchedError,
+  AgentHostQueuedMessageAlreadyStartedError,
+  AgentHostQueuedMessageNotFoundError,
+  AgentHostTurnNotDispatchedError,
+  QUEUE_DELIVERY_CAPABILITY,
+  REMOVE_QUEUE_METHOD,
+  SUBMIT_QUEUE_METHOD,
+  SUBMIT_TURN_METHOD,
+  TURN_DELIVERY_CAPABILITY,
+} from './agentHostDelivery'
+import type { RemoveQueuedRejectionReason } from './agentHostDelivery'
 import {
   AGENT_HOST_SNAPSHOT_SUPERSEDED_RPC_CODE, AgentHostSnapshotStore, AgentHostSnapshotSupersededError,
   SNAPSHOT_TRANSFER_METHODS, historyContainsTurnRequestSchema, snapshotChunkRequestSchema, snapshotPrepareRequestSchema, snapshotTransferLookupSchema,
@@ -386,7 +398,7 @@ export function attachAgentHostGateway(server: Server, options: AgentHostGateway
       const earlierHistory = hintedMethod === 'fetchTurns' || hintedMethod === SNAPSHOT_TRANSFER_METHODS.containsTurn
         || hintedMethod === SNAPSHOT_TRANSFER_METHODS.prepare && params.history !== null && typeof params.history === 'object' && 'before' in params.history
       const lane = hintedMethod === 'ping' || hintedMethod === 'unsubscribe' || hintedMethod === SNAPSHOT_TRANSFER_METHODS.release ? 'control'
-        : hintedMethod === 'dispatchAction' || hintedMethod === SUBMIT_TURN_METHOD ? 'execution'
+        : hintedMethod === 'dispatchAction' || hintedMethod === SUBMIT_TURN_METHOD || hintedMethod === SUBMIT_QUEUE_METHOD || hintedMethod === REMOVE_QUEUE_METHOD ? 'execution'
           : terminal && !activeTerminal || earlierHistory ? 'history' : 'interactive'
       const isInitialization = hintedMethod === 'initialize' || hintedMethod === 'reconnect'
       let initializer = false
@@ -493,7 +505,7 @@ export function attachAgentHostGateway(server: Server, options: AgentHostGateway
                 }
               }
               result = request.method === 'initialize'
-                ? { ...connection.handshake, snapshots: ready.map((item) => item.snapshot), _meta: { ...TURN_DELIVERY_CAPABILITY, taskcontinuumCanSend: initialAccess.canSend, taskcontinuumModelSelection: true, taskcontinuumModelConfig: true, taskcontinuumStreamedSendValidation: true, taskcontinuumChunkedChatSnapshot: snapshotStore.capability, taskcontinuumPagedChatHistory: { version: 1 }, taskcontinuumChatSnapshotCache: { version: 1 }, taskcontinuumCollaboration: { version: 1, nativeSource: true, ...(detachTools ? TOOL_RELAY_CAPABILITY : {}) } } }
+                ? { ...connection.handshake, snapshots: ready.map((item) => item.snapshot), _meta: { ...TURN_DELIVERY_CAPABILITY, ...QUEUE_DELIVERY_CAPABILITY, taskcontinuumCanSend: initialAccess.canSend, taskcontinuumModelSelection: true, taskcontinuumModelConfig: true, taskcontinuumStreamedSendValidation: true, taskcontinuumChunkedChatSnapshot: snapshotStore.capability, taskcontinuumPagedChatHistory: { version: 1 }, taskcontinuumChatSnapshotCache: { version: 1 }, taskcontinuumCollaboration: { version: 1, nativeSource: true, ...(detachTools ? TOOL_RELAY_CAPABILITY : {}) } } }
                 : { type: 'snapshot', snapshots: ready.map((item) => item.snapshot) }
             } else if (request.method === 'ping') {
               z.object({ channel: z.literal('ahp-root://') }).strict().parse(request.params)
@@ -546,22 +558,42 @@ export function attachAgentHostGateway(server: Server, options: AgentHostGateway
               if (selected !== 'ahp-root://' && !connection.allowedChannel(selected) && !subscribed.has(selected) && !retained.has(selected) && !pendingSubscriptions.has(selected)) throw new Error('Channel not authorized.')
               cancelSubscription(selected)
               result = {}
-            } else if (request.method === 'dispatchAction' || request.method === SUBMIT_TURN_METHOD) {
+            } else if (
+              request.method === 'dispatchAction'
+              || request.method === SUBMIT_TURN_METHOD
+              || request.method === SUBMIT_QUEUE_METHOD
+              || request.method === REMOVE_QUEUE_METHOD
+            ) {
               const acknowledgeDelivery = request.method === SUBMIT_TURN_METHOD
+              const acknowledgeQueue = request.method === SUBMIT_QUEUE_METHOD
+              const acknowledgeRemoveQueue = request.method === REMOVE_QUEUE_METHOD
+              const structuredSubmission = acknowledgeDelivery || acknowledgeQueue || acknowledgeRemoveQueue
               const rawAction = typeof request.params.action === 'object' && request.params.action !== null
                 ? request.params.action as Record<string, unknown>
                 : undefined
               const candidateTurnId = acknowledgeDelivery && id !== undefined && request.params.channel === target.chatId && rawAction?.type === 'chat/turnStarted'
                 ? z.uuid().safeParse(rawAction.turnId).data
                 : undefined
+              const candidateQueueId = acknowledgeQueue && id !== undefined && request.params.channel === target.chatId && rawAction?.type === 'chat/pendingMessageSet'
+                ? z.uuid().safeParse(rawAction.id).data
+                : undefined
+              const candidateRemoveId = acknowledgeRemoveQueue && id !== undefined && request.params.channel === target.chatId && rawAction?.type === 'chat/pendingMessageRemoved'
+                ? z.string().min(1).max(200).safeParse(rawAction.id).data
+                : undefined
               let enteredNativeSend = false
               try {
                 step = 'authorization'
                 const access = await requestAuthorization(true)
                 step = 'validation'
-                const params = (acknowledgeDelivery ? submitTurnSchema : dispatchSchema).parse(request.params)
+                const params = (structuredSubmission ? submitTurnSchema : dispatchSchema).parse(request.params)
                 if (acknowledgeDelivery && (id === undefined || params.action.type !== 'chat/turnStarted')) {
                   throw new Error('Turn submission requires a request ID and a turn-start action.')
+                }
+                if (acknowledgeQueue && (id === undefined || params.action.type !== 'chat/pendingMessageSet')) {
+                  throw new Error('Queued submission requires a request ID and a pendingMessageSet action.')
+                }
+                if (acknowledgeRemoveQueue && (id === undefined || params.action.type !== 'chat/pendingMessageRemoved')) {
+                  throw new Error('Queued removal requires a request ID and a pendingMessageRemoved action.')
                 }
                 if (params.channel === target.sessionId && params.action.type === 'session/titleChanged') {
                   const action = z.object({ type: z.literal('session/titleChanged'), title: z.string().trim().min(1).max(200) }).strict().parse(params.action)
@@ -662,9 +694,11 @@ export function attachAgentHostGateway(server: Server, options: AgentHostGateway
                       ? { ...access.actor, displayName: senderDisplay }
                       : access.actor
                     step = 'native'
+                    enteredNativeSend = true
                     await connection.queue(command.id, command.text, command.images, async () => {
                       await requestAuthorization(true)
-                    }, effectiveActor, model, { relay: detachTools ? relayTool : undefined })
+                    }, effectiveActor, model, { relay: detachTools ? relayTool : undefined, acknowledgeDelivery: acknowledgeQueue })
+                    if (acknowledgeQueue) result = { status: 'confirmed', id: command.id }
                   } else if (params.action.type === 'chat/pendingMessageRemoved') {
                     const action = z.object({
                       type: z.literal('chat/pendingMessageRemoved'),
@@ -672,7 +706,9 @@ export function attachAgentHostGateway(server: Server, options: AgentHostGateway
                       id: z.string().min(1).max(200),
                     }).strict().parse(params.action)
                     step = 'native'
+                    enteredNativeSend = true
                     await connection.removeQueued(action.id, async () => { await requestAuthorization(true) })
+                    if (acknowledgeRemoveQueue) result = { status: 'removed', id: action.id }
                   } else if (params.action.type === 'chat/turnCancelled') {
                     const action = z.object({ type: z.literal('chat/turnCancelled'), turnId: z.string().min(1).max(200), duration: z.number().nonnegative() }).strict().parse(params.action)
                     await connection.cancel(action.turnId, async () => { await requestAuthorization(true) })
@@ -680,11 +716,31 @@ export function attachAgentHostGateway(server: Server, options: AgentHostGateway
                 }
                 result ??= {}
               } catch (error) {
-                if (!acknowledgeDelivery || !candidateTurnId || agentHostSizeLimit(error)) throw error
-                if (!enteredNativeSend) {
-                  result = { status: 'rejected', turnId: candidateTurnId, reason: step === 'authorization' ? 'authorization' : 'validation' }
-                } else if (error instanceof AgentHostTurnNotDispatchedError) {
-                  result = { status: 'rejected', turnId: candidateTurnId, reason: error.reason }
+                if (agentHostSizeLimit(error)) throw error
+                if (acknowledgeDelivery && candidateTurnId) {
+                  if (!enteredNativeSend) {
+                    result = { status: 'rejected', turnId: candidateTurnId, reason: step === 'authorization' ? 'authorization' : 'validation' }
+                  } else if (error instanceof AgentHostTurnNotDispatchedError) {
+                    result = { status: 'rejected', turnId: candidateTurnId, reason: error.reason }
+                  } else {
+                    throw error
+                  }
+                } else if (acknowledgeQueue && candidateQueueId) {
+                  if (!enteredNativeSend) {
+                    result = { status: 'rejected', id: candidateQueueId, reason: step === 'authorization' ? 'authorization' : 'validation' }
+                  } else if (error instanceof AgentHostQueueNotDispatchedError) {
+                    result = { status: 'rejected', id: candidateQueueId, reason: error.reason }
+                  } else {
+                    throw error
+                  }
+                } else if (acknowledgeRemoveQueue && candidateRemoveId) {
+                  let reason: RemoveQueuedRejectionReason = !enteredNativeSend
+                    ? step === 'authorization' ? 'authorization' : 'validation'
+                    : 'unavailable'
+                  if (error instanceof AgentHostQueuedMessageAlreadyStartedError) reason = 'already-started'
+                  else if (error instanceof AgentHostQueuedMessageNotFoundError) reason = 'not-found'
+                  else if (error instanceof AgentHostQueueBusyError) reason = 'busy'
+                  result = { status: 'rejected', id: candidateRemoveId, reason }
                 } else {
                   throw error
                 }

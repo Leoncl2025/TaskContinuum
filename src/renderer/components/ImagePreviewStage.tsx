@@ -89,6 +89,7 @@ export function ImagePreviewStage({
   fullScreen?: boolean
   className?: string
 }) {
+  const shellRef = useRef<HTMLDivElement>(null)
   const viewportRef = useRef<HTMLDivElement>(null)
   const [zoom, setZoom] = useState(1)
   const [naturalSize, setNaturalSize] = useState<Dimensions>()
@@ -150,13 +151,21 @@ export function ImagePreviewStage({
   }, [zoom, stageSize, naturalSize, fullScreen])
 
   useEffect(() => {
+    const shell = shellRef.current
     const viewport = viewportRef.current
-    if (!viewport) return
+    if (!shell || !viewport) return
     let frame: number | undefined
     const measure = () => {
       frame = undefined
-      const width = viewport.clientWidth
-      const height = viewport.clientHeight
+      const width = shell.clientWidth || viewport.clientWidth
+      const cssZoom = Number.parseFloat(getComputedStyle(document.body).zoom) || 1
+      const winHeight = window.innerHeight > 0 ? window.innerHeight / cssZoom : 0
+      // Compute fit baseline independently of the scaled <img> height to prevent zoom-out feedback loops.
+      const height = fullScreen
+        ? viewport.clientHeight
+        : winHeight > 0
+          ? Math.max(120, Math.min(Math.floor(winHeight * 0.62), Math.floor(winHeight - 200)))
+          : viewport.clientHeight
       if (width <= 0 || height <= 0) return
       setStageSize((prior) => (prior?.width === width && prior?.height === height ? prior : { width, height }))
     }
@@ -165,7 +174,8 @@ export function ImagePreviewStage({
       if (frame === undefined) frame = requestAnimationFrame(measure)
     }
     const observer = typeof ResizeObserver === 'function' ? new ResizeObserver(sync) : undefined
-    observer?.observe(viewport)
+    observer?.observe(shell)
+    if (fullScreen) observer?.observe(viewport)
     window.addEventListener('resize', sync)
     return () => {
       observer?.disconnect()
@@ -270,7 +280,7 @@ export function ImagePreviewStage({
   const zoomPercent = Math.round(zoom * 100)
 
   return (
-    <div className={`image-preview-shell ${className}`.trim()}>
+    <div ref={shellRef} className={`image-preview-shell ${className}`.trim()}>
       <div className="image-preview-toolbar" role="toolbar" aria-label="Image zoom controls">
         <span className="image-preview-hint">Scroll or double-click to zoom{zoom > 1 ? ' · Drag to pan' : ''}</span>
         <div className="image-preview-controls">

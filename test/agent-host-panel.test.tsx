@@ -2,7 +2,7 @@ import { act, fireEvent, render, screen, waitFor, within } from '@testing-librar
 import { Activity, useState } from 'react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import type { ChatState, McpAuthRequiredReason, MessageResourceAttachment, ResponsePart, ResponsePartKind, ToolCallCancellationReason, ToolCallCompletedState, ToolCallConfirmationReason, ToolCallContributorKind, ToolCallResponsePart, ToolCallStatus, ToolResultContentType, TurnState } from '@microsoft/agent-host-protocol'
+import type { ChatState, McpAuthRequiredReason, MessageEmbeddedResourceAttachment, MessageResourceAttachment, ResponsePart, ResponsePartKind, ToolCallCancellationReason, ToolCallCompletedState, ToolCallConfirmationReason, ToolCallContributorKind, ToolCallResponsePart, ToolCallStatus, ToolResultContentType, TurnState } from '@microsoft/agent-host-protocol'
 import { MessageKind } from '@microsoft/agent-host-protocol'
 import type { AgentHostBridge, AgentHostView } from '../src/shared/agentHost'
 import { AgentHostPanel } from '../src/renderer/components/AgentHostPanel'
@@ -600,6 +600,169 @@ describe('Compact chat activity', () => {
       setup.emit()
     })
     expect(screen.getByRole('button', { name: 'Send to Agent Host' })).toBeEnabled()
+  })
+
+  it('settles failed removeQueued requests while inside a hidden React Activity without sticking on Cancelling...', async () => {
+    const setup = fixture()
+    const user = userEvent.setup()
+    setup.view.canSend = false
+    setup.view.chat!.activeTurn = {
+      id: 'turn-active-hidden',
+      startedAt: '2026-04-20T09:00:00.000Z',
+      message: { text: 'Running build', origin: { kind: MessageKind.User } },
+      responseParts: [{ kind: 'markdown' as ResponsePartKind.Markdown, id: 'ans-hidden', content: 'Building...' }],
+      usage: undefined,
+    }
+    setup.view.chat!.queuedMessages = [
+      { id: 'queued-hidden-1', message: { text: 'Deploy staging', origin: { kind: MessageKind.User } } },
+    ]
+
+    let rejectRemove!: (reason?: unknown) => void
+    setup.bridge.removeQueued = vi.fn(() => new Promise<void>((_, reject) => {
+      rejectRemove = reject
+    }))
+
+    function TabHarness({ mode }: { mode: 'visible' | 'hidden' }) {
+      return (
+        <Activity mode={mode}>
+          <AgentHostPanel task={demoTasks[1]} target={setup.target} visible={mode === 'visible'} active={mode === 'visible'} onDetach={vi.fn()} onClose={vi.fn()} />
+        </Activity>
+      )
+    }
+
+    const rendered = render(<TabHarness mode="visible" />)
+    const cancelBtn = await screen.findByRole('button', { name: 'Cancel queued message: Deploy staging' })
+    await user.click(cancelBtn)
+    expect(cancelBtn).toBeDisabled()
+    expect(cancelBtn).toHaveTextContent('Cancelling...')
+
+    // Hide the tab via React <Activity mode="hidden"> (pausing effects so mounted.current becomes false), then reject in-flight cancel.
+    rendered.rerender(<TabHarness mode="hidden" />)
+    await act(async () => {
+      rejectRemove(new Error('Network timeout while cancelling queued item.'))
+    })
+
+    // Return to the tab: button must NOT be stuck on Cancelling..., and error alert must be displayed!
+    rendered.rerender(<TabHarness mode="visible" />)
+    const restoredBtn = await screen.findByRole('button', { name: 'Cancel queued message: Deploy staging' })
+    expect(restoredBtn).toBeEnabled()
+    expect(restoredBtn).toHaveTextContent('Cancel')
+    expect(screen.getByRole('alert')).toHaveTextContent('Network timeout while cancelling queued item.')
+
+    // Once active turn & queue clear, no stale removingQueued flag blocks app updates.
+    act(() => {
+      setup.view.chat!.activeTurn = undefined
+      setup.view.chat!.queuedMessages = undefined
+      setup.view.canSend = true
+      setup.emit()
+    })
+    expect(updateBlockers(document)).toEqual([])
+  })
+
+  it('preserves user-expanded single Reasoning step and focus when Markdown begins streaming on the same turn', async () => {
+    const setup = fixture()
+    const user = userEvent.setup()
+    setup.view.canSend = false
+    setup.view.chat!.activeTurn = {
+      id: 'turn-single-reasoning',
+      startedAt: '2026-04-20T09:05:00.000Z',
+      message: { text: 'Explain root cause', origin: { kind: MessageKind.User } },
+      responseParts: [
+        { kind: 'reasoning' as ResponsePartKind.Reasoning, id: 'r-only', content: 'Tracing socket lifecycle and promotion map...' },
+      ],
+      usage: undefined,
+    }
+
+    render(<AgentHostPanel task={demoTasks[1]} target={setup.target} onDetach={vi.fn()} onClose={vi.fn()} />)
+    const expandBtn = await screen.findByRole('button', { name: 'Expand full thinking process' })
+    await user.click(expandBtn)
+
+    const toggleBtn = screen.getByRole('button', { name: 'Restore rolling thinking window' })
+    expect(toggleBtn).toHaveAttribute('aria-pressed', 'true')
+    expect(document.activeElement).toBe(toggleBtn)
+    expect(document.querySelector('.ahp-thinking-body')).toHaveTextContent('Tracing socket lifecycle and promotion map...')
+
+    // Stream Markdown response after the single reasoning step on the same active turn:
+    act(() => {
+      setup.view.chat!.activeTurn!.responseParts.push({
+        kind: 'markdown' as ResponsePartKind.Markdown,
+        id: 'm-answer',
+        content: 'Here is the root cause analysis.',
+      })
+      setup.emit()
+    })
+
+    // User's expanded state AND button focus must remain intact (not swapped to a closed <details>).
+    expect(screen.getByText('Here is the root cause analysis.')).toBeInTheDocument()
+    const stillToggleBtn = screen.getByRole('button', { name: 'Collapse thinking process' })
+    expect(stillToggleBtn).toHaveAttribute('aria-pressed', 'true')
+    expect(document.activeElement).toBe(stillToggleBtn)
+    expect(document.querySelector('.ahp-thinking-body')).toHaveTextContent('Tracing socket lifecycle and promotion map...')
+  })
+
+  it('memoizes queued message image validation across streaming markdown deltas while invalidating on attachment change', async () => {
+    const setup = fixture()
+    const tinyPngBase64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='
+    const makeAttachment = (index: number): MessageEmbeddedResourceAttachment => ({
+      type: 'embeddedResource' as MessageEmbeddedResourceAttachment['type'],
+      contentType: 'image/png',
+      data: tinyPngBase64,
+      label: `queued-${index}.png`,
+    })
+
+    setup.view.canSend = false
+    setup.view.chat!.activeTurn = {
+      id: 'turn-stream-perf',
+      startedAt: '2026-04-20T09:10:00.000Z',
+      message: { text: 'Stream response', origin: { kind: MessageKind.User } },
+      responseParts: [{ kind: 'markdown' as ResponsePartKind.Markdown, id: 'ans-stream', content: 'Chunk 0' }],
+      usage: undefined,
+    }
+    setup.view.chat!.queuedMessages = Array.from({ length: 5 }, (_, idx) => ({
+      id: `q-img-${idx}`,
+      message: {
+        text: `Queued item ${idx}`,
+        origin: { kind: MessageKind.User },
+        attachments: [makeAttachment(idx)],
+      },
+    }))
+
+    const imageSpy = vi.spyOn(messageImages, 'messageImages')
+    try {
+      render(<AgentHostPanel task={demoTasks[1]} target={setup.target} onDetach={vi.fn()} onClose={vi.fn()} />)
+      await screen.findByText('Queued item 4')
+      imageSpy.mockClear()
+
+      // Emit 6 streaming markdown updates without changing queuedMessages:
+      for (let step = 1; step <= 6; step++) {
+        act(() => {
+          const part = setup.view.chat!.activeTurn!.responseParts[0]
+          if (part.kind === 'markdown') part.content = `Chunk ${step}`
+          setup.emit()
+        })
+      }
+      expect(screen.getByText('Chunk 6')).toBeInTheDocument()
+      // Zero re-validations for the 5 unchanged queued messages (never 5×6=30).
+      const queuedCalls = imageSpy.mock.calls.filter(([entry]) => entry.id.startsWith('q-img-'))
+      expect(queuedCalls).toHaveLength(0)
+
+      // Now mutate one queued item's attachment while keeping queuedMessages.length === 5: must re-validate ONLY that changed item!
+      act(() => {
+        setup.view.chat!.queuedMessages![2] = {
+          id: 'q-img-2',
+          message: {
+            text: 'Queued item 2',
+            origin: { kind: MessageKind.User },
+            attachments: [{ ...makeAttachment(2), label: 'queued-2-updated.png' }],
+          },
+        }
+        setup.emit()
+      })
+      const revalidated = imageSpy.mock.calls.filter(([entry]) => entry.id === 'q-img-2')
+      expect(revalidated).toHaveLength(1)
+    } finally {
+      imageSpy.mockRestore()
+    }
   })
 })
 

@@ -19,7 +19,23 @@ import { agentHostKey, agentHostModelInfoSchema, agentHostModelSelectionSchema, 
 import { JsonFileSizeError, readJsonBounded, writeJsonAtomic, writeTextAtomic } from './shared/storage'
 import { abortable } from './shared/abortable'
 import { AGENT_HOST_LIMITS, AgentHostSizeLimitError, agentHostSizeLimit } from './agentHostLimits'
-import { AgentHostTurnNotDispatchedError, SUBMIT_TURN_METHOD, TURN_DELIVERY_CAPABILITY, turnDeliveryReceiptSchema } from './agentHostDelivery'
+import {
+  AgentHostQueueBusyError,
+  AgentHostQueueLimitError,
+  AgentHostQueueNotDispatchedError,
+  AgentHostQueuedMessageAlreadyStartedError,
+  AgentHostQueuedMessageNotFoundError,
+  AgentHostTurnNotDispatchedError,
+  QUEUE_DELIVERY_CAPABILITY,
+  queueDeliveryReceiptSchema,
+  REMOVE_QUEUE_METHOD,
+  removeQueuedReceiptSchema,
+  SUBMISSION_ID_META_KEY,
+  SUBMIT_QUEUE_METHOD,
+  SUBMIT_TURN_METHOD,
+  TURN_DELIVERY_CAPABILITY,
+  turnDeliveryReceiptSchema,
+} from './agentHostDelivery'
 import {
   AgentHostSnapshotSupersededError, SNAPSHOT_TRANSFER_LIMITS, SNAPSHOT_TRANSFER_METHODS, chatSnapshotCacheCapabilitySchema, chunkedSnapshotCapabilitySchema,
   historyContainsTurnResponseSchema, isAgentHostSnapshotSuperseded, pagedChatHistoryCapabilitySchema,
@@ -37,7 +53,12 @@ export type AgentHostEvent = { type: 'action'; envelope: ActionEnvelope } | { ty
 export function isAgentHostTurnBoundary(event: AgentHostEvent): boolean {
   return event.type === 'action' && ['chat/turnStarted', 'chat/turnComplete', 'chat/turnCancelled', 'chat/error', 'chat/turnResume'].includes(event.envelope.action.type)
 }
-const commandSchema = z.object({ id: z.uuid(), hash: z.string().regex(/^[a-f0-9]{64}$/), state: z.enum(['pending', 'uncertain', 'confirmed', 'failed', 'abandoned']) }).strict()
+const commandSchema = z.object({
+  id: z.uuid(),
+  hash: z.string().regex(/^[a-f0-9]{64}$/),
+  state: z.enum(['pending', 'uncertain', 'confirmed', 'failed', 'abandoned']),
+  kind: z.enum(['turn', 'queue']).optional(),
+}).strict()
 const ledgerSchema = z.object({ schemaVersion: z.literal(2), target: agentHostTargetSchema, commands: z.array(commandSchema).max(1000) }).strict()
 const cacheSchema = z.discriminatedUnion('schemaVersion', [
   z.object({ schemaVersion: z.literal(2), target: agentHostTargetSchema, chat: z.unknown() }).strict(),
@@ -275,7 +296,9 @@ export class AgentHostConnection {
       } } : {}),
       terminals: Object.fromEntries([...this.snapshots].filter(([resource]) => this.referencedTerminals.has(resource)).map(([resource, snapshot]) => [resource, structuredClone(snapshot.state) as TerminalState])),
       terminalStatus: Object.fromEntries([...this.terminalStatus].filter(([resource]) => this.referencedTerminals.has(resource)).map(([resource, status]) => [resource, { ...status }])),
-      canSend: this.connected && !readOnly && !pending && !this.sending && !chat?.activeTurn && !chat?.draft?.text && !chat?.draft?.attachments?.length && !chat?.queuedMessages?.length, readOnly,
+      canSend: this.connected && !readOnly && !pending && !this.sending && !chat?.activeTurn && !chat?.draft?.text && !chat?.draft?.attachments?.length && !chat?.queuedMessages?.length,
+      queueSupported: !this.isGateway || this.initialized?._meta?.taskcontinuumQueueDelivery === QUEUE_DELIVERY_CAPABILITY.taskcontinuumQueueDelivery,
+      readOnly,
       error: [this.error, this.cacheError].filter(Boolean).join(' ') || undefined, ...(pending ? { pendingTurn: { id: pending.id, state: pending.state as 'pending' | 'uncertain' } } : {}) }
   }
 
@@ -340,27 +363,41 @@ export class AgentHostConnection {
     return operation
   }
 
-  private async originalHasTurn(id: string, active: ActiveConnection): Promise<boolean> {
+  private hasVerifiedCommand(command: Pick<Command, 'id' | 'kind'>): boolean {
+    if (command.kind === 'queue') {
+      if (this.chat.hasQueuedMessage(command.id) || this.chat.activeTurnMatchesSubmission(command.id)) return true
+      const completedId = this.chat.completedTurnIdForSubmission(command.id)
+      return completedId !== undefined && !this.unverifiedCacheTurns.has(completedId)
+    }
+    return this.chat.hasTurn(command.id) && !this.unverifiedCacheTurns.has(command.id)
+  }
+
+  private async originalHasTurn(id: string, active: ActiveConnection, includeSubmissions = false): Promise<boolean> {
     if (this.current !== active) throw new Error('The connection changed while checking original history.')
     if (this.historyPage && this.pagedHistory) {
       const found = historyContainsTurnResponseSchema.parse(await this.requestExtension(active, SNAPSHOT_TRANSFER_METHODS.containsTurn, {
         channel: this.target.chatId, turnId: id,
       }))
       if (this.current !== active || found.epoch !== this.historyPage.epoch) throw new Error('The original history changed while checking delivery. Reconnect before reviewing it.')
-      if (found.found) this.unverifiedCacheTurns.delete(id)
+      if (found.found) {
+        this.unverifiedCacheTurns.delete(id)
+        const mapped = this.chat.completedTurnIdForSubmission(id)
+        if (mapped) this.unverifiedCacheTurns.delete(mapped)
+      }
       return found.found
     }
-    if (this.chat.hasTurn(id)) return true
-    while (this.chat.nativeHistoryCursor && !this.chat.hasTurn(id)) await this.fetchNativeHistory(active)
+    const matches = () => includeSubmissions ? this.chat.hasSubmission(id) : this.chat.hasTurn(id)
+    if (matches()) return true
+    while (this.chat.nativeHistoryCursor && !matches()) await this.fetchNativeHistory(active)
     if (this.current !== active) throw new Error('The connection changed while checking original history.')
-    return this.chat.hasTurn(id)
+    return matches()
   }
 
   async containsTurn(id: string): Promise<boolean> {
     z.uuid().parse(id)
     const active = this.current
     if (!active || !this.connected) throw new Error('The original Agent Host is offline.')
-    return this.originalHasTurn(id, active)
+    return this.originalHasTurn(id, active, true)
   }
 
   loadHistory(): Promise<void> {
@@ -893,8 +930,9 @@ export class AgentHostConnection {
     for (const command of this.commands) {
       if (command.state !== 'pending' && command.state !== 'uncertain') continue
       const active = this.current
-      const found = authoritative && active ? await this.originalHasTurn(command.id, active)
-        : this.chat.hasTurn(command.id) && !this.unverifiedCacheTurns.has(command.id)
+      const found = authoritative && active
+        ? await this.originalHasTurn(command.id, active, command.kind === 'queue')
+        : this.hasVerifiedCommand(command)
       if (found) { command.state = 'confirmed'; changed = true }
     }
     if (changed) { await this.save(); this.emit({ type: 'state' }) }
@@ -1157,7 +1195,7 @@ export class AgentHostConnection {
       if (latest?.state === 'confirmed') return 'confirmed'
       if (latest !== record || latest.state !== 'uncertain') throw new Error('The delivery record changed while reviewing it.')
       if (action === 'check') return 'not-found'
-      if (await this.originalHasTurn(id, active)) {
+      if (await this.originalHasTurn(id, active, record.kind === 'queue')) {
         record.state = 'confirmed'
         try { await this.save() } catch (error) { if (record.state === 'confirmed') record.state = 'uncertain'; throw error }
         this.emit({ type: 'state' })
@@ -1185,27 +1223,34 @@ export class AgentHostConnection {
     authorize: () => Promise<void>,
     actor?: { clientId: string; machineName: string; username?: string; displayName?: string },
     model?: ModelSelection,
-    remoteOrigin?: { relay?: RelayToolToCaller },
+    remoteOrigin?: { relay?: RelayToolToCaller; acknowledgeDelivery?: boolean },
   ): Promise<void> {
     const command = {
       ...chatSubmissionSchema.parse({ id, text, ...(images?.length ? { images } : {}) }),
       ...(model === undefined ? {} : { model: agentHostModelSelectionSchema.parse(model) }),
     }
     if (this.sending || this.reviewing) {
-      const error = new Error('Another delivery or review is in progress for this chat.')
+      const error = new AgentHostQueueBusyError()
       this.diagnose('connection.send', { traceId: this.current?.traceId, status: 'error', step: 'validation', dispatched: false, error })
+      if (remoteOrigin?.acknowledgeDelivery) throw new AgentHostQueueNotDispatchedError('busy', { cause: error })
       throw error
     }
     this.sending = true
     const started = performance.now()
     let step: NonNullable<AgentHostDiagnosticDetails['step']> = 'load'
     let traceId = this.current?.traceId
+    let record: Command | undefined
     let dispatched = false
+    let ledgerLoaded = false
     this.diagnose('connection.send', { traceId, status: 'begin', step, dispatched: false })
     try {
       await this.load()
+      ledgerLoaded = true
       await this.open()
       traceId = this.current?.traceId
+      if (this.isGateway && this.initialized?._meta?.taskcontinuumQueueDelivery !== QUEUE_DELIVERY_CAPABILITY.taskcontinuumQueueDelivery) {
+        throw new Error('Update Task Continuum on the owner device to queue messages while responding.')
+      }
       step = 'authorization'
       await authorize()
       if (command.model) {
@@ -1224,14 +1269,24 @@ export class AgentHostConnection {
       if (this.current !== active || !this.connected || !this.chat.loaded) throw new Error('The connection changed before queueing. Nothing was queued.')
       await this.reconcile()
       step = 'validation'
-      if (this.chat.hasQueuedMessage(id) || this.chat.hasTurn(id)) return
-      if (this.commands.some((item) => item.id === id)) throw new Error('This message ID belongs to an earlier turn attempt.')
+      const hash = createHash('sha256').update(JSON.stringify({ kind: 'queue', ...command })).digest('hex')
+      const prior = this.commands.find((item) => item.id === id)
+      if (prior) {
+        if (prior.hash !== hash) throw new Error('This message ID belongs to different content.')
+        if (prior.state === 'confirmed') return
+        throw new Error('This message was already attempted. Inspect the original; it was not replayed.')
+      }
       if (this.readOnly || this.commands.some((item) => item.state === 'pending' || item.state === 'uncertain')) {
         throw new Error('The original chat is read-only or has an uncertain delivery.')
       }
       if (this.chat.queuedCount >= MAX_QUEUED_CHAT_MESSAGES) {
-        throw new Error(`At most ${MAX_QUEUED_CHAT_MESSAGES} messages can be queued at once.`)
+        throw new AgentHostQueueLimitError(MAX_QUEUED_CHAT_MESSAGES)
       }
+      if (this.commands.length >= 1000) throw new Error('Delivery record limit reached. No message was queued.')
+      step = 'ledger'
+      record = { id, hash, state: 'pending', kind: 'queue' }
+      this.commands.push(record)
+      await this.save()
       step = 'authorization'
       await authorize()
       step = 'validation'
@@ -1239,7 +1294,7 @@ export class AgentHostConnection {
         throw new Error('The connection changed before queueing. Nothing was queued.')
       }
       if (this.chat.queuedCount >= MAX_QUEUED_CHAT_MESSAGES) {
-        throw new Error(`At most ${MAX_QUEUED_CHAT_MESSAGES} messages can be queued at once.`)
+        throw new AgentHostQueueLimitError(MAX_QUEUED_CHAT_MESSAGES)
       }
       if (command.model) {
         const catalog = this.modelCatalog
@@ -1269,11 +1324,14 @@ export class AgentHostConnection {
           ...(attachments?.length ? { attachments } : {}),
           ...(selection?.agent ? { agent: selection.agent } : {}),
           ...(selectedModel ? { model: selectedModel } : {}),
-          ...(actor ? { _meta: { taskcontinuumActor: actor } } : {}),
+          _meta: {
+            [SUBMISSION_ID_META_KEY]: id,
+            ...(actor ? { taskcontinuumActor: actor } : {}),
+          },
         },
       }
       step = 'dispatch'
-      if (remoteOrigin) {
+      if (remoteOrigin?.relay) {
         const relays = active.remoteQueuedRelays ??= new Map()
         if (relays.size >= MAX_QUEUED_CHAT_MESSAGES * 2) relays.delete(relays.keys().next().value!)
         relays.set(id, remoteOrigin.relay)
@@ -1283,17 +1341,56 @@ export class AgentHostConnection {
         if (queuedTurns.size >= MAX_QUEUED_CHAT_MESSAGES * 2) queuedTurns.delete(queuedTurns.values().next().value!)
         queuedTurns.add(id)
       }
-      const confirmation = this.waitForQueued(id, active)
       dispatched = true
-      active.client.dispatch(this.target.chatId, action)
-      this.emit({ type: 'state' })
-      step = 'confirmation'
-      await confirmation
+      if (isGateway) {
+        const submission = this.requestExtension(active, SUBMIT_QUEUE_METHOD, { channel: this.target.chatId, action })
+        this.emit({ type: 'state' })
+        step = 'confirmation'
+        try {
+          const receipt = queueDeliveryReceiptSchema.parse(await abortable(submission, AbortSignal.timeout(TURN_CONFIRMATION_TIMEOUT_MS)))
+          if (receipt.id !== id) throw new Error('The owner replied for a different queued message. No execution was replayed.')
+          if (receipt.status === 'rejected') throw new AgentHostQueueNotDispatchedError(receipt.reason)
+        } catch (error) {
+          if (!this.hasVerifiedCommand({ id, kind: 'queue' })) {
+            if (error instanceof AgentHostQueueNotDispatchedError) dispatched = false
+            throw error
+          }
+        }
+        record.state = 'confirmed'
+        try { await this.save() }
+        catch (error) { record.state = 'uncertain'; throw error }
+      } else {
+        const confirmation = this.waitForQueued(id, active)
+        active.client.dispatch(this.target.chatId, action)
+        this.emit({ type: 'state' })
+        step = 'confirmation'
+        try {
+          await confirmation
+        } catch (error) {
+          if (error instanceof AgentHostQueueNotDispatchedError && !this.hasVerifiedCommand({ id, kind: 'queue' })) {
+            dispatched = false
+          }
+          throw error
+        }
+        record.state = 'confirmed'
+        try { await this.save() }
+        catch (error) { record.state = 'uncertain'; throw error }
+      }
       this.diagnose('connection.send', { traceId: active.traceId, status: 'ok', step, elapsedMs: performance.now() - started, dispatched })
     } catch (error) {
       this.current?.remoteQueuedRelays?.delete(id)
       this.current?.queuedTurns?.delete(id)
       this.diagnose('connection.send', { traceId, status: 'error', step, elapsedMs: performance.now() - started, dispatched, error })
+      if (record && record.state !== 'confirmed') {
+        record.state = dispatched ? 'uncertain' : 'failed'
+        await this.save()
+      }
+      if (remoteOrigin?.acknowledgeDelivery && ledgerLoaded && !dispatched && !this.chat.hasSubmission(id)) {
+        const hasPriorAttempt = this.commands.some((item) => item.id === id && item !== record && item.state !== 'failed')
+        if (!hasPriorAttempt) {
+          throw AgentHostQueueNotDispatchedError.fromQueuePhase(step, error)
+        }
+      }
       throw error
     } finally {
       this.sending = false
@@ -1304,21 +1401,45 @@ export class AgentHostConnection {
   async removeQueued(id: string, authorize: () => Promise<void>): Promise<void> {
     const checkedId = z.string().min(1).max(200).parse(id)
     if (this.sending || this.reviewing) {
-      throw new Error('Wait for the current delivery attempt to finish before modifying queued messages.')
+      throw new AgentHostQueueBusyError('Wait for the current delivery attempt to finish before modifying queued messages.')
     }
     await this.open()
+    if (this.isGateway && this.initialized?._meta?.taskcontinuumQueueDelivery !== QUEUE_DELIVERY_CAPABILITY.taskcontinuumQueueDelivery) {
+      throw new Error('Update Task Continuum on the owner device to cancel queued messages.')
+    }
     await authorize()
     const active = this.current
     if (!active || !this.connected || this.readOnly) {
       throw new Error('The original Agent Host is offline or read-only.')
     }
-    if (!this.chat.hasQueuedMessage(checkedId)) return
-    const confirmation = this.waitForQueuedRemoved(checkedId, active)
-    active.client.dispatch(this.target.chatId, {
+    if (!this.chat.hasQueuedMessage(checkedId)) {
+      if (this.chat.hasPromotedOrTurn(checkedId)) {
+        throw new AgentHostQueuedMessageAlreadyStartedError()
+      }
+      throw new AgentHostQueuedMessageNotFoundError()
+    }
+    const action: ChatPendingMessageRemovedAction = {
       type: 'chat/pendingMessageRemoved' as ChatPendingMessageRemovedAction['type'],
       kind: 'queued' as PendingMessageKind.Queued,
       id: checkedId,
-    })
+    }
+    if (this.isGateway) {
+      const receipt = removeQueuedReceiptSchema.parse(
+        await abortable(this.requestExtension(active, REMOVE_QUEUE_METHOD, { channel: this.target.chatId, action }), AbortSignal.timeout(TURN_CONFIRMATION_TIMEOUT_MS)),
+      )
+      if (receipt.id !== checkedId) throw new Error('The owner replied for a different queued message.')
+      if (receipt.status === 'rejected') {
+        if (receipt.reason === 'already-started') throw new AgentHostQueuedMessageAlreadyStartedError()
+        if (receipt.reason === 'not-found') throw new AgentHostQueuedMessageNotFoundError()
+        if (receipt.reason === 'busy') throw new AgentHostQueueBusyError('Wait for the current delivery attempt to finish before modifying queued messages.')
+        if (receipt.reason === 'authorization') throw new Error('The original Agent Host is offline or read-only.')
+        throw new Error('The queued message could not be cancelled.')
+      }
+      if (this.chat.hasQueuedMessage(checkedId)) await this.waitForQueuedRemoved(checkedId, active)
+      return
+    }
+    const confirmation = this.waitForQueuedRemoved(checkedId, active)
+    active.client.dispatch(this.target.chatId, action)
     await confirmation
   }
 
@@ -1333,7 +1454,7 @@ export class AgentHostConnection {
           const { action, rejectionReason } = event.envelope
           if (rejectionReason !== undefined && action.type === 'chat/pendingMessageSet' && 'id' in action && action.id === id) {
             stop()
-            reject(new Error(rejectionReason || 'The Agent Host rejected the queued message.'))
+            reject(new AgentHostQueueNotDispatchedError('validation', { cause: new Error(rejectionReason || 'The Agent Host rejected the queued message.') }))
             return
           }
           if (rejectionReason === undefined && (
@@ -1345,7 +1466,7 @@ export class AgentHostConnection {
             return
           }
         }
-        if (this.chat.hasQueuedMessage(id) || this.chat.hasTurn(id)) {
+        if (this.hasVerifiedCommand({ id, kind: 'queue' })) {
           stop()
           resolve()
         } else if (this.current !== active) {
@@ -1373,10 +1494,22 @@ export class AgentHostConnection {
             reject(new Error(rejectionReason || 'The Agent Host could not remove the queued message.'))
             return
           }
+          if (rejectionReason === undefined && action.type === 'chat/turnStarted') {
+            const started = action as ChatTurnStartedAction
+            if (started.queuedMessageId === id || started.turnId === id || started.message._meta?.[SUBMISSION_ID_META_KEY] === id) {
+              stop()
+              reject(new AgentHostQueuedMessageAlreadyStartedError())
+              return
+            }
+          }
         }
         if (!this.chat.hasQueuedMessage(id)) {
           stop()
-          resolve()
+          if (this.chat.hasPromotedOrTurn(id)) {
+            reject(new AgentHostQueuedMessageAlreadyStartedError())
+          } else {
+            resolve()
+          }
         } else if (this.current !== active) {
           stop()
           reject(new Error('Disconnected before queued message removal was confirmed.'))

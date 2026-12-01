@@ -2,7 +2,7 @@ import { memo, useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo,
 import type { ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import stripAnsi from 'strip-ansi'
-import type { ResponsePart, TerminalState, Turn } from '@microsoft/agent-host-protocol'
+import type { PendingMessage, ResponsePart, TerminalState, Turn } from '@microsoft/agent-host-protocol'
 import { agentHostKey, MAX_QUEUED_CHAT_MESSAGES, MAX_SESSION_TITLE_LENGTH } from '../../shared/agentHost'
 import type { AgentHostBridge, AgentHostHistoryTransfer, AgentHostTarget, AgentHostView } from '../../shared/agentHost'
 import type { TaskRecord } from '../../shared/tasks'
@@ -77,14 +77,81 @@ function turnReferencesTerminal(turn: DisplayedTurn): boolean {
   return false
 }
 
+const SUBMISSION_META_KEY = 'taskcontinuumSubmissionId'
+
+function pendingMessageEquivalent(left: PendingMessage | undefined, right: PendingMessage | undefined): boolean {
+  if (left === right) return true
+  if (!left || !right) return false
+  if (
+    left.id !== right.id
+    || left.message.text !== right.message.text
+    || left.message.origin.kind !== right.message.origin.kind
+    || left.message.agent?.uri !== right.message.agent?.uri
+  ) {
+    return false
+  }
+  const leftAtt = left.message.attachments ?? []
+  const rightAtt = right.message.attachments ?? []
+  if (leftAtt.length !== rightAtt.length) return false
+  for (let idx = 0; idx < leftAtt.length; idx += 1) {
+    const a = leftAtt[idx]
+    const b = rightAtt[idx]
+    if (a.type !== b.type || a.label !== b.label || a.displayKind !== b.displayKind) return false
+    if ('contentType' in a && 'contentType' in b && a.contentType !== b.contentType) return false
+    if ('fullText' in a && 'fullText' in b && a.fullText !== b.fullText) return false
+    if (a.type === 'resource' && b.type === 'resource' && a.uri !== b.uri) return false
+    if (a.type === 'embeddedResource' && b.type === 'embeddedResource' && (a.contentType !== b.contentType || a.data.length !== b.data.length || a.data !== b.data)) return false
+  }
+  return JSON.stringify(left.message.model ?? null) === JSON.stringify(right.message.model ?? null)
+    && JSON.stringify(left.message._meta ?? null) === JSON.stringify(right.message._meta ?? null)
+}
+
 function retainChatHistory(previous: AgentHostView | undefined, value: AgentHostView): AgentHostView {
   if (value.chat === undefined && previous?.chat) return { ...value, chat: previous.chat }
-  if (value.chat && previous?.chat && previous.chat.turns.length > 0 && value.chat.turns.length > 0) {
+  if (!value.chat || !previous?.chat) return value
+
+  let chatChanged = false
+  let nextSteering = value.chat.steeringMessage
+  let steeringIdentical = nextSteering === previous.chat.steeringMessage
+  if (nextSteering && previous.chat.steeringMessage && pendingMessageEquivalent(previous.chat.steeringMessage, nextSteering)) {
+    nextSteering = previous.chat.steeringMessage
+    steeringIdentical = true
+    if (nextSteering !== value.chat.steeringMessage) chatChanged = true
+  }
+
+  let nextQueued = value.chat.queuedMessages
+  const prevQueued = previous.chat.queuedMessages
+  let queuedIdentical = (nextQueued?.length ?? 0) === 0 && (prevQueued?.length ?? 0) === 0
+  if (nextQueued?.length && prevQueued?.length) {
+    const prevQueuedById = new Map<string, PendingMessage>()
+    for (const item of prevQueued) prevQueuedById.set(item.id, item)
+    let reusedQueued = false
+    let sameOrderAndRefs = nextQueued.length === prevQueued.length
+    const mergedQueued = nextQueued.map((item, idx) => {
+      const prior = prevQueuedById.get(item.id)
+      if (prior && pendingMessageEquivalent(prior, item)) {
+        reusedQueued = true
+        if (prevQueued[idx] !== prior) sameOrderAndRefs = false
+        return prior
+      }
+      sameOrderAndRefs = false
+      return item
+    })
+    queuedIdentical = sameOrderAndRefs
+    if (reusedQueued) {
+      nextQueued = mergedQueued
+      chatChanged = true
+    }
+  }
+
+  let nextTurns = value.chat.turns
+  let turnsIdentical = nextTurns.length === 0 && previous.chat.turns.length === 0
+  if (nextTurns.length > 0 && previous.chat.turns.length > 0) {
     const prevById = new Map<string, Turn>()
     for (const turn of previous.chat.turns) prevById.set(turn.id, turn)
     let reusedAny = false
-    let allIdentical = value.chat.turns.length === previous.chat.turns.length
-    const mergedTurns = value.chat.turns.map((turn, idx) => {
+    let allIdentical = nextTurns.length === previous.chat.turns.length
+    const mergedTurns = nextTurns.map((turn, idx) => {
       const prior = prevById.get(turn.id)
       if (prior && turnPartsEquivalent(prior, turn)) {
         reusedAny = true
@@ -94,18 +161,32 @@ function retainChatHistory(previous: AgentHostView | undefined, value: AgentHost
       allIdentical = false
       return turn
     })
-    if (allIdentical
-      && !value.chat.activeTurn && !previous.chat.activeTurn
-      && value.chat.title === previous.chat.title
-      && value.chat.modifiedAt === previous.chat.modifiedAt
-      && value.chat.turnsNextCursor === previous.chat.turnsNextCursor
-      && value.chat.draft?.text === previous.chat.draft?.text
-      && (value.chat.steeringMessage?.id ?? '') === (previous.chat.steeringMessage?.id ?? '')
-      && (value.chat.queuedMessages?.length ?? 0) === (previous.chat.queuedMessages?.length ?? 0)) {
-      return { ...value, chat: previous.chat }
-    }
+    turnsIdentical = allIdentical
     if (reusedAny) {
-      return { ...value, chat: { ...value.chat, turns: mergedTurns } }
+      nextTurns = mergedTurns
+      chatChanged = true
+    }
+  }
+
+  if (turnsIdentical
+    && steeringIdentical
+    && queuedIdentical
+    && !value.chat.activeTurn && !previous.chat.activeTurn
+    && value.chat.title === previous.chat.title
+    && value.chat.modifiedAt === previous.chat.modifiedAt
+    && value.chat.turnsNextCursor === previous.chat.turnsNextCursor
+    && value.chat.draft?.text === previous.chat.draft?.text) {
+    return { ...value, chat: previous.chat }
+  }
+  if (chatChanged) {
+    return {
+      ...value,
+      chat: {
+        ...value.chat,
+        turns: nextTurns,
+        ...(nextSteering !== undefined ? { steeringMessage: nextSteering } : {}),
+        ...(nextQueued !== undefined ? { queuedMessages: nextQueued } : {}),
+      },
     }
   }
   return value
@@ -552,6 +633,8 @@ function Response({ part, ...context }: ResponseContext & { part: ResponsePart }
 }
 
 function Responses({ parts, isActiveTurn = false, ...context }: ResponseContext & { parts: ResponsePart[]; isActiveTurn?: boolean }) {
+  const [wasActive, setWasActive] = useState(isActiveTurn)
+  if (isActiveTurn && !wasActive) setWasActive(true)
   const blocks: ({ key: string; steps: ThinkingStepPart[] } | { key: string; part: ResponsePart })[] = []
   for (const [index, part] of parts.entries()) {
     if (part.kind === 'reasoning' || part.kind === 'toolCall' && routineTool(part.toolCall)) {
@@ -577,7 +660,7 @@ function Responses({ parts, isActiveTurn = false, ...context }: ResponseContext 
         ? <ToolActivity key={block.key} parts={toolSteps} {...context} />
         : <Response key={block.key} part={toolSteps[0]} {...context} />
     }
-    if (!isLive && reasoningCount === 1 && toolSteps.length === 0) {
+    if (!isLive && !wasActive && reasoningCount === 1 && toolSteps.length === 0) {
       return <Response key={block.key} part={steps[0]} {...context} />
     }
     return <ThinkingActivity key={block.key} steps={steps} isLive={isLive} {...context} />
@@ -729,6 +812,85 @@ const ChatTurnItem = memo(function ChatTurnItem({
     && prev.terminalStatus === next.terminalStatus
 })
 
+const PendingSteeringCard = memo(function PendingSteeringCard({
+  item,
+  currentTarget,
+  aliases,
+  linkedSessions,
+}: {
+  item: PendingMessage
+  currentTarget: AgentHostTarget
+  aliases: Readonly<Record<string, string>>
+  linkedSessions?: readonly LinkedSessionReference[]
+}) {
+  const origin = useMemo(
+    () => describeMessageOrigin(item.message, currentTarget, aliases, linkedSessions),
+    [item, currentTarget, aliases, linkedSessions],
+  )
+  const steeringImages = useMemo(() => imagesFor(item), [item])
+  return (
+    <div className="ahp-pending-item" data-pending-kind="steering">
+      <header>
+        <Icon name="arrow-right" />
+        <strong>Steering current turn</strong>
+        <span className="ahp-pending-origin">{origin.provenance?.label ?? origin.senderLabel}</span>
+      </header>
+      {item.message.text && <p>{item.message.text}</p>}
+      <ChatImages images={steeringImages} />
+    </div>
+  )
+})
+
+const PendingQueuedCard = memo(function PendingQueuedCard({
+  item,
+  currentTarget,
+  aliases,
+  linkedSessions,
+  canRemove,
+  isRemoving,
+  onRemove,
+}: {
+  item: PendingMessage
+  currentTarget: AgentHostTarget
+  aliases: Readonly<Record<string, string>>
+  linkedSessions?: readonly LinkedSessionReference[]
+  canRemove: boolean
+  isRemoving: boolean
+  onRemove?(id: string): void
+}) {
+  const origin = useMemo(
+    () => describeMessageOrigin(item.message, currentTarget, aliases, linkedSessions),
+    [item, currentTarget, aliases, linkedSessions],
+  )
+  const queuedImages = useMemo(() => imagesFor(item), [item])
+  const snippet = item.message.text.trim().replace(/\s+/g, ' ').slice(0, 40)
+  const removeLabel = snippet ? `Cancel queued message: ${snippet}` : 'Cancel queued message'
+  return (
+    <div className="ahp-pending-item" data-pending-kind="queued">
+      <header>
+        <Icon name="clock" />
+        <strong>Queued for next turn</strong>
+        <span className="ahp-pending-origin">{origin.provenance?.label ?? origin.senderLabel}</span>
+        {onRemove && (
+          <button
+            type="button"
+            className="ahp-pending-cancel"
+            aria-label={removeLabel}
+            title={removeLabel}
+            disabled={!canRemove || isRemoving}
+            onClick={() => onRemove(item.id)}
+          >
+            <Icon name="close" />
+            <span>{isRemoving ? 'Cancelling...' : 'Cancel'}</span>
+          </button>
+        )}
+      </header>
+      {item.message.text && <p>{item.message.text}</p>}
+      <ChatImages images={queuedImages} />
+    </div>
+  )
+})
+
 const ChatTranscript = memo(function ChatTranscript({
   view,
   currentTarget,
@@ -785,42 +947,27 @@ const ChatTranscript = memo(function ChatTranscript({
       />
     ))}
     {hasPendingMessages && <section className="ahp-pending-messages" aria-label="Pending session messages">
-      {steering && (() => {
-        const origin = describeMessageOrigin(steering.message, currentTarget, aliases, linkedSessions)
-        return <div key={`steer:${steering.id}`} className="ahp-pending-item" data-pending-kind="steering">
-          <header><Icon name="arrow-right" /><strong>Steering current turn</strong><span className="ahp-pending-origin">{origin.provenance?.label ?? origin.senderLabel}</span></header>
-          <p>{steering.message.text}</p>
-        </div>
-      })()}
-      {queued.map((item) => {
-        const origin = describeMessageOrigin(item.message, currentTarget, aliases, linkedSessions)
-        const queuedImages = imagesFor(item)
-        const snippet = item.message.text.trim().replace(/\s+/g, ' ').slice(0, 40)
-        const removeLabel = snippet ? `Cancel queued message: ${snippet}` : 'Cancel queued message'
-        const isRemoving = Boolean(removingQueued?.[item.id])
-        return <div key={`queue:${item.id}`} className="ahp-pending-item" data-pending-kind="queued">
-          <header>
-            <Icon name="clock" />
-            <strong>Queued for next turn</strong>
-            <span className="ahp-pending-origin">{origin.provenance?.label ?? origin.senderLabel}</span>
-            {onRemoveQueued && (
-              <button
-                type="button"
-                className="ahp-pending-cancel"
-                aria-label={removeLabel}
-                title={removeLabel}
-                disabled={!canRemoveQueued || isRemoving}
-                onClick={() => onRemoveQueued(item.id)}
-              >
-                <Icon name="close" />
-                <span>{isRemoving ? 'Cancelling...' : 'Cancel'}</span>
-              </button>
-            )}
-          </header>
-          {item.message.text && <p>{item.message.text}</p>}
-          <ChatImages images={queuedImages} />
-        </div>
-      })}
+      {steering && (
+        <PendingSteeringCard
+          key={`steer:${steering.id}`}
+          item={steering}
+          currentTarget={currentTarget}
+          aliases={aliases}
+          linkedSessions={linkedSessions}
+        />
+      )}
+      {queued.map((item) => (
+        <PendingQueuedCard
+          key={`queue:${item.id}`}
+          item={item}
+          currentTarget={currentTarget}
+          aliases={aliases}
+          linkedSessions={linkedSessions}
+          canRemove={canRemoveQueued}
+          isRemoving={Boolean(removingQueued?.[item.id])}
+          onRemove={onRemoveQueued}
+        />
+      ))}
     </section>}
   </>
 })
@@ -1055,7 +1202,12 @@ export const AgentHostPanel = memo(function AgentHostPanel({ task, workspace, ta
   const responding = Boolean(activeTurn)
   const pending = Boolean(view?.pendingTurn)
   const historyBusy = Boolean(view?.historyTransfer || view?.history?.loading)
-  const [removingQueued, setRemovingQueued] = useState<Readonly<Record<string, boolean>>>(EMPTY_REMOVING_QUEUED)
+  const [removingState, setRemovingState] = useState<{ key: string; ids: Readonly<Record<string, boolean>> }>({
+    key: viewKey,
+    ids: EMPTY_REMOVING_QUEUED,
+  })
+  const [removeError, setRemoveError] = useState<{ key: string; message: string }>()
+  const removingQueued = removingState.key === viewKey ? removingState.ids : EMPTY_REMOVING_QUEUED
   const hasRemovingQueued = removingQueued !== EMPTY_REMOVING_QUEUED
   const panelBusy = busy || pending || responding || hasRemovingQueued
   const [unseenBelow, setUnseenBelow] = useState(false)
@@ -1151,15 +1303,17 @@ export const AgentHostPanel = memo(function AgentHostPanel({ task, workspace, ta
     const command = attempted.current
     if (command && (
       view?.chat?.activeTurn?.id === command.id
+      || view?.chat?.activeTurn?.message._meta?.[SUBMISSION_META_KEY] === command.id
       || view?.chat?.queuedMessages?.some((item) => item.id === command.id)
-      || view?.chat?.turns.some((turn) => turn.id === command.id)
+      || view?.chat?.turns.some((turn) => turn.id === command.id || turn.message._meta?.[SUBMISSION_META_KEY] === command.id)
     )) confirmed()
   }, [view])
   const shouldQueue = Boolean(activeTurn || queuedCount > 0)
+  const queueSupported = view?.queueSupported !== false
   const canSendImmediate = Boolean(bridge && watchId && modelReady && !configErrors.length && !busy && !pending && !activeTurn && queuedCount === 0 && !view?.readOnly && (view?.canSend || view?.state === 'offline'))
-  const canQueue = Boolean(bridge?.queue && watchId && modelReady && !configErrors.length && !busy && !pending && shouldQueue && !view?.readOnly && view?.state === 'connected' && queuedCount < MAX_QUEUED_CHAT_MESSAGES)
+  const canQueue = Boolean(bridge?.queue && queueSupported && watchId && modelReady && !configErrors.length && !busy && !pending && shouldQueue && !view?.readOnly && view?.state === 'connected' && queuedCount < MAX_QUEUED_CHAT_MESSAGES)
   const canSubmit = shouldQueue ? canQueue : canSendImmediate
-  const canRemoveQueued = Boolean(bridge?.removeQueued && watchId && !busy && !pending && !view?.readOnly && view?.state === 'connected')
+  const canRemoveQueued = Boolean(bridge?.removeQueued && queueSupported && watchId && !busy && !pending && !view?.readOnly && view?.state === 'connected')
   function chooseModel(id: string, config?: ModelConfig): void {
     const provider = models[0]?.provider
     if (!provider) {
@@ -1178,6 +1332,7 @@ export const AgentHostPanel = memo(function AgentHostPanel({ task, workspace, ta
     if (log.current) log.current.scrollTop = log.current.scrollHeight
     setBusy(true)
     setError(undefined)
+    setRemoveError(undefined)
     const command = { id: crypto.randomUUID(), text: draft.trim(), draft: draft.trim(), images }
     attempted.current = command
     try {
@@ -1202,26 +1357,33 @@ export const AgentHostPanel = memo(function AgentHostPanel({ task, workspace, ta
   }
   const viewReadOnly = Boolean(view?.readOnly)
   const viewConnected = view?.state === 'connected'
-  const hasRemoveQueued = Boolean(bridge?.removeQueued)
+  const hasRemoveQueued = Boolean(bridge?.removeQueued && queueSupported)
   const handleRemoveQueued = useCallback((queuedId: string) => {
-    if (!bridge?.removeQueued || !watchId || viewReadOnly || !viewConnected || operating.current) return
-    setRemovingQueued((current) => current[queuedId] ? current : { ...current, [queuedId]: true })
-    setError(undefined)
-    void bridge.removeQueued(stableTarget, queuedId).catch((failure: unknown) => {
-      if (mounted.current) {
-        setError(failure instanceof Error ? failure.message : 'The queued message could not be cancelled.')
-      }
-    }).finally(() => {
-      if (mounted.current) {
-        setRemovingQueued((current) => {
-          if (!current[queuedId]) return current
-          const next = { ...current }
-          delete next[queuedId]
-          return Object.keys(next).length ? next : EMPTY_REMOVING_QUEUED
-        })
-      }
+    if (!bridge?.removeQueued || !queueSupported || !watchId || viewReadOnly || !viewConnected || operating.current) return
+    const requestViewKey = viewKey
+    setRemovingState((current) => {
+      const base = current.key === requestViewKey ? current.ids : EMPTY_REMOVING_QUEUED
+      if (base[queuedId]) return current
+      return { key: requestViewKey, ids: { ...base, [queuedId]: true } }
     })
-  }, [bridge, watchId, viewReadOnly, viewConnected, stableTarget])
+    setError(undefined)
+    setRemoveError(undefined)
+    // Hidden React <Activity> tabs pause effects (setting mounted=false) while keeping state alive.
+    // Always settle in-flight state regardless of visibility, scoped strictly to requestViewKey.
+    void bridge.removeQueued(stableTarget, queuedId).catch((failure: unknown) => {
+      setRemoveError({
+        key: requestViewKey,
+        message: failure instanceof Error ? failure.message : 'The queued message could not be cancelled.',
+      })
+    }).finally(() => {
+      setRemovingState((current) => {
+        if (current.key !== requestViewKey || !current.ids[queuedId]) return current
+        const next = { ...current.ids }
+        delete next[queuedId]
+        return { key: requestViewKey, ids: Object.keys(next).length ? next : EMPTY_REMOVING_QUEUED }
+      })
+    })
+  }, [bridge, queueSupported, watchId, viewReadOnly, viewConnected, viewKey, stableTarget])
   async function cancel(): Promise<void> {
     if (!bridge || !activeTurn || view?.readOnly || operating.current) return
     operating.current = true
@@ -1255,6 +1417,7 @@ export const AgentHostPanel = memo(function AgentHostPanel({ task, workspace, ta
     operating.current = true
     setBusy(true)
     setError(undefined)
+    setRemoveError(undefined)
     try {
       await beforeReconnect?.()
       setRevision((value) => value + 1)
@@ -1277,7 +1440,8 @@ export const AgentHostPanel = memo(function AgentHostPanel({ task, workspace, ta
     window.addEventListener('keydown', handle)
     return () => window.removeEventListener('keydown', handle)
   }, [active])
-  const connectionError = error ?? view?.error
+  const activeRemoveError = removeError?.key === viewKey ? removeError.message : undefined
+  const connectionError = error ?? activeRemoveError ?? view?.error
   const catalogError = currentCatalog?.error !== connectionError ? currentCatalog?.error : undefined
   const historyFailure = view?.history?.error ?? (historyLoadError?.key === watchKey ? historyLoadError.message : undefined)
   const stateLabel = !bridge ? 'Desktop update required' : !view && (error || currentCatalog?.error) ? 'Connection failed' : !view || view.state === 'connecting' ? view?.historyTransfer ? historyTransferLabel(view.historyTransfer) : 'Connecting...' : view.state === 'offline' ? 'Offline history' : pending ? 'Delivery pending' : activeTurn ? 'Agent responding' : historyBusy ? 'Loading earlier history...' : view.readOnly ? 'Read only' : 'Connected'

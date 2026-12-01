@@ -202,4 +202,87 @@ describe('Host screenshot representations', () => {
     expect(reopened).not.toHaveClass('is-fullscreen')
     expect(within(reopened).getByRole('button', { name: 'Reset zoom' })).toHaveTextContent('100%')
   })
+
+  it('keeps fit baseline independent of content-shrunk viewport height when zooming out and resetting to 100%', async () => {
+    const user = userEvent.setup()
+    const origInnerHeight = window.innerHeight
+    const origResizeObserver = globalThis.ResizeObserver
+    const observers = new Set<ResizeObserverCallback>()
+
+    Object.defineProperty(window, 'innerHeight', { configurable: true, value: 900 })
+    globalThis.ResizeObserver = class MockResizeObserver {
+      private cb: ResizeObserverCallback
+      constructor(cb: ResizeObserverCallback) { this.cb = cb; observers.add(cb) }
+      observe(): void {}
+      unobserve(): void {}
+      disconnect(): void { observers.delete(this.cb) }
+    } as unknown as typeof ResizeObserver
+
+    try {
+      render(<ChatImages images={messageImages(turn([embedded()]))} />)
+      await user.click(screen.getByRole('button', { name: 'Preview Screenshot.png' }))
+      const dialog = screen.getByRole('dialog', { name: 'Screenshot.png' })
+      const shell = dialog.querySelector('.image-preview-shell') as HTMLElement
+      const viewport = dialog.querySelector('.image-preview-viewport') as HTMLElement
+      const img = within(dialog).getByRole('img', { name: 'Screenshot.png' }) as HTMLImageElement
+
+      // Simulate 1200x1200 natural image inside 800px shell width, and viewport height coupling to img height when non-fullscreen!
+      Object.defineProperty(shell, 'clientWidth', { configurable: true, get: () => 800 })
+      Object.defineProperty(viewport, 'clientWidth', { configurable: true, get: () => 800 })
+      Object.defineProperty(viewport, 'clientHeight', {
+        configurable: true,
+        get: () => {
+          const parsed = Number.parseFloat(img.style.height)
+          return Number.isFinite(parsed) && parsed > 0 ? parsed : 540
+        },
+      })
+      Object.defineProperty(img, 'naturalWidth', { configurable: true, value: 1200 })
+      Object.defineProperty(img, 'naturalHeight', { configurable: true, value: 1200 })
+
+      fireEvent.load(img)
+      fireEvent(window, new Event('resize'))
+      await act(async () => {
+        await new Promise((resolve) => requestAnimationFrame(resolve))
+      })
+      // At 900px innerHeight: floor(900 * 0.62) = 558, minus 16px STAGE_PADDING = 542px fit height.
+      expect(img.style.height).toBe('542px')
+
+      // Click Zoom out (75% -> 407px) and trigger ResizeObserver feedback frames: must NOT spiral down!
+      await user.click(within(dialog).getByRole('button', { name: 'Zoom out' }))
+      expect(within(dialog).getByRole('button', { name: 'Reset zoom' })).toHaveTextContent('75%')
+      expect(img.style.height).toBe('407px')
+
+      for (let frame = 0; frame < 4; frame++) {
+        await act(async () => {
+          for (const cb of observers) cb([], {} as ResizeObserver)
+          await new Promise((resolve) => requestAnimationFrame(resolve))
+        })
+      }
+      expect(img.style.height).toBe('407px')
+
+      // Reset to 100%: must restore exact 542px!
+      await user.click(within(dialog).getByRole('button', { name: 'Reset zoom' }))
+      expect(within(dialog).getByRole('button', { name: 'Reset zoom' })).toHaveTextContent('100%')
+      expect(img.style.height).toBe('542px')
+    } finally {
+      Object.defineProperty(window, 'innerHeight', { configurable: true, value: origInnerHeight })
+      globalThis.ResizeObserver = origResizeObserver
+    }
+  })
+
+  it('preserves full filename tooltip and action buttons in fullscreen preview for 200-character filenames', async () => {
+    const user = userEvent.setup()
+    const longFilename = `${'a'.repeat(196)}.png`
+    render(<ChatImages images={messageImages(turn([embedded({ label: longFilename })]))} />)
+
+    await user.click(screen.getByRole('button', { name: `Preview ${longFilename}` }))
+    const dialog = screen.getByRole('dialog', { name: longFilename })
+    await user.click(within(dialog).getByRole('button', { name: 'Full screen preview' }))
+
+    expect(dialog).toHaveClass('is-fullscreen')
+    const heading = within(dialog).getByRole('heading', { level: 2 })
+    expect(heading).toHaveAttribute('title', longFilename)
+    expect(within(dialog).getByRole('button', { name: 'Exit full screen preview' })).toBeInTheDocument()
+    expect(within(dialog).getByRole('button', { name: `Close ${longFilename}` })).toBeInTheDocument()
+  })
 })
