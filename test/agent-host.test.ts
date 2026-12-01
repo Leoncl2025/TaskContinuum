@@ -9,7 +9,7 @@ import { WebSocketServer } from 'ws'
 import { z } from 'zod'
 import { AhpClient } from '@microsoft/agent-host-protocol/client'
 import type { ChatTurnStartedAction, ModelSelection } from '@microsoft/agent-host-protocol'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { connectAgentHostWebSocket, connectLocalAgentHost, discoverAgentHosts } from '../src/main/agentHostTransport'
 import type { AgentHostEndpoint } from '../src/main/agentHostProtocol'
 import { AgentHostConnection } from '../src/main/agentHostConnection'
@@ -1154,6 +1154,93 @@ describe('Agent Host endpoints', () => {
       await callerConn.close()
       await stdGatewayHost.close()
       await rm(callerDir, { recursive: true, force: true })
+    }
+  })
+
+  it('rechecks the monotonic 8s deadline after the final page resolves and preserves uncertain state if late-rejection save fails', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'continuum-ahp-final-boundaries-'))
+    const host = await startAgentHostFixture()
+    const target = { sessionId: host.sessionId, chatId: host.chatId, owner: { clientId: randomUUID(), machineName: 'Owner-B' } }
+    const stem = join(dir, 'agent-host', createHash('sha256').update(agentHostKey(target)).digest('hex'))
+    await mkdir(join(dir, 'agent-host'), { recursive: true })
+
+    // 1. Final page resolves and clears cursor, but synchronous pause pushes monotonic clock past 8,000ms -> must still refuse dispatch!
+    host.historyText(4, 'Short two-page history')
+    host.historyWindow(2, 5)
+    host.action({
+      type: 'chat/turnStarted',
+      turnId: randomUUID(),
+      startedAt: new Date().toISOString(),
+      message: { text: 'Active turn', origin: { kind: 0 } },
+    })
+    const v1Commands = Array.from({ length: 1000 }, (_, idx) => ({
+      id: randomUUID(),
+      hash: createHash('sha256').update(`b-${idx}`).digest('hex'),
+      state: 'confirmed',
+    }))
+    await writeFile(`${stem}.queue-commands.json`, JSON.stringify({ schemaVersion: 1, target, commands: v1Commands }))
+
+    const conn = new AgentHostConnection(target, dir, (signal) => connectLocalAgentHost(host.endpoint, signal))
+    let simulatedClock = 1_000
+    const origFetchNative = Reflect.get(conn, 'fetchNativeHistory') as (...args: unknown[]) => Promise<void>
+    Reflect.set(conn, 'fetchNativeHistory', async (...args: unknown[]) => {
+      await origFetchNative.apply(conn, args)
+      simulatedClock += 8_500
+    })
+    const nowSpy = vi.spyOn(performance, 'now').mockImplementation(() => simulatedClock)
+    try {
+      await conn.open()
+      const dispatchesBefore = host.dispatches.filter((item) => (item as { type?: string }).type === 'chat/pendingMessageSet').length
+      await expect(
+        conn.queue(randomUUID(), 'Final page resolved after monotonic deadline', undefined, async () => {}, undefined, { id: 'gpt-6' }),
+      ).rejects.toThrow(/timed out/i)
+      expect(host.dispatches.filter((item) => (item as { type?: string }).type === 'chat/pendingMessageSet').length).toBe(dispatchesBefore)
+    } finally {
+      nowSpy.mockRestore()
+      await conn.close()
+    }
+
+    // 2. Late negative gateway receipt where save() fails must rollback in-memory state to `uncertain` and surface explicit save error!
+    const gwDir = await mkdtemp(join(tmpdir(), 'continuum-ahp-late-save-fail-'))
+    const gwHost = await startAgentHostFixture({
+      taskcontinuumCanSend: true,
+      taskcontinuumModelSelection: true,
+      taskcontinuumModelConfig: true,
+      taskcontinuumQueueDelivery: 1,
+    })
+    const gwTarget = { sessionId: gwHost.sessionId, chatId: gwHost.chatId, owner: { clientId: randomUUID(), machineName: 'GW-Owner' } }
+    const gwConn = new AgentHostConnection(gwTarget, gwDir, (signal) => connectLocalAgentHost(gwHost.endpoint, signal))
+    try {
+      await gwConn.open()
+      let resolveLateReceipt!: (value: unknown) => void
+      const latePromise = new Promise((resolve) => { resolveLateReceipt = resolve })
+      Reflect.set(gwConn, 'requestExtension', () => latePromise)
+      const origTimeout = AbortSignal.timeout
+      const timeoutSpy = vi.spyOn(AbortSignal, 'timeout').mockImplementation(() => origTimeout(20))
+      const lateQueueId = randomUUID()
+      try {
+        await expect(
+          gwConn.queue(lateQueueId, 'Times out before late rejection arrives', undefined, async () => {}, undefined, { id: 'gpt-6' }),
+        ).rejects.toThrow()
+      } finally {
+        timeoutSpy.mockRestore()
+      }
+      expect(gwConn.view.pendingTurn).toEqual({ id: lateQueueId, state: 'uncertain' })
+
+      // Inject a persistence failure on the next save() and deliver the late negative receipt:
+      const origSave = Reflect.get(gwConn, 'save') as () => Promise<void>
+      Reflect.set(gwConn, 'save', async () => { throw new Error('Simulated disk full') })
+      resolveLateReceipt({ status: 'rejected', id: lateQueueId, reason: 'busy' })
+      await expect.poll(() => gwConn.view.error).toMatch(/Delivery confirmation could not be saved/i)
+      // Must NOT silently clear pendingTurn when disk still holds `uncertain`!
+      expect(gwConn.view.pendingTurn).toEqual({ id: lateQueueId, state: 'uncertain' })
+      Reflect.set(gwConn, 'save', origSave)
+    } finally {
+      await gwConn.close()
+      await gwHost.close()
+      await rm(gwDir, { recursive: true, force: true })
+      await host.close()
+      await rm(dir, { recursive: true, force: true })
     }
   })
 })

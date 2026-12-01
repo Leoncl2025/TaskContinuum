@@ -746,6 +746,19 @@ export class AgentHostConnection {
         throw error
       }
       if (this.current !== active) throw new Error('The connection changed before queueing. Nothing was queued.')
+      // Re-verify the strict 8s monotonic deadline after each page resolves (including the final page if synchronous processing ran past the timer).
+      if (performance.now() - scanStarted >= MAX_UNTRACKED_DEDUP_MS) {
+        if (!this.chat.nativeHistoryCursor && this.untrackedQueueEviction) {
+          this.harvestKnownQueueIdsFromLoadedHistory()
+          await this.save()
+        }
+        if (this.chat.hasSubmission(id)) return true
+        throw new AgentHostQueueNotDispatchedError(
+          'unavailable',
+          undefined,
+          'Earlier chat history check timed out before queueing. Load earlier messages before queueing.',
+        )
+      }
     }
     const found = this.chat.hasSubmission(id)
     if (!this.chat.nativeHistoryCursor && this.untrackedQueueEviction) {
@@ -1431,6 +1444,7 @@ export class AgentHostConnection {
     let step: NonNullable<AgentHostDiagnosticDetails['step']> = 'load'
     let traceId = this.current?.traceId
     let record: Command | undefined
+    let pendingGatewaySubmission: { promise: Promise<unknown>; active: ActiveConnection } | undefined
     let dispatched = false
     let ledgerLoaded = false
     this.diagnose('connection.send', { traceId, status: 'begin', step, dispatched: false })
@@ -1583,17 +1597,8 @@ export class AgentHostConnection {
       }
       dispatched = true
       if (isGateway) {
-        const currentRecord = record
         const submission = this.requestExtension(active, SUBMIT_QUEUE_METHOD, { channel: this.target.chatId, action })
-        // If confirmation times out locally first, still settle a late authoritative rejection receipt from the same active connection.
-        void submission.then(async (raw) => {
-          const parsed = queueDeliveryReceiptSchema.safeParse(raw)
-          if (!parsed.success || parsed.data.status !== 'rejected' || parsed.data.id !== id) return
-          if (this.current !== active || currentRecord.state !== 'uncertain' || this.hasVerifiedQueue(id)) return
-          currentRecord.state = 'failed'
-          await this.save().catch(() => undefined)
-          this.emit({ type: 'state' })
-        }).catch(() => undefined)
+        pendingGatewaySubmission = { promise: submission, active }
         this.emit({ type: 'state' })
         step = 'confirmation'
         try {
@@ -1634,6 +1639,25 @@ export class AgentHostConnection {
       if (record && record.state !== 'confirmed') {
         record.state = dispatched ? 'uncertain' : 'failed'
         await this.save()
+        if (record.state === 'uncertain' && pendingGatewaySubmission) {
+          const currentRecord = record
+          const { promise, active: gatewayActive } = pendingGatewaySubmission
+          // Settle a late authoritative rejection receipt only if persistence succeeds; otherwise keep uncertain + surface save error.
+          void promise.then(async (raw) => {
+            const parsed = queueDeliveryReceiptSchema.safeParse(raw)
+            if (!parsed.success || parsed.data.status !== 'rejected' || parsed.data.id !== id) return
+            if (this.current !== gatewayActive || currentRecord.state !== 'uncertain' || this.hasVerifiedQueue(id)) return
+            currentRecord.state = 'failed'
+            try {
+              await this.save()
+              this.emit({ type: 'state' })
+            } catch {
+              if (currentRecord.state === 'failed') currentRecord.state = 'uncertain'
+              this.error = 'Delivery confirmation could not be saved. Inspect the owner before retrying.'
+              this.emit({ type: 'state' })
+            }
+          }).catch(() => undefined)
+        }
       }
       if (remoteOrigin?.acknowledgeDelivery && ledgerLoaded && !dispatched) {
         if (error instanceof AgentHostQueueNotDispatchedError) throw error
