@@ -1235,6 +1235,76 @@ describe('Agent Host endpoints', () => {
       // Must NOT silently clear pendingTurn when disk still holds `uncertain`!
       expect(gwConn.view.pendingTurn).toEqual({ id: lateQueueId, state: 'uncertain' })
       Reflect.set(gwConn, 'save', origSave)
+
+      // 3. Also verify that if the FIRST post-timeout `uncertain` save() fails (e.g. EEXIST), the original save error is thrown,
+      //    AND once storage recovers, a late `rejected/validation` receipt STILL settles to `failed` on disk and unblocks the next UUID!
+      const gwDirFirstFail = await mkdtemp(join(tmpdir(), 'continuum-ahp-first-save-fail-'))
+      const gwConnFirstFail = new AgentHostConnection(gwTarget, gwDirFirstFail, (signal) => connectLocalAgentHost(gwHost.endpoint, signal))
+      try {
+        await gwConnFirstFail.open()
+        const realRequestExtension = Reflect.get(gwConnFirstFail, 'requestExtension') as (...args: unknown[]) => Promise<unknown>
+        let resolveFirstFailLate!: (value: unknown) => void
+        const firstFailLatePromise = new Promise((resolve) => { resolveFirstFailLate = resolve })
+        let interceptSubmit = true
+        Reflect.set(gwConnFirstFail, 'requestExtension', (...args: unknown[]) => {
+          if (interceptSubmit) {
+            interceptSubmit = false
+            return firstFailLatePromise
+          }
+          return realRequestExtension.apply(gwConnFirstFail, args)
+        })
+
+        const realFirstConnSave = Reflect.get(gwConnFirstFail, 'save') as () => Promise<void>
+        let saveCalls = 0
+        Reflect.set(gwConnFirstFail, 'save', async () => {
+          saveCalls += 1
+          // Call #1 is `pending` before dispatch; Call #2 is the post-timeout `uncertain` save!
+          if (saveCalls === 2) {
+            const eexist = Object.assign(new Error('EEXIST: temporary lock contention'), { code: 'EEXIST' })
+            throw eexist
+          }
+          return realFirstConnSave.apply(gwConnFirstFail)
+        })
+
+        const firstFailId = randomUUID()
+        const shortTimeoutSpy = vi.spyOn(AbortSignal, 'timeout').mockImplementation(() => origTimeout(20))
+        try {
+          await expect(
+            gwConnFirstFail.queue(firstFailId, 'Initial uncertain save fails with EEXIST', undefined, async () => {}, undefined, { id: 'gpt-6' }),
+          ).rejects.toThrow(/EEXIST/)
+        } finally {
+          shortTimeoutSpy.mockRestore()
+        }
+        expect(gwConnFirstFail.view.pendingTurn).toEqual({ id: firstFailId, state: 'uncertain' })
+
+        // Storage recovers (saveCalls >= 3 uses realFirstConnSave), and the late authoritative rejection arrives:
+        resolveFirstFailLate({ status: 'rejected', id: firstFailId, reason: 'validation' })
+        await expect.poll(() => gwConnFirstFail.view.pendingTurn).toBeUndefined()
+
+        // Verify disk now holds `failed` (not stale `pending`) and a fresh UUID queues cleanly!
+        Reflect.set(gwConnFirstFail, 'requestExtension', (
+          _active: unknown,
+          method: string,
+          params: { action?: { id?: string; message?: unknown } },
+        ) => {
+          if (method === 'taskcontinuum/submitQueuedMessage' && params.action?.id) {
+            gwHost.action({
+              type: 'chat/pendingMessageSet',
+              kind: 'queued',
+              id: params.action.id,
+              message: params.action.message,
+            })
+            return Promise.resolve({ status: 'confirmed', id: params.action.id })
+          }
+          return realRequestExtension.apply(gwConnFirstFail, [_active, method, params])
+        })
+        const nextFreshUuid = randomUUID()
+        await gwConnFirstFail.queue(nextFreshUuid, 'Unblocked after late rejection settled', undefined, async () => {}, undefined, { id: 'gpt-6' })
+        await expect.poll(() => gwConnFirstFail.view.chat?.queuedMessages?.map((m) => m.id)).toContain(nextFreshUuid)
+      } finally {
+        await gwConnFirstFail.close()
+        await rm(gwDirFirstFail, { recursive: true, force: true })
+      }
     } finally {
       await gwConn.close()
       await gwHost.close()

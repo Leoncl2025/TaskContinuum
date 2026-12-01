@@ -1638,25 +1638,28 @@ export class AgentHostConnection {
       this.diagnose('connection.send', { traceId, status: 'error', step, elapsedMs: performance.now() - started, dispatched, error })
       if (record && record.state !== 'confirmed') {
         record.state = dispatched ? 'uncertain' : 'failed'
-        await this.save()
-        if (record.state === 'uncertain' && pendingGatewaySubmission) {
-          const currentRecord = record
-          const { promise, active: gatewayActive } = pendingGatewaySubmission
-          // Settle a late authoritative rejection receipt only if persistence succeeds; otherwise keep uncertain + surface save error.
-          void promise.then(async (raw) => {
-            const parsed = queueDeliveryReceiptSchema.safeParse(raw)
-            if (!parsed.success || parsed.data.status !== 'rejected' || parsed.data.id !== id) return
-            if (this.current !== gatewayActive || currentRecord.state !== 'uncertain' || this.hasVerifiedQueue(id)) return
-            currentRecord.state = 'failed'
-            try {
-              await this.save()
-              this.emit({ type: 'state' })
-            } catch {
-              if (currentRecord.state === 'failed') currentRecord.state = 'uncertain'
-              this.error = 'Delivery confirmation could not be saved. Inspect the owner before retrying.'
-              this.emit({ type: 'state' })
-            }
-          }).catch(() => undefined)
+        try {
+          await this.save()
+        } finally {
+          if (record.state === 'uncertain' && pendingGatewaySubmission) {
+            const currentRecord = record
+            const { promise, active: gatewayActive } = pendingGatewaySubmission
+            // Settle a late authoritative rejection receipt after the initial save attempt finishes (even if that initial save failed).
+            void promise.then(async (raw) => {
+              const parsed = queueDeliveryReceiptSchema.safeParse(raw)
+              if (!parsed.success || parsed.data.status !== 'rejected' || parsed.data.id !== id) return
+              if (this.current !== gatewayActive || currentRecord.state !== 'uncertain' || this.hasVerifiedQueue(id)) return
+              currentRecord.state = 'failed'
+              try {
+                await this.save()
+                this.emit({ type: 'state' })
+              } catch {
+                if (currentRecord.state === 'failed') currentRecord.state = 'uncertain'
+                this.error = 'Delivery confirmation could not be saved. Inspect the owner before retrying.'
+                this.emit({ type: 'state' })
+              }
+            }).catch(() => undefined)
+          }
         }
       }
       if (remoteOrigin?.acknowledgeDelivery && ledgerLoaded && !dispatched) {
