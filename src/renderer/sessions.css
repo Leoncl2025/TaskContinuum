@@ -392,10 +392,17 @@ button.ahp-thinking-thought.is-compact:hover { background: var(--hover); color: 
 .dialog.chat-file-dialog:not(.is-fullscreen) { width: min(920px, calc(100vw - 32px)); max-height: calc(100dvh - 40px); }
 :is(.chat-file-dialog, .chat-image-dialog) .dialog-header h2 { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
 .dialog.is-fullscreen { width: calc(100vw - 24px); max-width: none; height: calc(100dvh - 24px); max-height: calc(100dvh - 24px); overflow: hidden; -webkit-app-region: no-drag; }
-.dialog.is-fullscreen > .dialog-inner { display: flex; flex-direction: column; height: 100%; padding: 12px 20px; overflow-x: hidden; overflow-y: auto; }
-.dialog.is-fullscreen .dialog-header { margin-bottom: 8px; flex-shrink: 0; }
-.dialog.is-fullscreen .dialog-header h2 { -webkit-line-clamp: 1; }
+.dialog.is-fullscreen > .dialog-inner { display: flex; flex-direction: column; height: 100%; padding: 12px 20px; overflow: auto; }
+.dialog.is-fullscreen .dialog-header { flex-wrap: wrap; gap: 8px 12px; margin-bottom: 8px; flex-shrink: 0; }
+.dialog.is-fullscreen .dialog-header h2 { flex: 1 1 80px; -webkit-line-clamp: 1; }
+.dialog.is-fullscreen .dialog-header-actions { flex-wrap: wrap; max-width: 100%; margin-left: auto; }
 .dialog.is-fullscreen .dialog-actions { margin-top: 10px; flex-shrink: 0; }
+@media (max-width: 420px) {
+  .dialog.is-fullscreen { width: calc(100vw - 8px); height: calc(100dvh - 8px); max-height: calc(100dvh - 8px); }
+  .dialog.is-fullscreen > .dialog-inner { padding: 8px 10px; }
+  .preview-fullscreen-button { width: 26px; padding: 0; justify-content: center; }
+  .preview-fullscreen-button > span:not(.codicon) { display: none; }
+}
 .preview-fullscreen-button { display: inline-flex; align-items: center; gap: 5px; height: 26px; padding: 0 8px; border: 1px solid transparent; border-radius: var(--radius-sm); color: var(--muted); font-size: 11px; font-weight: 500; line-height: 16px; white-space: nowrap; }
 .preview-fullscreen-button > .codicon { font-size: 13px; }
 .preview-fullscreen-button:hover { background: var(--hover); border-color: var(--border); color: var(--text); }

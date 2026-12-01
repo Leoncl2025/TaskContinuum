@@ -700,6 +700,65 @@ describe('Compact chat activity', () => {
     expect(document.querySelector('.ahp-thinking-body')).toHaveTextContent('Tracing socket lifecycle and promotion map...')
   })
 
+  it('keeps expanded Reasoning open and focused when a leading routine tool transitions to pending-confirmation', async () => {
+    const setup = fixture()
+    const user = userEvent.setup()
+    setup.view.canSend = false
+    setup.view.chat!.activeTurn = {
+      id: 'turn-tool-split-reasoning',
+      startedAt: '2026-04-20T09:06:00.000Z',
+      message: { text: 'Deploy preview', origin: { kind: MessageKind.User } },
+      responseParts: [
+        {
+          kind: 'toolCall' as ResponsePartKind.ToolCall,
+          toolCall: {
+            toolCallId: 'lead-tool-1',
+            toolName: 'runCommand',
+            displayName: 'Run command',
+            status: 'running' as ToolCallStatus.Running,
+            confirmed: 'not-needed' as ToolCallConfirmationReason.NotNeeded,
+            invocationMessage: 'Checking workspace',
+          },
+        },
+        {
+          kind: 'reasoning' as ResponsePartKind.Reasoning,
+          id: 'r-after-tool',
+          content: 'Evaluating approval requirements before mutating state...',
+        },
+      ],
+      usage: undefined,
+    }
+
+    render(<AgentHostPanel task={demoTasks[1]} target={setup.target} onDetach={vi.fn()} onClose={vi.fn()} />)
+    const expandBtn = await screen.findByRole('button', { name: 'Expand full thinking process' })
+    await user.click(expandBtn)
+
+    const toggleBtn = screen.getByRole('button', { name: 'Restore rolling thinking window' })
+    expect(toggleBtn).toHaveAttribute('aria-pressed', 'true')
+    expect(document.activeElement).toBe(toggleBtn)
+
+    // Transition the leading tool to pending-confirmation so routineTool(toolCall) becomes false and splits out of the group!
+    act(() => {
+      const firstPart = setup.view.chat!.activeTurn!.responseParts[0]
+      if (firstPart.kind === 'toolCall') {
+        firstPart.toolCall = {
+          toolCallId: 'lead-tool-1',
+          toolName: 'runCommand',
+          displayName: 'Run command',
+          status: 'pending-confirmation' as ToolCallStatus.PendingConfirmation,
+          invocationMessage: 'Checking workspace',
+        }
+      }
+      setup.emit()
+    })
+
+    // Reasoning card must NOT unmount/remount as collapsed and must retain button focus!
+    const afterSplitToggleBtn = screen.getByRole('button', { name: 'Restore rolling thinking window' })
+    expect(afterSplitToggleBtn).toHaveAttribute('aria-pressed', 'true')
+    expect(document.activeElement).toBe(afterSplitToggleBtn)
+    expect(document.querySelector('.ahp-thinking-body')).toHaveTextContent('Evaluating approval requirements before mutating state...')
+  })
+
   it('memoizes queued message image validation across streaming markdown deltas while invalidating on attachment change', async () => {
     const setup = fixture()
     const tinyPngBase64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='
@@ -760,6 +819,35 @@ describe('Compact chat activity', () => {
       })
       const revalidated = imageSpy.mock.calls.filter(([entry]) => entry.id === 'q-img-2')
       expect(revalidated).toHaveLength(1)
+
+      // Also verify optional contentType transitioning from undefined -> 'image/png' on a resource attachment invalidates memoization!
+      act(() => {
+        setup.view.chat!.queuedMessages![0] = {
+          id: 'q-img-0',
+          message: {
+            text: 'Queued item 0',
+            origin: { kind: MessageKind.User },
+            attachments: [{ type: 'resource' as MessageResourceAttachment['type'], uri: 'file:///C:/tmp/blob-without-ext', label: 'Raw asset' }],
+          },
+        }
+        setup.emit()
+      })
+      expect(screen.queryByRole('link', { name: 'Preview Raw asset' })).not.toBeInTheDocument()
+      imageSpy.mockClear()
+
+      act(() => {
+        setup.view.chat!.queuedMessages![0] = {
+          id: 'q-img-0',
+          message: {
+            text: 'Queued item 0',
+            origin: { kind: MessageKind.User },
+            attachments: [{ type: 'resource' as MessageResourceAttachment['type'], uri: 'file:///C:/tmp/blob-without-ext', label: 'Raw asset', contentType: 'image/png' }],
+          },
+        }
+        setup.emit()
+      })
+      expect(imageSpy.mock.calls.filter(([entry]) => entry.id === 'q-img-0')).toHaveLength(1)
+      expect(screen.getByRole('link', { name: 'Preview Raw asset' })).toBeInTheDocument()
     } finally {
       imageSpy.mockRestore()
     }

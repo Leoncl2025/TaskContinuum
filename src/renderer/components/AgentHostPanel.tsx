@@ -79,31 +79,43 @@ function turnReferencesTerminal(turn: DisplayedTurn): boolean {
 
 const SUBMISSION_META_KEY = 'taskcontinuumSubmissionId'
 
+function deepEqualValue(left: unknown, right: unknown, skipKey?: string): boolean {
+  if (Object.is(left, right)) return true
+  if (typeof left !== 'object' || left === null || typeof right !== 'object' || right === null) return false
+  if (Array.isArray(left) || Array.isArray(right)) {
+    if (!Array.isArray(left) || !Array.isArray(right) || left.length !== right.length) return false
+    for (let idx = 0; idx < left.length; idx += 1) {
+      if (!deepEqualValue(left[idx], right[idx])) return false
+    }
+    return true
+  }
+  const leftObj = left as Record<string, unknown>
+  const rightObj = right as Record<string, unknown>
+  const keys = new Set([...Object.keys(leftObj), ...Object.keys(rightObj)])
+  if (skipKey) keys.delete(skipKey)
+  for (const key of keys) {
+    if (!deepEqualValue(leftObj[key], rightObj[key])) return false
+  }
+  return true
+}
+
 function pendingMessageEquivalent(left: PendingMessage | undefined, right: PendingMessage | undefined): boolean {
   if (left === right) return true
-  if (!left || !right) return false
-  if (
-    left.id !== right.id
-    || left.message.text !== right.message.text
-    || left.message.origin.kind !== right.message.origin.kind
-    || left.message.agent?.uri !== right.message.agent?.uri
-  ) {
-    return false
-  }
+  if (!left || !right || left.id !== right.id) return false
   const leftAtt = left.message.attachments ?? []
   const rightAtt = right.message.attachments ?? []
   if (leftAtt.length !== rightAtt.length) return false
   for (let idx = 0; idx < leftAtt.length; idx += 1) {
     const a = leftAtt[idx]
     const b = rightAtt[idx]
-    if (a.type !== b.type || a.label !== b.label || a.displayKind !== b.displayKind) return false
-    if ('contentType' in a && 'contentType' in b && a.contentType !== b.contentType) return false
-    if ('fullText' in a && 'fullText' in b && a.fullText !== b.fullText) return false
-    if (a.type === 'resource' && b.type === 'resource' && a.uri !== b.uri) return false
-    if (a.type === 'embeddedResource' && b.type === 'embeddedResource' && (a.contentType !== b.contentType || a.data.length !== b.data.length || a.data !== b.data)) return false
+    if (a.type !== b.type) return false
+    if (a.type === 'embeddedResource' && b.type === 'embeddedResource') {
+      if (a.data.length !== b.data.length || a.data !== b.data || !deepEqualValue(a, b, 'data')) return false
+    } else if (!deepEqualValue(a, b)) {
+      return false
+    }
   }
-  return JSON.stringify(left.message.model ?? null) === JSON.stringify(right.message.model ?? null)
-    && JSON.stringify(left.message._meta ?? null) === JSON.stringify(right.message._meta ?? null)
+  return deepEqualValue(left.message, right.message, 'attachments')
 }
 
 function retainChatHistory(previous: AgentHostView | undefined, value: AgentHostView): AgentHostView {
@@ -412,16 +424,34 @@ function ThinkingThoughtItem({ part, compact }: { part: ReasoningPart; compact: 
   )
 }
 
+type ThinkingModeChoice = 'auto' | 'rolling' | 'expanded' | 'collapsed'
+
+function reasoningPartKey(part: ReasoningPart, fallbackIndex: number): string {
+  return 'id' in part && typeof part.id === 'string' && part.id ? part.id : `idx-${fallbackIndex}`
+}
+
 function ThinkingActivity({
   steps,
   isLive,
+  modeChoice: controlledModeChoice,
+  onModeChoiceChange,
   ...context
-}: ResponseContext & { steps: ThinkingStepPart[]; isLive: boolean }) {
+}: ResponseContext & {
+  steps: ThinkingStepPart[]
+  isLive: boolean
+  modeChoice?: ThinkingModeChoice
+  onModeChoiceChange?: (next: ThinkingModeChoice) => void
+}) {
   const viewportRef = useRef<HTMLDivElement>(null)
   const stickToBottomRef = useRef(true)
   const lastScrollTopRef = useRef(0)
-  const [modeChoice, setModeChoice] = useState<'auto' | 'rolling' | 'expanded' | 'collapsed'>('auto')
+  const [internalModeChoice, setInternalModeChoice] = useState<ThinkingModeChoice>('auto')
   const [pausedFollow, setPausedFollow] = useState(false)
+  const modeChoice = controlledModeChoice ?? internalModeChoice
+  const setModeChoice = (next: ThinkingModeChoice): void => {
+    if (onModeChoiceChange) onModeChoiceChange(next)
+    else setInternalModeChoice(next)
+  }
 
   const effectiveMode: 'rolling' | 'expanded' | 'collapsed' =
     modeChoice === 'auto' ? (isLive ? 'rolling' : 'collapsed') : modeChoice
@@ -634,24 +664,26 @@ function Response({ part, ...context }: ResponseContext & { part: ResponsePart }
 
 function Responses({ parts, isActiveTurn = false, ...context }: ResponseContext & { parts: ResponsePart[]; isActiveTurn?: boolean }) {
   const [wasActive, setWasActive] = useState(isActiveTurn)
+  const [modeChoices, setModeChoices] = useState<Readonly<Record<string, ThinkingModeChoice>>>({})
   if (isActiveTurn && !wasActive) setWasActive(true)
-  const blocks: ({ key: string; steps: ThinkingStepPart[] } | { key: string; part: ResponsePart })[] = []
+  const blocks: ({ key: string; steps: { part: ThinkingStepPart; originalIndex: number }[] } | { key: string; part: ResponsePart })[] = []
   for (const [index, part] of parts.entries()) {
     if (part.kind === 'reasoning' || part.kind === 'toolCall' && routineTool(part.toolCall)) {
       const stepKey = part.kind === 'toolCall'
         ? `tool:${part.toolCall.toolCallId}`
-        : `reasoning:${'id' in part && typeof part.id === 'string' && part.id ? part.id : index}`
+        : `reasoning:${reasoningPartKey(part, index)}`
       const previous = blocks.at(-1)
-      if (previous && 'steps' in previous) previous.steps.push(part)
-      else blocks.push({ key: stepKey, steps: [part] })
+      if (previous && 'steps' in previous) previous.steps.push({ part, originalIndex: index })
+      else blocks.push({ key: stepKey, steps: [{ part, originalIndex: index }] })
     } else {
       blocks.push({ key: part.kind === 'toolCall' ? `tool:${part.toolCall.toolCallId}` : `part:${index}`, part })
     }
   }
   return blocks.map((block, index) => {
     if (!('steps' in block)) return <Response key={block.key} part={block.part} {...context} />
-    const { steps } = block
-    const reasoningCount = steps.filter((step) => step.kind === 'reasoning').length
+    const steps = block.steps.map((item) => item.part)
+    const reasoningEntries = block.steps.filter((item): item is { part: ReasoningPart; originalIndex: number } => item.part.kind === 'reasoning')
+    const reasoningCount = reasoningEntries.length
     const toolSteps = steps.filter((step): step is ToolPart => step.kind === 'toolCall')
     const hasRunningTool = toolSteps.some((step) => step.toolCall.status !== 'completed')
     const isLive = isActiveTurn && index === blocks.length - 1 || hasRunningTool
@@ -663,7 +695,25 @@ function Responses({ parts, isActiveTurn = false, ...context }: ResponseContext 
     if (!isLive && !wasActive && reasoningCount === 1 && toolSteps.length === 0) {
       return <Response key={block.key} part={steps[0]} {...context} />
     }
-    return <ThinkingActivity key={block.key} steps={steps} isLive={isLive} {...context} />
+    const reasoningKeys = reasoningEntries.map((entry) => reasoningPartKey(entry.part, entry.originalIndex))
+    const thinkingKey = `thinking:${reasoningKeys[0]}`
+    const resolvedChoice = reasoningKeys.map((rKey) => modeChoices[rKey]).find((choice) => choice !== undefined) ?? 'auto'
+    return (
+      <ThinkingActivity
+        key={thinkingKey}
+        steps={steps}
+        isLive={isLive}
+        modeChoice={resolvedChoice}
+        onModeChoiceChange={(next) => {
+          setModeChoices((prior) => {
+            const updated = { ...prior }
+            for (const rKey of reasoningKeys) updated[rKey] = next
+            return updated
+          })
+        }}
+        {...context}
+      />
+    )
   })
 }
 

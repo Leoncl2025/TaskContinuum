@@ -47,6 +47,7 @@ export async function startAgentHostFixture(initializeMeta?: Record<string, unkn
   const initializations: string[][] = []
   let loseNextSend = false
   let acceptAndLoseNextSend = false
+  let consumeOnNextRemove = false
   let stallRoot = false
   let modelQueries = 0
   let failModels = false
@@ -85,8 +86,8 @@ export async function startAgentHostFixture(initializeMeta?: Record<string, unkn
     const envelope = { channel: resource, serverSeq: ++sequence, origin: undefined, action } as ActionEnvelope
     for (const [socket, subscribed] of subscriptions) if (subscribed.has(resource) && socket.readyState === socket.OPEN) socket.send(JSON.stringify({ jsonrpc: '2.0', method: 'action', params: envelope }))
   }
-  function action(value: Record<string, unknown>) {
-    const envelope = { channel: chatId, serverSeq: ++sequence, origin: undefined, action: value } as unknown as ActionEnvelope
+  function action(value: Record<string, unknown>, origin?: ActionEnvelope['origin']) {
+    const envelope = { channel: chatId, serverSeq: ++sequence, origin, action: value } as unknown as ActionEnvelope
     chat = chatReducer(chat, envelope.action as Parameters<typeof chatReducer>[1])
     for (const [socket, subscribed] of subscriptions) if (subscribed.has(chatId) && socket.readyState === socket.OPEN) socket.send(JSON.stringify({ jsonrpc: '2.0', method: 'action', params: envelope }))
   }
@@ -158,14 +159,36 @@ export async function startAgentHostFixture(initializeMeta?: Record<string, unkn
           socket.terminate()
           return
         }
+        if (consumeOnNextRemove && dispatched.type === 'chat/pendingMessageRemoved') {
+          consumeOnNextRemove = false
+          const queuedEntry = chat.queuedMessages?.find((item) => item.id === dispatched.id)
+          if (chat.activeTurn) {
+            action({ type: 'chat/turnComplete', turnId: chat.activeTurn.id, duration: 5 })
+          }
+          // Server consumes the queued message first (origin: undefined), then starts the turn slightly later.
+          action({ type: 'chat/pendingMessageRemoved', kind: 'queued', id: dispatched.id })
+          if (queuedEntry) {
+            setTimeout(() => {
+              action({
+                type: 'chat/turnStarted',
+                turnId: randomUUID(),
+                startedAt: new Date().toISOString(),
+                message: queuedEntry.message,
+                queuedMessageId: dispatched.id,
+              })
+            }, 15).unref()
+          }
+          return
+        }
+        const dispatchOrigin = { clientId: identities.get(socket)!, clientSeq }
         if (channel === sessionId && (dispatched.type === 'session/activeClientSet' || dispatched.type === 'session/activeClientRemoved')) {
-          sessionAction(dispatched, { clientId: identities.get(socket)!, clientSeq })
+          sessionAction(dispatched, dispatchOrigin)
         } else if (dispatched.type === 'chat/toolCallComplete') {
-          if (channel === chatId) action(dispatched)
+          if (channel === chatId) action(dispatched, dispatchOrigin)
           const pending = session.inputNeeded?.find((request) => request.kind === 'toolClientExecution'
             && request.chat === channel && request.toolCall.toolCallId === dispatched.toolCallId)
           if (pending) sessionAction({ type: 'session/inputNeededRemoved', id: pending.id })
-        } else action(dispatched)
+        } else action(dispatched, dispatchOrigin)
       }
       const delayed = message.method === 'subscribe' ? terminalDelays.get(message.params.channel) : undefined
       if (delayed) {
@@ -225,5 +248,5 @@ export async function startAgentHostFixture(initializeMeta?: Record<string, unkn
       terminals.set(resource, { ...state, claim: { kind: 'session', session: sessionId, chat: 'ahp-chat:/private-other' } } as TerminalState)
     },
     terminalSubscriptions: (resource: string) => terminalSubscriptions.get(resource) ?? 0,
-    drop: () => { for (const socket of sockets.clients) socket.terminate() }, loseNextSend: () => { loseNextSend = true }, acceptAndLoseNextSend: () => { acceptAndLoseNextSend = true }, stallRoot: () => { stallRoot = true }, draft: (text: string, selection: Pick<Message, 'model' | 'agent'> = {}) => { chat = { ...chat, draft: { ...selection, text, origin: { kind: MessageKind.User } } } }, close: async () => { for (const socket of sockets.clients) socket.terminate(); sockets.close(); await new Promise<void>((resolve) => server.close(() => resolve())) } }
+    drop: () => { for (const socket of sockets.clients) socket.terminate() }, loseNextSend: () => { loseNextSend = true }, acceptAndLoseNextSend: () => { acceptAndLoseNextSend = true }, consumeOnNextRemove: () => { consumeOnNextRemove = true }, stallRoot: () => { stallRoot = true }, draft: (text: string, selection: Pick<Message, 'model' | 'agent'> = {}) => { chat = { ...chat, draft: { ...selection, text, origin: { kind: MessageKind.User } } } }, close: async () => { for (const socket of sockets.clients) socket.terminate(); sockets.close(); await new Promise<void>((resolve) => server.close(() => resolve())) } }
 }

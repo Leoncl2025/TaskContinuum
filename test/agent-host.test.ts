@@ -1,11 +1,12 @@
 // @vitest-environment node
 import { createServer } from 'node:http'
-import { randomUUID } from 'node:crypto'
-import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { createHash, randomUUID } from 'node:crypto'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { once } from 'node:events'
 import { WebSocketServer } from 'ws'
+import { z } from 'zod'
 import { AhpClient } from '@microsoft/agent-host-protocol/client'
 import type { ChatTurnStartedAction, ModelSelection } from '@microsoft/agent-host-protocol'
 import { describe, expect, it } from 'vitest'
@@ -15,8 +16,8 @@ import { AgentHostConnection } from '../src/main/agentHostConnection'
 import { attachAgentHostGateway } from '../src/main/agentHostGateway'
 import { startAgentHostFixture } from './agent-host-fixture'
 import { modelConfigFixture } from './agent-host-model-fixture'
-import { agentHostModelInfoSchema, requireAgentHostProtocolVersion } from '../src/main/agentHostProtocol'
-import { agentHostProtocolVersions } from '../src/shared/agentHost'
+import { agentHostModelInfoSchema, agentHostTargetSchema, requireAgentHostProtocolVersion } from '../src/main/agentHostProtocol'
+import { agentHostKey, agentHostProtocolVersions } from '../src/shared/agentHost'
 
 describe('AHP original chat connection', () => {
   it('rejects an older remote gateway rather than letting it discard the explicit model', async () => {
@@ -668,6 +669,96 @@ describe('Agent Host endpoints', () => {
 
       const removeDispatches = host.dispatches.filter((item) => (item as { type?: string }).type === 'chat/pendingMessageRemoved')
       expect(removeDispatches).toHaveLength(0)
+
+      // Also verify race where Host emits server-consumption pendingMessageRemoved (origin: undefined) BEFORE turnStarted!
+      const secondQueuedId = randomUUID()
+      await connection.queue(secondQueuedId, 'Consumed by Host before cancel lands', undefined, async () => {}, undefined, { id: 'gpt-6' })
+      host.consumeOnNextRemove()
+      await expect(connection.removeQueued(secondQueuedId, async () => {})).rejects.toThrow(/already started as a turn/i)
+    } finally {
+      await connection.close()
+      await host.close()
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
+  it('keeps .commands.json downgrade-compatible with strict v2 readers and does not consume send quota on cancelled queues', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'continuum-ahp-ledger-compat-'))
+    const host = await startAgentHostFixture()
+    const target = { sessionId: host.sessionId, chatId: host.chatId, owner: { clientId: randomUUID(), machineName: 'Owner-B' } }
+    const fileStem = join(root, 'agent-host', createHash('sha256').update(agentHostKey(target)).digest('hex'))
+    await mkdir(join(root, 'agent-host'), { recursive: true })
+
+    // Exact strict v2 schema from fe19922 (main) — rejects any unknown fields or >1000 items.
+    const fe19922CommandSchema = z.object({
+      id: z.uuid(),
+      hash: z.string().regex(/^[a-f0-9]{64}$/),
+      state: z.enum(['pending', 'uncertain', 'confirmed', 'failed', 'abandoned']),
+    }).strict()
+    const fe19922LedgerSchema = z.object({
+      schemaVersion: z.literal(2),
+      target: agentHostTargetSchema,
+      commands: z.array(fe19922CommandSchema).max(1000),
+    }).strict()
+
+    // Seed 999 confirmed immediate send records in .commands.json.
+    const seedCommands = Array.from({ length: 999 }, (_, idx) => ({
+      id: randomUUID(),
+      hash: createHash('sha256').update(`seed-${idx}`).digest('hex'),
+      state: 'confirmed' as const,
+    }))
+    await writeFile(`${fileStem}.commands.json`, JSON.stringify({ schemaVersion: 2, target, commands: seedCommands }))
+
+    const connection = new AgentHostConnection(target, root, (signal) => connectLocalAgentHost(host.endpoint, signal))
+    try {
+      await connection.open()
+      // Start an owner turn on the Host so we can queue & cancel without using slot #1000 yet.
+      const hostTurnId = randomUUID()
+      host.action({
+        type: 'chat/turnStarted',
+        turnId: hostTurnId,
+        startedAt: new Date().toISOString(),
+        message: { text: 'Running host turn', origin: { kind: 0 } },
+      })
+      await expect.poll(() => connection.view.chat?.activeTurn?.id).toBe(hostTurnId)
+
+      // Queue and cancel multiple messages -> must NOT consume slot #1000 of send ledger!
+      for (let i = 0; i < 3; i++) {
+        const qId = randomUUID()
+        await connection.queue(qId, `Queued and cancelled ${i}`, undefined, async () => {}, undefined, { id: 'gpt-6' })
+        await connection.removeQueued(qId, async () => {})
+      }
+      host.action({ type: 'chat/turnComplete', turnId: hostTurnId, duration: 5 })
+      await expect.poll(() => connection.view.chat?.activeTurn).toBeUndefined()
+
+      // Verify .commands.json is still 999 entries and 100% readable by strict fe19922 reader.
+      const parsedAfterCancel = fe19922LedgerSchema.parse(JSON.parse(await readFile(`${fileStem}.commands.json`, 'utf8')))
+      expect(parsedAfterCancel.commands).toHaveLength(999)
+
+      // Slot #1000 for immediate send() is still available and succeeds!
+      const finalSendId = randomUUID()
+      await connection.send(finalSendId, 'Immediate send #1000 still works', undefined, async () => {}, undefined, { id: 'gpt-6' })
+
+      // Also verify an uncertain queue record on a fresh profile stays readable AND preserves uncertain block for fe19922!
+      const uncertainRoot = await mkdtemp(join(tmpdir(), 'continuum-ahp-downgrade-uncertain-'))
+      const uncertainStem = join(uncertainRoot, 'agent-host', createHash('sha256').update(agentHostKey(target)).digest('hex'))
+      const uncertainConn = new AgentHostConnection(target, uncertainRoot, (signal) => connectLocalAgentHost(host.endpoint, signal))
+      try {
+        await uncertainConn.open()
+        const uncertainQId = randomUUID()
+        host.loseNextSend()
+        await expect(
+          uncertainConn.queue(uncertainQId, 'Uncertain across downgrade', undefined, async () => {}, undefined, { id: 'gpt-6' }),
+        ).rejects.toThrow()
+        await uncertainConn.close()
+        const downgradeParsed = fe19922LedgerSchema.parse(JSON.parse(await readFile(`${uncertainStem}.commands.json`, 'utf8')))
+        expect(downgradeParsed.commands).toEqual([
+          expect.objectContaining({ id: uncertainQId, state: 'uncertain' }),
+        ])
+      } finally {
+        await uncertainConn.close()
+        await rm(uncertainRoot, { recursive: true, force: true })
+      }
     } finally {
       await connection.close()
       await host.close()

@@ -57,9 +57,13 @@ const commandSchema = z.object({
   id: z.uuid(),
   hash: z.string().regex(/^[a-f0-9]{64}$/),
   state: z.enum(['pending', 'uncertain', 'confirmed', 'failed', 'abandoned']),
+}).strict()
+const legacyReadCommandSchema = commandSchema.extend({
   kind: z.enum(['turn', 'queue']).optional(),
 }).strict()
 const ledgerSchema = z.object({ schemaVersion: z.literal(2), target: agentHostTargetSchema, commands: z.array(commandSchema).max(1000) }).strict()
+const legacyReadLedgerSchema = z.object({ schemaVersion: z.literal(2), target: agentHostTargetSchema, commands: z.array(legacyReadCommandSchema).max(1000) }).strict()
+const queueLedgerSchema = z.object({ schemaVersion: z.literal(1), target: agentHostTargetSchema, commands: z.array(commandSchema).max(1000) }).strict()
 const cacheSchema = z.discriminatedUnion('schemaVersion', [
   z.object({ schemaVersion: z.literal(2), target: agentHostTargetSchema, chat: z.unknown() }).strict(),
   z.object({ schemaVersion: z.literal(3), target: agentHostTargetSchema, chat: z.unknown(), history: snapshotHistoryPageSchema.optional() }).strict(),
@@ -102,6 +106,7 @@ export class AgentHostConnection {
   private referencedTerminals = new Set<string>()
   private activeTerminals = new Set<string>()
   private commands: Command[] = []
+  private queueCommands: Command[] = []
   private loaded?: Promise<void>
   private writing: Promise<void> = Promise.resolve()
   private sending = false
@@ -264,11 +269,16 @@ export class AgentHostConnection {
     }
   }
 
+  private get unresolvedCommand(): Command | undefined {
+    return this.commands.find((command) => command.state === 'pending' || command.state === 'uncertain')
+      ?? this.queueCommands.find((command) => command.state === 'pending' || command.state === 'uncertain')
+  }
+
   canEvict(options?: { allowRemoteChatActivity?: boolean; protectNativeEmptySession?: boolean }): boolean {
     if (this.closed || this.retainers > 0 || this.listeners.size > 0) return false
     if (this.opening !== undefined || this.historyLoading !== undefined || this.nativeHistoryLoading !== undefined) return false
     if (this.modelCatalog?.pending !== undefined || this.terminalRequests.size > 0 || this.terminalLeases.size > 0) return false
-    if (this.sending || this.reviewing || this.commands.some((command) => command.state === 'pending' || command.state === 'uncertain')) return false
+    if (this.sending || this.reviewing || this.unresolvedCommand !== undefined) return false
     if (options?.protectNativeEmptySession && this.connected) {
       const sessionState = this.snapshots.get(this.target.sessionId)?.state as SessionState | undefined
       if (!this.chat.loaded || sessionState?.lifecycle === 'creating'
@@ -281,7 +291,7 @@ export class AgentHostConnection {
   get view(): AgentHostView {
     const chat = this.chat.value
     const sessionState = this.snapshots.get(this.target.sessionId)?.state as SessionState | undefined
-    const pending = this.commands.find((command) => command.state === 'pending' || command.state === 'uncertain')
+    const pending = this.unresolvedCommand
     const readOnly = this.readOnly
     return { target: this.target, state: this.state, protocolVersion: this.initialized?.protocolVersion,
       ...(sessionState?.title ? { sessionTitle: sessionState.title } : {}),
@@ -363,13 +373,14 @@ export class AgentHostConnection {
     return operation
   }
 
-  private hasVerifiedCommand(command: Pick<Command, 'id' | 'kind'>): boolean {
-    if (command.kind === 'queue') {
-      if (this.chat.hasQueuedMessage(command.id) || this.chat.activeTurnMatchesSubmission(command.id)) return true
-      const completedId = this.chat.completedTurnIdForSubmission(command.id)
-      return completedId !== undefined && !this.unverifiedCacheTurns.has(completedId)
-    }
-    return this.chat.hasTurn(command.id) && !this.unverifiedCacheTurns.has(command.id)
+  private hasVerifiedTurn(id: string): boolean {
+    return this.chat.hasTurn(id) && !this.unverifiedCacheTurns.has(id)
+  }
+
+  private hasVerifiedQueue(id: string): boolean {
+    if (this.chat.hasQueuedMessage(id) || this.chat.activeTurnMatchesSubmission(id)) return true
+    const completedId = this.chat.completedTurnIdForSubmission(id)
+    return completedId !== undefined && !this.unverifiedCacheTurns.has(completedId)
   }
 
   private async originalHasTurn(id: string, active: ActiveConnection, includeSubmissions = false): Promise<boolean> {
@@ -544,11 +555,46 @@ export class AgentHostConnection {
 
   private load(): Promise<void> {
     this.loaded ??= (async () => {
+      const queueById = new Map<string, Command>()
       try {
-        const saved = ledgerSchema.parse(await readJsonBounded(`${this.file}.commands.json`))
+        const savedQueue = queueLedgerSchema.parse(await readJsonBounded(`${this.file}.queue-commands.json`))
+        if (agentHostKey(savedQueue.target) !== agentHostKey(this.target)) throw new Error('Queue ledger identity changed.')
+        for (const item of savedQueue.commands) {
+          queueById.set(item.id, item.state === 'pending' ? { ...item, state: 'uncertain' } : item)
+        }
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+          throw new Error('Agent Host delivery records are unreadable. No message was sent.')
+        }
+      }
+      try {
+        const saved = legacyReadLedgerSchema.parse(await readJsonBounded(`${this.file}.commands.json`))
         if (agentHostKey(saved.target) !== agentHostKey(this.target)) throw new Error('Identity changed.')
-        this.commands = saved.commands.map((command) => command.state === 'pending' ? { ...command, state: 'uncertain' } : command)
-      } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw new Error('Agent Host delivery records are unreadable. No message was sent.') }
+        const sendCommands: Command[] = []
+        for (const raw of saved.commands) {
+          const normalizedState = raw.state === 'pending' ? 'uncertain' : raw.state
+          const clean: Command = { id: raw.id, hash: raw.hash, state: normalizedState }
+          const existingQueue = queueById.get(raw.id)
+          if (existingQueue) {
+            // If an uncertain mirrored queue record was resolved during a downgrade to an older build, adopt that terminal state.
+            if (normalizedState !== 'uncertain') {
+              queueById.set(raw.id, { ...existingQueue, state: normalizedState })
+            }
+            continue
+          }
+          if (raw.kind === 'queue') {
+            queueById.set(raw.id, clean)
+            continue
+          }
+          sendCommands.push(clean)
+        }
+        this.commands = sendCommands
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+          throw new Error('Agent Host delivery records are unreadable. No message was sent.')
+        }
+      }
+      this.queueCommands = [...queueById.values()].slice(-1000)
       try {
         const saved = cacheSchema.parse(await readJsonBounded(`${this.file}.cache.json`, AGENT_HOST_LIMITS.cacheBytes))
         if (agentHostKey(saved.target) !== agentHostKey(this.target)) throw new Error('Cached chat identity changed.')
@@ -570,8 +616,22 @@ export class AgentHostConnection {
   }
 
   private save(): Promise<void> {
-    const ledger = ledgerSchema.parse({ schemaVersion: 2, target: this.target, commands: this.commands })
-    const operation = this.writing.then(() => writeJsonAtomic(`${this.file}.commands.json`, ledger))
+    // Mirror ONLY unresolved (pending/uncertain) queue records into .commands.json using strict v2 { id, hash, state }
+    // so downgrading to older builds keeps full readability AND preserves unresolved delivery guards without consuming send quota.
+    const mainCommands: Command[] = [...this.commands]
+    for (const item of this.queueCommands) {
+      if ((item.state === 'pending' || item.state === 'uncertain') && mainCommands.length < 1000 && !mainCommands.some((existing) => existing.id === item.id)) {
+        mainCommands.push({ id: item.id, hash: item.hash, state: item.state })
+      }
+    }
+    const ledger = ledgerSchema.parse({ schemaVersion: 2, target: this.target, commands: mainCommands })
+    const queueLedger = queueLedgerSchema.parse({ schemaVersion: 1, target: this.target, commands: this.queueCommands })
+    const operation = this.writing.then(async () => {
+      if (queueLedger.commands.length > 0) {
+        await writeJsonAtomic(`${this.file}.queue-commands.json`, queueLedger)
+      }
+      await writeJsonAtomic(`${this.file}.commands.json`, ledger)
+    })
     this.writing = operation.catch(() => undefined)
     return operation
   }
@@ -931,8 +991,16 @@ export class AgentHostConnection {
       if (command.state !== 'pending' && command.state !== 'uncertain') continue
       const active = this.current
       const found = authoritative && active
-        ? await this.originalHasTurn(command.id, active, command.kind === 'queue')
-        : this.hasVerifiedCommand(command)
+        ? await this.originalHasTurn(command.id, active, false)
+        : this.hasVerifiedTurn(command.id)
+      if (found) { command.state = 'confirmed'; changed = true }
+    }
+    for (const command of this.queueCommands) {
+      if (command.state !== 'pending' && command.state !== 'uncertain') continue
+      const active = this.current
+      const found = authoritative && active
+        ? await this.originalHasTurn(command.id, active, true)
+        : this.hasVerifiedQueue(command.id)
       if (found) { command.state = 'confirmed'; changed = true }
     }
     if (changed) { await this.save(); this.emit({ type: 'state' }) }
@@ -1067,10 +1135,10 @@ export class AgentHostConnection {
       await this.reconcile()
       phase('validation')
       const hash = createHash('sha256').update(JSON.stringify(command)).digest('hex')
-      const prior = this.commands.find((item) => item.id === id)
+      const prior = this.commands.find((item) => item.id === id) ?? this.queueCommands.find((item) => item.id === id)
       if (prior) { if (prior.hash !== hash) throw new Error('This message ID belongs to different content.'); if (prior.state === 'confirmed') return; throw new Error('This message was already attempted. Inspect the original; it was not replayed.') }
       const chat = this.chat.sendState
-      if (this.readOnly || this.commands.some((item) => item.state === 'pending' || item.state === 'uncertain') || chat.activeTurnId || chat.hasDraft || chat.hasQueuedMessages) throw new Error('The original chat is busy, has a draft, is read-only, or has an uncertain delivery.')
+      if (this.readOnly || this.unresolvedCommand !== undefined || chat.activeTurnId || chat.hasDraft || chat.hasQueuedMessages) throw new Error('The original chat is busy, has a draft, is read-only, or has an uncertain delivery.')
       if (this.commands.length >= 1000) throw new Error('Delivery record limit reached. No message was sent.')
       phase('ledger')
       record = { id, hash, state: 'pending' }
@@ -1166,7 +1234,10 @@ export class AgentHostConnection {
     this.reviewing = true
     try {
       await this.load()
-      const record = this.commands.find((command) => command.id === id)
+      const sendRecord = this.commands.find((command) => command.id === id)
+      const queueRecord = sendRecord ? undefined : this.queueCommands.find((command) => command.id === id)
+      const isQueue = Boolean(queueRecord)
+      const record = sendRecord ?? queueRecord
       if (!record) throw new Error('No delivery attempt matches this turn.')
       if (record.state === 'confirmed' || record.state === 'abandoned') return record.state
       if (record.state !== 'uncertain') throw new Error('Only an uncertain delivery can be reviewed.')
@@ -1191,11 +1262,11 @@ export class AgentHostConnection {
       await this.reconcile(true)
       await authorize()
       if (this.current !== active || !this.connected) throw new Error('The Agent Host connection changed while reviewing delivery.')
-      const latest = this.commands.find((command) => command.id === id)
+      const latest = (isQueue ? this.queueCommands : this.commands).find((command) => command.id === id)
       if (latest?.state === 'confirmed') return 'confirmed'
       if (latest !== record || latest.state !== 'uncertain') throw new Error('The delivery record changed while reviewing it.')
       if (action === 'check') return 'not-found'
-      if (await this.originalHasTurn(id, active, record.kind === 'queue')) {
+      if (await this.originalHasTurn(id, active, isQueue)) {
         record.state = 'confirmed'
         try { await this.save() } catch (error) { if (record.state === 'confirmed') record.state = 'uncertain'; throw error }
         this.emit({ type: 'state' })
@@ -1270,22 +1341,26 @@ export class AgentHostConnection {
       await this.reconcile()
       step = 'validation'
       const hash = createHash('sha256').update(JSON.stringify({ kind: 'queue', ...command })).digest('hex')
-      const prior = this.commands.find((item) => item.id === id)
+      const prior = this.queueCommands.find((item) => item.id === id) ?? this.commands.find((item) => item.id === id)
       if (prior) {
         if (prior.hash !== hash) throw new Error('This message ID belongs to different content.')
         if (prior.state === 'confirmed') return
         throw new Error('This message was already attempted. Inspect the original; it was not replayed.')
       }
-      if (this.readOnly || this.commands.some((item) => item.state === 'pending' || item.state === 'uncertain')) {
+      if (this.readOnly || this.unresolvedCommand !== undefined) {
         throw new Error('The original chat is read-only or has an uncertain delivery.')
       }
       if (this.chat.queuedCount >= MAX_QUEUED_CHAT_MESSAGES) {
         throw new AgentHostQueueLimitError(MAX_QUEUED_CHAT_MESSAGES)
       }
-      if (this.commands.length >= 1000) throw new Error('Delivery record limit reached. No message was queued.')
+      while (this.queueCommands.length >= 1000) {
+        const evictIndex = this.queueCommands.findIndex((item) => item.state !== 'pending' && item.state !== 'uncertain')
+        if (evictIndex < 0) throw new Error('Delivery record limit reached. No message was queued.')
+        this.queueCommands.splice(evictIndex, 1)
+      }
       step = 'ledger'
-      record = { id, hash, state: 'pending', kind: 'queue' }
-      this.commands.push(record)
+      record = { id, hash, state: 'pending' }
+      this.queueCommands.push(record)
       await this.save()
       step = 'authorization'
       await authorize()
@@ -1351,7 +1426,7 @@ export class AgentHostConnection {
           if (receipt.id !== id) throw new Error('The owner replied for a different queued message. No execution was replayed.')
           if (receipt.status === 'rejected') throw new AgentHostQueueNotDispatchedError(receipt.reason)
         } catch (error) {
-          if (!this.hasVerifiedCommand({ id, kind: 'queue' })) {
+          if (!this.hasVerifiedQueue(id)) {
             if (error instanceof AgentHostQueueNotDispatchedError) dispatched = false
             throw error
           }
@@ -1367,7 +1442,7 @@ export class AgentHostConnection {
         try {
           await confirmation
         } catch (error) {
-          if (error instanceof AgentHostQueueNotDispatchedError && !this.hasVerifiedCommand({ id, kind: 'queue' })) {
+          if (error instanceof AgentHostQueueNotDispatchedError && !this.hasVerifiedQueue(id)) {
             dispatched = false
           }
           throw error
@@ -1386,7 +1461,8 @@ export class AgentHostConnection {
         await this.save()
       }
       if (remoteOrigin?.acknowledgeDelivery && ledgerLoaded && !dispatched && !this.chat.hasSubmission(id)) {
-        const hasPriorAttempt = this.commands.some((item) => item.id === id && item !== record && item.state !== 'failed')
+        const hasPriorAttempt = this.queueCommands.some((item) => item.id === id && item !== record && item.state !== 'failed')
+          || this.commands.some((item) => item.id === id && item.state !== 'failed')
         if (!hasPriorAttempt) {
           throw AgentHostQueueNotDispatchedError.fromQueuePhase(step, error)
         }
@@ -1438,8 +1514,9 @@ export class AgentHostConnection {
       if (this.chat.hasQueuedMessage(checkedId)) await this.waitForQueuedRemoved(checkedId, active)
       return
     }
-    const confirmation = this.waitForQueuedRemoved(checkedId, active)
-    active.client.dispatch(this.target.chatId, action)
+    const expected: { seq?: number } = {}
+    const confirmation = this.waitForQueuedRemoved(checkedId, active, expected)
+    expected.seq = active.client.dispatch(this.target.chatId, action).clientSeq
     await confirmation
   }
 
@@ -1466,7 +1543,7 @@ export class AgentHostConnection {
             return
           }
         }
-        if (this.hasVerifiedCommand({ id, kind: 'queue' })) {
+        if (this.hasVerifiedQueue(id)) {
           stop()
           resolve()
         } else if (this.current !== active) {
@@ -1480,7 +1557,11 @@ export class AgentHostConnection {
     })
   }
 
-  private waitForQueuedRemoved(id: string, active: NonNullable<typeof this.current>): Promise<void> {
+  private waitForQueuedRemoved(
+    id: string,
+    active: NonNullable<typeof this.current>,
+    expected?: { readonly seq?: number },
+  ): Promise<void> {
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         stop()
@@ -1488,12 +1569,7 @@ export class AgentHostConnection {
       }, TURN_CONFIRMATION_TIMEOUT_MS)
       const check = (event?: AgentHostEvent) => {
         if (event?.type === 'action' && event.envelope.channel === this.target.chatId) {
-          const { action, rejectionReason } = event.envelope
-          if (rejectionReason !== undefined && action.type === 'chat/pendingMessageRemoved' && 'id' in action && action.id === id) {
-            stop()
-            reject(new Error(rejectionReason || 'The Agent Host could not remove the queued message.'))
-            return
-          }
+          const { action, origin, rejectionReason } = event.envelope
           if (rejectionReason === undefined && action.type === 'chat/turnStarted') {
             const started = action as ChatTurnStartedAction
             if (started.queuedMessageId === id || started.turnId === id || started.message._meta?.[SUBMISSION_ID_META_KEY] === id) {
@@ -1502,8 +1578,37 @@ export class AgentHostConnection {
               return
             }
           }
+          if (action.type === 'chat/pendingMessageRemoved' && 'id' in action && action.id === id) {
+            if (rejectionReason !== undefined) {
+              stop()
+              reject(
+                this.chat.hasPromotedOrTurn(id)
+                  ? new AgentHostQueuedMessageAlreadyStartedError()
+                  : new Error(rejectionReason || 'The Agent Host could not remove the queued message.'),
+              )
+              return
+            }
+            // Server-emitted pendingMessageRemoved (origin === undefined) means the Host consumed the queued message.
+            if (origin === undefined) {
+              stop()
+              reject(new AgentHostQueuedMessageAlreadyStartedError())
+              return
+            }
+            if (expected) {
+              if (expected.seq !== undefined && origin.clientId === active.clientId && origin.clientSeq === expected.seq) {
+                stop()
+                if (this.chat.hasPromotedOrTurn(id)) {
+                  reject(new AgentHostQueuedMessageAlreadyStartedError())
+                } else {
+                  resolve()
+                }
+                return
+              }
+            }
+          }
         }
-        if (!this.chat.hasQueuedMessage(id)) {
+        // Only fall back to mirror disappearance after owner gateway already verified the exact origin receipt.
+        if (!expected && !this.chat.hasQueuedMessage(id)) {
           stop()
           if (this.chat.hasPromotedOrTurn(id)) {
             reject(new AgentHostQueuedMessageAlreadyStartedError())
