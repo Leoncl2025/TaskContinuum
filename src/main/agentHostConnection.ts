@@ -4,9 +4,9 @@ import { z } from 'zod'
 import { AhpClient, RpcError } from '@microsoft/agent-host-protocol/client'
 import type { AhpTransport, ServerRequestHandler, Subscription } from '@microsoft/agent-host-protocol/client'
 import { MessageKind, sessionReducer, terminalReducer } from '@microsoft/agent-host-protocol'
-import type { ActionEnvelope, ChatToolCallCompleteAction, ChatTurnStartedAction, ChatTurnCancelledAction, InitializeResult, MessageEmbeddedResourceAttachment, ModelSelection, SessionActiveClientRemovedAction, SessionActiveClientSetAction, SessionModelInfo, SessionState, SessionTitleChangedAction, Snapshot, TerminalState } from '@microsoft/agent-host-protocol'
+import type { ActionEnvelope, ChatPendingMessageRemovedAction, ChatPendingMessageSetAction, ChatToolCallCompleteAction, ChatTurnStartedAction, ChatTurnCancelledAction, InitializeResult, MessageEmbeddedResourceAttachment, ModelSelection, PendingMessageKind, SessionActiveClientRemovedAction, SessionActiveClientSetAction, SessionModelInfo, SessionState, SessionTitleChangedAction, Snapshot, TerminalState } from '@microsoft/agent-host-protocol'
 import type { AgentHostHistoryTransfer, AgentHostProtocolVersion, AgentHostTarget, AgentHostView } from '../shared/agentHost'
-import { agentHostProtocolVersions, MAX_SESSION_TITLE_LENGTH } from '../shared/agentHost'
+import { agentHostProtocolVersions, MAX_QUEUED_CHAT_MESSAGES, MAX_SESSION_TITLE_LENGTH } from '../shared/agentHost'
 import { chatSubmissionSchema } from '../shared/chatAttachments'
 import type { ChatImageAttachment } from '../shared/chatAttachments'
 import { COLLABORATION_LIMITS, CollaborationError, RELAYED_COLLABORATION_SOURCE_KEY, taskContinuumCollaborationSendMetaSchema } from '../shared/sessionCollaboration'
@@ -50,6 +50,8 @@ type ActiveConnection = {
   client: AhpClient; clientId: string; abort: AbortController; traceId: string; toolCalls?: Set<string>
   remoteTurn?: { id: string; relay?: RelayToolToCaller }
   sentTurn?: { id: string; calls: Set<string>; running: number }
+  remoteQueuedRelays?: Map<string, RelayToolToCaller | undefined>
+  queuedTurns?: Set<string>
 }
 
 export class AgentHostConnection {
@@ -179,6 +181,12 @@ export class AgentHostConnection {
   closeToolRelay(relay: RelayToolToCaller): void {
     const turn = this.current?.remoteTurn
     if (turn?.relay === relay) turn.relay = undefined
+    const queued = this.current?.remoteQueuedRelays
+    if (queued) {
+      for (const [queuedId, entryRelay] of queued) {
+        if (entryRelay === relay) queued.set(queuedId, undefined)
+      }
+    }
   }
 
   private async receiveRelayedTool(active: ActiveConnection, value: unknown): Promise<ToolRelayResult> {
@@ -785,6 +793,25 @@ export class AgentHostConnection {
           const loading = this.historyLoading
           const previousCount = this.chat.completedTurns
           if (!this.chat.apply(envelope)) continue
+          if (envelope.rejectionReason === undefined) {
+            if (envelope.action.type === 'chat/turnStarted') {
+              const started = envelope.action as ChatTurnStartedAction
+              if (started.queuedMessageId) {
+                if (active.remoteQueuedRelays?.has(started.queuedMessageId)) {
+                  const relay = active.remoteQueuedRelays.get(started.queuedMessageId)
+                  active.remoteQueuedRelays.delete(started.queuedMessageId)
+                  active.remoteTurn = { id: started.turnId, relay }
+                }
+                if (active.queuedTurns?.delete(started.queuedMessageId)) {
+                  active.sentTurn = { id: started.turnId, calls: new Set(), running: 0 }
+                }
+              }
+            } else if (envelope.action.type === 'chat/pendingMessageRemoved') {
+              const removed = envelope.action as ChatPendingMessageRemovedAction
+              active.remoteQueuedRelays?.delete(removed.id)
+              active.queuedTurns?.delete(removed.id)
+            }
+          }
           if (isAgentHostTurnBoundary({ type: 'action', envelope })) {
             const activeTurn = this.chat.activeMessage?.id
             if (active.sentTurn && active.sentTurn.id !== activeTurn && this.chat.hasTurn(active.sentTurn.id)) active.sentTurn = undefined
@@ -1149,6 +1176,216 @@ export class AgentHostConnection {
     const active = this.current
     if (!active || !this.connected || this.readOnly || this.chat.sendState.activeTurnId !== turnId) throw new Error('This exact turn is no longer running or control is not permitted.')
     active.client.dispatch(this.target.chatId, { type: 'chat/turnCancelled' as ChatTurnCancelledAction['type'], turnId, duration: 0 })
+  }
+
+  async queue(
+    id: string,
+    text: string,
+    images: ChatImageAttachment[] | undefined,
+    authorize: () => Promise<void>,
+    actor?: { clientId: string; machineName: string; username?: string; displayName?: string },
+    model?: ModelSelection,
+    remoteOrigin?: { relay?: RelayToolToCaller },
+  ): Promise<void> {
+    const command = {
+      ...chatSubmissionSchema.parse({ id, text, ...(images?.length ? { images } : {}) }),
+      ...(model === undefined ? {} : { model: agentHostModelSelectionSchema.parse(model) }),
+    }
+    if (this.sending || this.reviewing) {
+      const error = new Error('Another delivery or review is in progress for this chat.')
+      this.diagnose('connection.send', { traceId: this.current?.traceId, status: 'error', step: 'validation', dispatched: false, error })
+      throw error
+    }
+    this.sending = true
+    const started = performance.now()
+    let step: NonNullable<AgentHostDiagnosticDetails['step']> = 'load'
+    let traceId = this.current?.traceId
+    let dispatched = false
+    this.diagnose('connection.send', { traceId, status: 'begin', step, dispatched: false })
+    try {
+      await this.load()
+      await this.open()
+      traceId = this.current?.traceId
+      step = 'authorization'
+      await authorize()
+      if (command.model) {
+        step = 'models'
+        this.validateModel(command.model, await this.modelsForSend())
+      }
+      const active = this.current!
+      if (this.initialized?._meta?.taskcontinuumCanSend === undefined || this.initialized._meta.taskcontinuumStreamedSendValidation !== true) {
+        step = 'snapshot'
+        const fresh = await active.client.request('subscribe', { channel: this.target.chatId })
+        if (this.current !== active || !fresh.snapshot) throw new Error('The connection changed before queueing. Nothing was queued.')
+        step = 'snapshot-apply'
+        this.acceptSnapshot(fresh.snapshot)
+      }
+      step = 'reconcile'
+      if (this.current !== active || !this.connected || !this.chat.loaded) throw new Error('The connection changed before queueing. Nothing was queued.')
+      await this.reconcile()
+      step = 'validation'
+      if (this.chat.hasQueuedMessage(id) || this.chat.hasTurn(id)) return
+      if (this.commands.some((item) => item.id === id)) throw new Error('This message ID belongs to an earlier turn attempt.')
+      if (this.readOnly || this.commands.some((item) => item.state === 'pending' || item.state === 'uncertain')) {
+        throw new Error('The original chat is read-only or has an uncertain delivery.')
+      }
+      if (this.chat.queuedCount >= MAX_QUEUED_CHAT_MESSAGES) {
+        throw new Error(`At most ${MAX_QUEUED_CHAT_MESSAGES} messages can be queued at once.`)
+      }
+      step = 'authorization'
+      await authorize()
+      step = 'validation'
+      if (this.current !== active || !this.connected || this.readOnly) {
+        throw new Error('The connection changed before queueing. Nothing was queued.')
+      }
+      if (this.chat.queuedCount >= MAX_QUEUED_CHAT_MESSAGES) {
+        throw new Error(`At most ${MAX_QUEUED_CHAT_MESSAGES} messages can be queued at once.`)
+      }
+      if (command.model) {
+        const catalog = this.modelCatalog
+        if (catalog?.active !== active || !catalog.models || catalog.pending || catalog.failed) {
+          throw new Error('The model catalog changed before queueing. Retry after loading models. Nothing was queued.')
+        }
+        this.validateModel(command.model, catalog.models)
+      }
+      const isGateway = this.isGateway
+      const selection = isGateway ? undefined : this.chat.selection
+      const selectedModel = command.model ?? (isGateway ? undefined : this.inheritedModel(selection?.model, active))
+      const attachments: MessageEmbeddedResourceAttachment[] | undefined = command.images?.map((image) => ({
+        type: 'embeddedResource' as MessageEmbeddedResourceAttachment['type'],
+        label: image.name,
+        displayKind: 'image',
+        contentType: image.mimeType,
+        data: image.data,
+        _meta: { taskcontinuumImageId: image.id },
+      }))
+      const action: ChatPendingMessageSetAction = {
+        type: 'chat/pendingMessageSet' as ChatPendingMessageSetAction['type'],
+        kind: 'queued' as PendingMessageKind.Queued,
+        id,
+        message: {
+          text: command.text,
+          origin: { kind: MessageKind.User },
+          ...(attachments?.length ? { attachments } : {}),
+          ...(selection?.agent ? { agent: selection.agent } : {}),
+          ...(selectedModel ? { model: selectedModel } : {}),
+          ...(actor ? { _meta: { taskcontinuumActor: actor } } : {}),
+        },
+      }
+      step = 'dispatch'
+      if (remoteOrigin) {
+        const relays = active.remoteQueuedRelays ??= new Map()
+        if (relays.size >= MAX_QUEUED_CHAT_MESSAGES * 2) relays.delete(relays.keys().next().value!)
+        relays.set(id, remoteOrigin.relay)
+      }
+      if (this.executeRelayedTool && toolRelayCapabilitySchema.safeParse(this.initialized?._meta?.taskcontinuumCollaboration).success) {
+        const queuedTurns = active.queuedTurns ??= new Set()
+        if (queuedTurns.size >= MAX_QUEUED_CHAT_MESSAGES * 2) queuedTurns.delete(queuedTurns.values().next().value!)
+        queuedTurns.add(id)
+      }
+      const confirmation = this.waitForQueued(id, active)
+      dispatched = true
+      active.client.dispatch(this.target.chatId, action)
+      this.emit({ type: 'state' })
+      step = 'confirmation'
+      await confirmation
+      this.diagnose('connection.send', { traceId: active.traceId, status: 'ok', step, elapsedMs: performance.now() - started, dispatched })
+    } catch (error) {
+      this.current?.remoteQueuedRelays?.delete(id)
+      this.current?.queuedTurns?.delete(id)
+      this.diagnose('connection.send', { traceId, status: 'error', step, elapsedMs: performance.now() - started, dispatched, error })
+      throw error
+    } finally {
+      this.sending = false
+      this.emit({ type: 'state' })
+    }
+  }
+
+  async removeQueued(id: string, authorize: () => Promise<void>): Promise<void> {
+    const checkedId = z.string().min(1).max(200).parse(id)
+    if (this.sending || this.reviewing) {
+      throw new Error('Wait for the current delivery attempt to finish before modifying queued messages.')
+    }
+    await this.open()
+    await authorize()
+    const active = this.current
+    if (!active || !this.connected || this.readOnly) {
+      throw new Error('The original Agent Host is offline or read-only.')
+    }
+    if (!this.chat.hasQueuedMessage(checkedId)) return
+    const confirmation = this.waitForQueuedRemoved(checkedId, active)
+    active.client.dispatch(this.target.chatId, {
+      type: 'chat/pendingMessageRemoved' as ChatPendingMessageRemovedAction['type'],
+      kind: 'queued' as PendingMessageKind.Queued,
+      id: checkedId,
+    })
+    await confirmation
+  }
+
+  private waitForQueued(id: string, active: NonNullable<typeof this.current>): Promise<void> {
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        stop()
+        reject(new Error('Queued message was not confirmed. Inspect the original chat before retrying.'))
+      }, TURN_CONFIRMATION_TIMEOUT_MS)
+      const check = (event?: AgentHostEvent) => {
+        if (event?.type === 'action' && event.envelope.channel === this.target.chatId) {
+          const { action, rejectionReason } = event.envelope
+          if (rejectionReason !== undefined && action.type === 'chat/pendingMessageSet' && 'id' in action && action.id === id) {
+            stop()
+            reject(new Error(rejectionReason || 'The Agent Host rejected the queued message.'))
+            return
+          }
+          if (rejectionReason === undefined && (
+            (action.type === 'chat/pendingMessageSet' && 'id' in action && action.id === id)
+            || (action.type === 'chat/turnStarted' && ('queuedMessageId' in action && action.queuedMessageId === id || action.turnId === id))
+          )) {
+            stop()
+            resolve()
+            return
+          }
+        }
+        if (this.chat.hasQueuedMessage(id) || this.chat.hasTurn(id)) {
+          stop()
+          resolve()
+        } else if (this.current !== active) {
+          stop()
+          reject(new Error('Disconnected before confirmation. Inspect the original chat before retrying.'))
+        }
+      }
+      const unlisten = this.listen(check)
+      const stop = () => { clearTimeout(timer); unlisten() }
+      check()
+    })
+  }
+
+  private waitForQueuedRemoved(id: string, active: NonNullable<typeof this.current>): Promise<void> {
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        stop()
+        reject(new Error('Queued message removal was not confirmed by the Agent Host.'))
+      }, TURN_CONFIRMATION_TIMEOUT_MS)
+      const check = (event?: AgentHostEvent) => {
+        if (event?.type === 'action' && event.envelope.channel === this.target.chatId) {
+          const { action, rejectionReason } = event.envelope
+          if (rejectionReason !== undefined && action.type === 'chat/pendingMessageRemoved' && 'id' in action && action.id === id) {
+            stop()
+            reject(new Error(rejectionReason || 'The Agent Host could not remove the queued message.'))
+            return
+          }
+        }
+        if (!this.chat.hasQueuedMessage(id)) {
+          stop()
+          resolve()
+        } else if (this.current !== active) {
+          stop()
+          reject(new Error('Disconnected before queued message removal was confirmed.'))
+        }
+      }
+      const unlisten = this.listen(check)
+      const stop = () => { clearTimeout(timer); unlisten() }
+      check()
+    })
   }
 
   async rename(title: string, authorize: () => Promise<void>): Promise<void> {

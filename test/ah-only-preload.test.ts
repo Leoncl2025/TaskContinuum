@@ -150,16 +150,20 @@ describe('native-only preload boundary', () => {
     expect(bridge).not.toHaveProperty('publishRepository')
   })
 
-  it('forwards explicit native send and cancel with the original target and model', async () => {
+  it('forwards explicit native send, queue, removeQueued, and cancel with the original target and model', async () => {
     const bridge = window.agentHost
     if (!bridge) throw new Error('Agent Host preload API missing.')
     const target = agentHostTargetFixture('original')
     await bridge.watch(target)
     await bridge.send(target, 'command-one', 'Explicit native request', undefined, { id: 'native-model' })
+    await bridge.queue?.(target, 'queued-one', 'Queued follow-up', undefined, { id: 'native-model' })
+    await bridge.removeQueued?.(target, 'queued-one')
     await bridge.cancel(target, 'turn-one')
     expect(ipc.invoke.mock.calls).toEqual([
       ['agent-host:watch', target],
       ['agent-host:send', target, 'command-one', 'Explicit native request', undefined, { id: 'native-model' }],
+      ['agent-host:queue', target, 'queued-one', 'Queued follow-up', undefined, { id: 'native-model' }],
+      ['agent-host:remove-queued', target, 'queued-one'],
       ['agent-host:cancel', target, 'turn-one'],
     ])
   })

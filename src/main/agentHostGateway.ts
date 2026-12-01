@@ -623,6 +623,56 @@ export function attachAgentHostGateway(server: Server, options: AgentHostGateway
                       }
                     }, effectiveActor, model, collaboration, { relay: detachTools ? relayTool : undefined, acknowledgeDelivery })
                     if (acknowledgeDelivery) result = { status: 'confirmed', turnId: command.id }
+                  } else if (params.action.type === 'chat/pendingMessageSet') {
+                    const action = z.object({
+                      type: z.literal('chat/pendingMessageSet'),
+                      kind: z.literal('queued'),
+                      id: z.uuid(),
+                      message: z.object({
+                        text: z.string().max(MAX_CHAT_TEXT_LENGTH),
+                        origin: z.object({ kind: z.literal('user') }).strict(),
+                        attachments: z.array(z.object({
+                          type: z.literal('embeddedResource'),
+                          label: z.string().max(200),
+                          displayKind: z.literal('image'),
+                          contentType: z.string(),
+                          data: z.string(),
+                          _meta: z.object({ taskcontinuumImageId: z.uuid() }).strict(),
+                        }).strict()).max(4).optional(),
+                        agent: z.unknown().optional(),
+                        model: z.unknown().optional(),
+                        _meta: z.unknown().optional(),
+                      }).strict(),
+                    }).strict().parse(params.action)
+                    const images = action.message.attachments?.map((image) => ({
+                      id: image._meta.taskcontinuumImageId,
+                      name: image.label,
+                      mimeType: image.contentType,
+                      data: image.data,
+                    })) as ChatImageAttachment[] | undefined
+                    const command = chatSubmissionSchema.parse({ id: action.id, text: action.message.text, ...(images?.length ? { images } : {}) })
+                    const model = agentHostModelSelectionSchema.optional().parse(action.message.model)
+                    const parsedSenderDisplay = z.object({
+                      taskcontinuumActor: z.object({
+                        displayName: z.string().trim().min(1).max(80).optional(),
+                      }).loose().optional(),
+                    }).loose().safeParse(action.message._meta)
+                    const senderDisplay = parsedSenderDisplay.success ? parsedSenderDisplay.data.taskcontinuumActor?.displayName : undefined
+                    const effectiveActor = senderDisplay
+                      ? { ...access.actor, displayName: senderDisplay }
+                      : access.actor
+                    step = 'native'
+                    await connection.queue(command.id, command.text, command.images, async () => {
+                      await requestAuthorization(true)
+                    }, effectiveActor, model, { relay: detachTools ? relayTool : undefined })
+                  } else if (params.action.type === 'chat/pendingMessageRemoved') {
+                    const action = z.object({
+                      type: z.literal('chat/pendingMessageRemoved'),
+                      kind: z.literal('queued'),
+                      id: z.string().min(1).max(200),
+                    }).strict().parse(params.action)
+                    step = 'native'
+                    await connection.removeQueued(action.id, async () => { await requestAuthorization(true) })
                   } else if (params.action.type === 'chat/turnCancelled') {
                     const action = z.object({ type: z.literal('chat/turnCancelled'), turnId: z.string().min(1).max(200), duration: z.number().nonnegative() }).strict().parse(params.action)
                     await connection.cancel(action.turnId, async () => { await requestAuthorization(true) })

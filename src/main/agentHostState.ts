@@ -36,6 +36,8 @@ export class AgentHostChatState {
       readOnly: this.state?.interactivity === 'read-only' || this.state?.interactivity === 'hidden',
     }
   }
+  get queuedCount(): number { return this.state?.queuedMessages?.length ?? 0 }
+  hasQueuedMessage(id: string): boolean { return Boolean(this.state?.queuedMessages?.some((item) => item.id === id)) }
   hasTurn(id: string): boolean { return this.state?.activeTurn?.id === id || this.turnIds.has(id) }
   get selection(): Pick<Message, 'agent' | 'model'> | undefined {
     const message = this.state?.draft ?? this.state?.turns.at(-1)?.message
@@ -145,9 +147,11 @@ export class AgentHostChatState {
     if (envelope.serverSeq <= this.sequence) return false
     if (!this.state) throw new Error('Agent Host chat needs a snapshot before incremental events.')
     if (!envelope.action.type.startsWith('chat/')) throw new Error('Agent Host returned a non-chat action for this chat.')
-    const history = this.state.turns
-    this.state = chatReducer(this.state, structuredClone(envelope.action) as ChatAction)
-    if (history !== this.state.turns) this.indexHistory()
+    if (envelope.rejectionReason === undefined) {
+      const history = this.state.turns
+      this.state = chatReducer(this.state, structuredClone(envelope.action) as ChatAction)
+      if (history !== this.state.turns) this.indexHistory()
+    }
     this.sequence = envelope.serverSeq
     return true
   }

@@ -1,9 +1,9 @@
-import { memo, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { memo, useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import stripAnsi from 'strip-ansi'
 import type { ResponsePart, TerminalState, Turn } from '@microsoft/agent-host-protocol'
-import { agentHostKey, MAX_SESSION_TITLE_LENGTH } from '../../shared/agentHost'
+import { agentHostKey, MAX_QUEUED_CHAT_MESSAGES, MAX_SESSION_TITLE_LENGTH } from '../../shared/agentHost'
 import type { AgentHostBridge, AgentHostHistoryTransfer, AgentHostTarget, AgentHostView } from '../../shared/agentHost'
 import type { TaskRecord } from '../../shared/tasks'
 import type { WorkspaceSnapshot } from '../../shared/workspace'
@@ -584,6 +584,8 @@ function Responses({ parts, isActiveTurn = false, ...context }: ResponseContext 
   })
 }
 
+const EMPTY_REMOVING_QUEUED: Readonly<Record<string, boolean>> = {}
+
 const ChatTurnItem = memo(function ChatTurnItem({
   turn,
   isResponding,
@@ -727,7 +729,21 @@ const ChatTurnItem = memo(function ChatTurnItem({
     && prev.terminalStatus === next.terminalStatus
 })
 
-const ChatTranscript = memo(function ChatTranscript({ view, currentTarget, machineName, ownerDisplay, aliases, models, userProfile, linkedSessions, onSelectLinkedSession, ...context }: Pick<ResponseContext, 'owner' | 'bridge' | 'watchId'> & {
+const ChatTranscript = memo(function ChatTranscript({
+  view,
+  currentTarget,
+  machineName,
+  ownerDisplay,
+  aliases,
+  models,
+  userProfile,
+  linkedSessions,
+  onSelectLinkedSession,
+  canRemoveQueued = false,
+  removingQueued,
+  onRemoveQueued,
+  ...context
+}: Pick<ResponseContext, 'owner' | 'bridge' | 'watchId'> & {
   view: AgentHostView | undefined
   currentTarget: AgentHostTarget
   machineName: string
@@ -737,6 +753,9 @@ const ChatTranscript = memo(function ChatTranscript({ view, currentTarget, machi
   userProfile: UserProfileValue
   linkedSessions?: readonly LinkedSessionReference[]
   onSelectLinkedSession?(taskId: string, binding: SessionBinding): void
+  canRemoveQueued?: boolean
+  removingQueued?: Readonly<Record<string, boolean>>
+  onRemoveQueued?(id: string): void
 }) {
   const activeTurn = view?.chat?.activeTurn
   const turns = [...view?.chat?.turns ?? [], ...activeTurn ? [activeTurn] : []]
@@ -769,15 +788,37 @@ const ChatTranscript = memo(function ChatTranscript({ view, currentTarget, machi
       {steering && (() => {
         const origin = describeMessageOrigin(steering.message, currentTarget, aliases, linkedSessions)
         return <div key={`steer:${steering.id}`} className="ahp-pending-item" data-pending-kind="steering">
-          <header><Icon name="arrow-right" /><strong>Steering current turn</strong><span>{origin.provenance?.label ?? origin.senderLabel}</span></header>
+          <header><Icon name="arrow-right" /><strong>Steering current turn</strong><span className="ahp-pending-origin">{origin.provenance?.label ?? origin.senderLabel}</span></header>
           <p>{steering.message.text}</p>
         </div>
       })()}
       {queued.map((item) => {
         const origin = describeMessageOrigin(item.message, currentTarget, aliases, linkedSessions)
+        const queuedImages = imagesFor(item)
+        const snippet = item.message.text.trim().replace(/\s+/g, ' ').slice(0, 40)
+        const removeLabel = snippet ? `Cancel queued message: ${snippet}` : 'Cancel queued message'
+        const isRemoving = Boolean(removingQueued?.[item.id])
         return <div key={`queue:${item.id}`} className="ahp-pending-item" data-pending-kind="queued">
-          <header><Icon name="clock" /><strong>Queued for next turn</strong><span>{origin.provenance?.label ?? origin.senderLabel}</span></header>
-          <p>{item.message.text}</p>
+          <header>
+            <Icon name="clock" />
+            <strong>Queued for next turn</strong>
+            <span className="ahp-pending-origin">{origin.provenance?.label ?? origin.senderLabel}</span>
+            {onRemoveQueued && (
+              <button
+                type="button"
+                className="ahp-pending-cancel"
+                aria-label={removeLabel}
+                title={removeLabel}
+                disabled={!canRemoveQueued || isRemoving}
+                onClick={() => onRemoveQueued(item.id)}
+              >
+                <Icon name="close" />
+                <span>{isRemoving ? 'Cancelling...' : 'Cancel'}</span>
+              </button>
+            )}
+          </header>
+          {item.message.text && <p>{item.message.text}</p>}
+          <ChatImages images={queuedImages} />
         </div>
       })}
     </section>}
@@ -1010,10 +1051,13 @@ export const AgentHostPanel = memo(function AgentHostPanel({ task, workspace, ta
     return () => { active = false; pendingViews.clear(); unlisten(); if (watchId) void bridge.unwatch(watchId).catch(() => undefined) }
   }, [bridge, sessionId, chatId, clientId, machineName, catalogKey, watchKey, viewKey, key, onTitles])
   const activeTurn = view?.chat?.activeTurn
+  const queuedCount = view?.chat?.queuedMessages?.length ?? 0
   const responding = Boolean(activeTurn)
   const pending = Boolean(view?.pendingTurn)
   const historyBusy = Boolean(view?.historyTransfer || view?.history?.loading)
-  const panelBusy = busy || pending || responding
+  const [removingQueued, setRemovingQueued] = useState<Readonly<Record<string, boolean>>>(EMPTY_REMOVING_QUEUED)
+  const hasRemovingQueued = removingQueued !== EMPTY_REMOVING_QUEUED
+  const panelBusy = busy || pending || responding || hasRemovingQueued
   const [unseenBelow, setUnseenBelow] = useState(false)
   const lastTail = useRef<{ watchKey: string; signature: string } | undefined>(undefined)
   const tailSignature = `${watchKey}:${activeTurn?.id ?? view?.chat?.turns.at(-1)?.id ?? ''}:${view?.chat?.steeringMessage?.id ?? ''}:${(view?.chat?.queuedMessages ?? []).map((item) => item.id).join(',')}`
@@ -1105,9 +1149,17 @@ export const AgentHostPanel = memo(function AgentHostPanel({ task, workspace, ta
   const confirmed = useEffectEvent(() => { if (attempted.current) confirm(attempted.current) })
   useEffect(() => {
     const command = attempted.current
-    if (command && (view?.chat?.activeTurn?.id === command.id || view?.chat?.turns.some((turn) => turn.id === command.id))) confirmed()
+    if (command && (
+      view?.chat?.activeTurn?.id === command.id
+      || view?.chat?.queuedMessages?.some((item) => item.id === command.id)
+      || view?.chat?.turns.some((turn) => turn.id === command.id)
+    )) confirmed()
   }, [view])
-  const canSend = Boolean(bridge && watchId && modelReady && !configErrors.length && !busy && !pending && !activeTurn && !view?.readOnly && (view?.canSend || view?.state === 'offline'))
+  const shouldQueue = Boolean(activeTurn || queuedCount > 0)
+  const canSendImmediate = Boolean(bridge && watchId && modelReady && !configErrors.length && !busy && !pending && !activeTurn && queuedCount === 0 && !view?.readOnly && (view?.canSend || view?.state === 'offline'))
+  const canQueue = Boolean(bridge?.queue && watchId && modelReady && !configErrors.length && !busy && !pending && shouldQueue && !view?.readOnly && view?.state === 'connected' && queuedCount < MAX_QUEUED_CHAT_MESSAGES)
+  const canSubmit = shouldQueue ? canQueue : canSendImmediate
+  const canRemoveQueued = Boolean(bridge?.removeQueued && watchId && !busy && !pending && !view?.readOnly && view?.state === 'connected')
   function chooseModel(id: string, config?: ModelConfig): void {
     const provider = models[0]?.provider
     if (!provider) {
@@ -1118,7 +1170,8 @@ export const AgentHostPanel = memo(function AgentHostPanel({ task, workspace, ta
     setSelection({ key, provider, id, config, preferenceError })
   }
   async function send(): Promise<void> {
-    if (!canSend || !bridge || operating.current || imageInput.isReading() || !draft.trim() && !images.length) return
+    const queueMode = shouldQueue
+    if (!(queueMode ? canQueue : canSendImmediate) || !bridge || operating.current || imageInput.isReading() || !draft.trim() && !images.length) return
     operating.current = true
     following.current = true
     setUnseenBelow(false)
@@ -1128,14 +1181,47 @@ export const AgentHostPanel = memo(function AgentHostPanel({ task, workspace, ta
     const command = { id: crypto.randomUUID(), text: draft.trim(), draft: draft.trim(), images }
     attempted.current = command
     try {
-      if (prepareFirstMessage && !firstMessageSent.current && !view?.chat?.turns.length) command.text = await prepareFirstMessage(command.draft)
+      if (!queueMode && prepareFirstMessage && !firstMessageSent.current && !view?.chat?.turns.length && !view?.chat?.activeTurn && !queuedCount) {
+        command.text = await prepareFirstMessage(command.draft)
+      }
       if (!mounted.current) return
-      await bridge.send(target, command.id, command.text, command.images.length ? command.images : undefined, { id: modelId, ...(Object.keys(config).length ? { config } : {}) })
+      const modelSelection = { id: modelId, ...(Object.keys(config).length ? { config } : {}) }
+      if (queueMode) {
+        await bridge.queue!(target, command.id, command.text, command.images.length ? command.images : undefined, modelSelection)
+      } else {
+        await bridge.send(target, command.id, command.text, command.images.length ? command.images : undefined, modelSelection)
+      }
       confirm(command)
-    } catch (failure) { if (attempted.current?.id === command.id) setError(failure instanceof Error ? failure.message : 'Delivery was not confirmed. Inspect the original before retrying.') }
+    } catch (failure) {
+      if (attempted.current?.id === command.id) {
+        setError(failure instanceof Error ? failure.message : queueMode ? 'Queued message was not confirmed. Inspect the original chat before retrying.' : 'Delivery was not confirmed. Inspect the original before retrying.')
+      }
+    }
     // Hidden Activities retain state even while their effects are paused.
     finally { operating.current = false; setBusy(false) }
   }
+  const viewReadOnly = Boolean(view?.readOnly)
+  const viewConnected = view?.state === 'connected'
+  const hasRemoveQueued = Boolean(bridge?.removeQueued)
+  const handleRemoveQueued = useCallback((queuedId: string) => {
+    if (!bridge?.removeQueued || !watchId || viewReadOnly || !viewConnected || operating.current) return
+    setRemovingQueued((current) => current[queuedId] ? current : { ...current, [queuedId]: true })
+    setError(undefined)
+    void bridge.removeQueued(stableTarget, queuedId).catch((failure: unknown) => {
+      if (mounted.current) {
+        setError(failure instanceof Error ? failure.message : 'The queued message could not be cancelled.')
+      }
+    }).finally(() => {
+      if (mounted.current) {
+        setRemovingQueued((current) => {
+          if (!current[queuedId]) return current
+          const next = { ...current }
+          delete next[queuedId]
+          return Object.keys(next).length ? next : EMPTY_REMOVING_QUEUED
+        })
+      }
+    })
+  }, [bridge, watchId, viewReadOnly, viewConnected, stableTarget])
   async function cancel(): Promise<void> {
     if (!bridge || !activeTurn || view?.readOnly || operating.current) return
     operating.current = true
@@ -1200,7 +1286,7 @@ export const AgentHostPanel = memo(function AgentHostPanel({ task, workspace, ta
   const displayTitle = customTitle || liveHostTitle || cachedTitle || 'Original Host chat'
   const editingTitle = editingTitleKey === key
   const detailsOpen = active && detailsKey === key
-  const updateBlocker = busy || activeTurn || pending || imageInput.reading
+  const updateBlocker = busy || activeTurn || pending || queuedCount > 0 || hasRemovingQueued || imageInput.reading
     ? 'Wait for Agent Host work and image processing to finish before updating.'
     : draft.length || images.length ? 'Send or clear unsent chat text and images before updating. Drafts are not discarded by an update.' : undefined
   const chatActions = <>
@@ -1216,7 +1302,7 @@ export const AgentHostPanel = memo(function AgentHostPanel({ task, workspace, ta
     }} />}
     {onDevices && <IconButton icon="remote" label="Manage devices" onClick={() => { setDetailsKey(undefined); onDevices() }} />}
     <IconButton icon="refresh" label="Reconnect Agent Host" title="Reconnect Agent Host (F5)" aria-keyshortcuts="F5" disabled={busy} onClick={() => { setDetailsKey(undefined); void reconnect() }} />
-    {onDetach && <IconButton icon="debug-disconnect" label="Detach conversation" disabled={busy || pending} onClick={() => { setDetailsKey(undefined); onDetach() }} />}
+    {onDetach && <IconButton icon="debug-disconnect" label="Detach conversation" disabled={busy || pending || hasRemovingQueued} onClick={() => { setDetailsKey(undefined); onDetach() }} />}
     {!workspace && !hideClose && <IconButton icon="close" label={closeLabel} onClick={() => { setDetailsKey(undefined); onClose() }} />}
   </>
   const HeaderTag = headerTarget ? 'div' : 'header'
@@ -1304,7 +1390,23 @@ export const AgentHostPanel = memo(function AgentHostPanel({ task, workspace, ta
         {view?.state === 'offline' && <p className="muted">Only previously loaded history is available offline.</p>}
         {historyFailure && <p className="copilot-error" role="alert">{historyFailure}</p>}
       </div>}
-      <ChatTranscript view={view} currentTarget={stableTarget} machineName={machineName} ownerDisplay={ownerDisplay} aliases={aliases} models={models} userProfile={userProfile} linkedSessions={linkedSessions} onSelectLinkedSession={onSelectLinkedSession} owner={ownerLabel} bridge={bridge} watchId={watchId} />
+      <ChatTranscript
+        view={view}
+        currentTarget={stableTarget}
+        machineName={machineName}
+        ownerDisplay={ownerDisplay}
+        aliases={aliases}
+        models={models}
+        userProfile={userProfile}
+        linkedSessions={linkedSessions}
+        onSelectLinkedSession={onSelectLinkedSession}
+        canRemoveQueued={canRemoveQueued}
+        removingQueued={removingQueued}
+        onRemoveQueued={hasRemoveQueued ? handleRemoveQueued : undefined}
+        owner={ownerLabel}
+        bridge={bridge}
+        watchId={watchId}
+      />
       {unseenBelow && <div className="ahp-new-activity-bar"><button type="button" className="ahp-new-activity-pill" onClick={() => {
         following.current = true
         setUnseenBelow(false)
@@ -1336,14 +1438,26 @@ export const AgentHostPanel = memo(function AgentHostPanel({ task, workspace, ta
       {configErrors.map((message) => <p key={message} className="copilot-error message-notice" role="alert">{message}</p>)}
       <div className="composer">
         <ChatImages images={images} onRemove={imageInput.remove} disabled={busy} />
-        <textarea ref={composer} id={active ? 'chat-composer' : undefined} aria-label="Message Agent Host" placeholder="Message original Agent" rows={3} maxLength={MAX_CHAT_TEXT_LENGTH} value={draft} onChange={(event) => setDraft(event.target.value)} onPaste={imageInput.paste} onKeyDown={(event) => { if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); void send() } }} />
+        <textarea ref={composer} id={active ? 'chat-composer' : undefined} aria-label="Message Agent Host" placeholder={shouldQueue ? 'Queue message for next turn…' : 'Message original Agent'} rows={3} maxLength={MAX_CHAT_TEXT_LENGTH} value={draft} onChange={(event) => setDraft(event.target.value)} onPaste={imageInput.paste} onKeyDown={(event) => { if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); void send() } }} />
         <div className="composer-toolbar">
           <div className="ahp-model-controls">
-            <label title={selectedModel?.name ?? 'Your model and options are remembered on this device for this Agent Host provider.'}><Icon name="copilot" /><select aria-label="Agent Host model" value={modelId} disabled={busy || pending || responding || view?.readOnly || !models.length} onChange={(event) => chooseModel(event.target.value)}><option value="">{!currentCatalog ? 'Loading models...' : !models.length ? 'Models unavailable' : 'Choose a model'}</option>{modelId && !modelReady && <option value={modelId} disabled>{modelId} (unavailable)</option>}{models.map((model) => <option key={model.id} value={model.id}>{model.name}</option>)}</select></label>
+            <label title={selectedModel?.name ?? 'Your model and options are remembered on this device for this Agent Host provider.'}><Icon name="copilot" /><select aria-label="Agent Host model" value={modelId} disabled={busy || pending || view?.readOnly || !models.length} onChange={(event) => chooseModel(event.target.value)}><option value="">{!currentCatalog ? 'Loading models...' : !models.length ? 'Models unavailable' : 'Choose a model'}</option>{modelId && !modelReady && <option value={modelId} disabled>{modelId} (unavailable)</option>}{models.map((model) => <option key={model.id} value={model.id}>{model.name}</option>)}</select></label>
           </div>
-          {selectedModel && <AgentHostModelOptions key={`${key}:${selectedModel.provider}:${modelId}`} schema={selectedModel.configSchema} config={config} disabled={busy || pending || responding || Boolean(view?.readOnly)} onChange={(config) => chooseModel(modelId, config)} />}
+          {selectedModel && <AgentHostModelOptions key={`${key}:${selectedModel.provider}:${modelId}`} schema={selectedModel.configSchema} config={config} disabled={busy || pending || Boolean(view?.readOnly)} onChange={(config) => chooseModel(modelId, config)} />}
           <IconButton icon="refresh" label="Retry loading models" title="Retry loading models (F5)" aria-keyshortcuts="F5" disabled={!bridge || busy || !currentCatalog} onClick={() => { void reconnect() }} />
-          {activeTurn ? <IconButton icon="debug-stop" label="Stop Agent Host response" disabled={busy || view?.readOnly || view?.state !== 'connected'} onClick={() => { void cancel() }} /> : <button className="send-button" type="submit" aria-label="Send to Agent Host" title="Send to Agent Host" disabled={!canSend || imageInput.reading || !draft.trim() && !images.length}><Icon name="arrow-up" /></button>}
+          <div className="composer-submit-actions">
+            {activeTurn && <IconButton icon="debug-stop" label="Stop Agent Host response" disabled={busy || view?.readOnly || view?.state !== 'connected'} onClick={() => { void cancel() }} />}
+            <button
+              className="send-button"
+              type="submit"
+              data-queued={shouldQueue || undefined}
+              aria-label={shouldQueue ? 'Queue for next turn' : 'Send to Agent Host'}
+              title={shouldQueue ? 'Queue for next turn (Enter)' : 'Send to Agent Host'}
+              disabled={!canSubmit || imageInput.reading || !draft.trim() && !images.length}
+            >
+              <Icon name="arrow-up" />
+            </button>
+          </div>
         </div>
       </div>
     </form>

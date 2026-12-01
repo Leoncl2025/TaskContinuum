@@ -45,6 +45,7 @@ export interface AgentHostHistoryTransferEvent {
 }
 
 export const MAX_SESSION_TITLE_LENGTH = 200
+export const MAX_QUEUED_CHAT_MESSAGES = 20
 
 export interface AgentHostView {
   target: AgentHostTarget
@@ -83,6 +84,8 @@ export interface AgentHostBridge {
   terminal(watchId: string, resource: string, leaseId: string, retry?: boolean): Promise<void>
   releaseTerminal(watchId: string, resource: string, leaseId: string): Promise<void>
   send(target: AgentHostTarget, id: string, text: string, images?: ChatImageAttachment[], model?: ModelSelection): Promise<void>
+  queue?(target: AgentHostTarget, id: string, text: string, images?: ChatImageAttachment[], model?: ModelSelection): Promise<void>
+  removeQueued?(target: AgentHostTarget, id: string): Promise<void>
   resolveDelivery(target: AgentHostTarget, turnId: string, action: 'check' | 'abandon', acknowledged?: boolean): Promise<'confirmed' | 'not-found' | 'abandoned'>
   cancel(target: AgentHostTarget, turnId: string): Promise<void>
   rename?(target: AgentHostTarget, title: string): Promise<void>

@@ -9,9 +9,10 @@ import { WebSocketServer } from 'ws'
 import { AhpClient } from '@microsoft/agent-host-protocol/client'
 import type { ChatTurnStartedAction, ModelSelection } from '@microsoft/agent-host-protocol'
 import { describe, expect, it } from 'vitest'
-import { connectLocalAgentHost, discoverAgentHosts } from '../src/main/agentHostTransport'
+import { connectAgentHostWebSocket, connectLocalAgentHost, discoverAgentHosts } from '../src/main/agentHostTransport'
 import type { AgentHostEndpoint } from '../src/main/agentHostProtocol'
 import { AgentHostConnection } from '../src/main/agentHostConnection'
+import { attachAgentHostGateway } from '../src/main/agentHostGateway'
 import { startAgentHostFixture } from './agent-host-fixture'
 import { modelConfigFixture } from './agent-host-model-fixture'
 import { agentHostModelInfoSchema, requireAgentHostProtocolVersion } from '../src/main/agentHostProtocol'
@@ -337,6 +338,126 @@ describe('Agent Host endpoints', () => {
       sockets.close()
       await new Promise<void>((resolve) => server.close(() => resolve()))
       await rm(root, { recursive: true, force: true })
+    }
+  })
+
+  it('queues follow-up messages while a turn is active and removes cancelled queued items locally and through the gateway', async () => {
+    const ownerDir = await mkdtemp(join(tmpdir(), 'continuum-ahp-queue-owner-'))
+    const callerDir = await mkdtemp(join(tmpdir(), 'continuum-ahp-queue-caller-'))
+    const host = await startAgentHostFixture(undefined, '1.0.0')
+    const owner = { clientId: randomUUID(), machineName: 'Owner-B' }
+    const callerActor = { clientId: randomUUID(), machineName: 'Caller-A', username: 'alice' }
+    const target = { sessionId: host.sessionId, chatId: host.chatId, owner }
+    const ownerConnection = new AgentHostConnection(target, ownerDir, (signal) => connectLocalAgentHost(host.endpoint, signal), true)
+    const gatewayServer = createServer()
+    gatewayServer.listen(0, '127.0.0.1')
+    await once(gatewayServer, 'listening')
+    const gatewayPort = (gatewayServer.address() as { port: number }).port
+    const token = randomUUID()
+    const readOnlyToken = randomUUID()
+    attachAgentHostGateway(gatewayServer, {
+      port: () => gatewayPort,
+      authorize: async (suppliedToken, requestedTarget, send) => {
+        expect([token, readOnlyToken]).toContain(suppliedToken)
+        const canSend = suppliedToken === token
+        if (send && !canSend) throw new Error('Read-only access.')
+        expect(requestedTarget).toEqual(target)
+        return { canSend, actor: callerActor }
+      },
+      connection: async () => ownerConnection,
+    })
+    const encodedTarget = Buffer.from(JSON.stringify(target)).toString('base64url')
+    const remoteConnection = new AgentHostConnection(
+      target,
+      callerDir,
+      (signal) => connectAgentHostWebSocket(
+        `ws://127.0.0.1:${gatewayPort}/device/agent-host?target=${encodedTarget}`,
+        { headers: { Authorization: `Bearer ${token}` } },
+        signal,
+      ),
+    )
+    const readOnlyConnection = new AgentHostConnection(
+      target,
+      join(callerDir, 'readonly'),
+      (signal) => connectAgentHostWebSocket(
+        `ws://127.0.0.1:${gatewayPort}/device/agent-host?target=${encodedTarget}`,
+        { headers: { Authorization: `Bearer ${readOnlyToken}` } },
+        signal,
+      ),
+    )
+
+    try {
+      await ownerConnection.open()
+      await remoteConnection.open()
+
+      const activeTurnId = randomUUID()
+      await ownerConnection.send(activeTurnId, 'Initial running request', undefined, async () => {}, owner, { id: 'gpt-6' })
+      expect(ownerConnection.view.chat?.activeTurn?.id).toBe(activeTurnId)
+      expect(ownerConnection.view.canSend).toBe(false)
+
+      // Immediate send while busy still rejects so non-queue callers preserve strict busy semantics.
+      await expect(remoteConnection.send(randomUUID(), 'Should not start immediate turn', undefined, async () => {}, callerActor, { id: 'gpt-6' }))
+        .rejects.toThrow(/busy/)
+
+      // Queue two messages (one remote via gateway with model config + display name, one local on owner).
+      const firstQueuedId = randomUUID()
+      const secondQueuedId = randomUUID()
+      const model = { id: 'gpt-6', config: { thinkingLevel: 'max' } }
+      await remoteConnection.queue(
+        firstQueuedId,
+        'Queued from remote caller',
+        undefined,
+        async () => {},
+        { ...callerActor, displayName: 'Alice' },
+        model,
+      )
+      await ownerConnection.queue(
+        secondQueuedId,
+        'Queued from local owner',
+        undefined,
+        async () => {},
+        owner,
+        { id: 'owner-model' },
+      )
+
+      await expect.poll(() => remoteConnection.view.chat?.queuedMessages?.map((item) => item.id)).toEqual([firstQueuedId, secondQueuedId])
+      expect(ownerConnection.view.chat?.queuedMessages?.[0]?.message).toMatchObject({
+        text: 'Queued from remote caller',
+        model,
+        _meta: { taskcontinuumActor: { ...callerActor, displayName: 'Alice' } },
+      })
+
+      // Remove the first queued message from the remote caller; second remains queued.
+      await remoteConnection.removeQueued(firstQueuedId, async () => {})
+      await expect.poll(() => ownerConnection.view.chat?.queuedMessages?.map((item) => item.id)).toEqual([secondQueuedId])
+      await expect.poll(() => remoteConnection.view.chat?.queuedMessages?.map((item) => item.id)).toEqual([secondQueuedId])
+
+      // Read-only callers cannot queue or remove queued messages.
+      await readOnlyConnection.open()
+      await expect(readOnlyConnection.queue(randomUUID(), 'Denied queue', undefined, async () => {}, callerActor, { id: 'gpt-6' })).rejects.toThrow(/read-only/)
+      await expect(readOnlyConnection.removeQueued(secondQueuedId, async () => {})).rejects.toThrow(/read-only/)
+
+      // Complete active turn and promote the remaining queued message via native queuedMessageId.
+      host.action({ type: 'chat/turnComplete', turnId: activeTurnId, duration: 15 })
+      const promotedTurnId = randomUUID()
+      const queuedEntry = ownerConnection.view.chat!.queuedMessages![0]
+      host.action({
+        type: 'chat/turnStarted',
+        turnId: promotedTurnId,
+        startedAt: new Date().toISOString(),
+        message: queuedEntry.message,
+        queuedMessageId: secondQueuedId,
+      })
+      await expect.poll(() => remoteConnection.view.chat?.queuedMessages).toBeUndefined()
+      await expect.poll(() => remoteConnection.view.chat?.activeTurn?.id).toBe(promotedTurnId)
+    } finally {
+      await readOnlyConnection.close()
+      await remoteConnection.close()
+      await ownerConnection.close()
+      await new Promise<void>((resolve) => gatewayServer.close(() => resolve()))
+      await host.close()
+      await rm(ownerDir, { recursive: true, force: true })
+      await rm(callerDir, { recursive: true, force: true })
     }
   })
 })

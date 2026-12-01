@@ -37,7 +37,11 @@ function fixture() {
     watch: vi.fn(async () => { watchId = crypto.randomUUID(); for (const listener of listeners) listener({ id: watchId, view: structuredClone(view) }); return watchId }),
     unwatch: vi.fn(async () => {}), loadHistory: vi.fn(async () => {}), terminal: vi.fn(async () => {}), releaseTerminal: vi.fn(async () => {}),
     onHistoryTransfer: vi.fn(() => () => {}),
-    send: vi.fn(async () => {}), resolveDelivery: vi.fn(async () => 'not-found' as const), cancel: vi.fn(async () => {}),
+    send: vi.fn(async () => {}),
+    queue: vi.fn(async () => {}),
+    removeQueued: vi.fn(async () => {}),
+    resolveDelivery: vi.fn(async () => 'not-found' as const),
+    cancel: vi.fn(async () => {}),
     onView: (listener) => { listeners.add(listener); return () => listeners.delete(listener) },
   }
   window.agentHost = bridge
@@ -512,6 +516,90 @@ describe('Compact chat activity', () => {
     await user.click(within(completedCard).getByRole('button', { name: 'Expand full thinking process' }))
     expect(completedCard).toHaveAttribute('data-mode', 'expanded')
     expect(within(completedCard).getByText(/First detailed paragraph\./)).toBeVisible()
+  })
+
+  it('queues messages for the next turn while responding and cancels queued messages without losing current drafts', async () => {
+    const setup = fixture()
+    setup.view.chat!.activeTurn = {
+      id: 'active-1',
+      startedAt: '',
+      message: { text: 'Run full benchmark', origin: { kind: MessageKind.User } },
+      responseParts: [{ kind: 'markdown' as ResponsePartKind.Markdown, id: 'm1', content: 'Benchmark in progress...' }],
+      usage: undefined,
+    }
+    setup.view.canSend = false
+    vi.mocked(setup.bridge.queue!).mockImplementation(async (_target, id, text, _images, model) => {
+      setup.view.chat!.queuedMessages = [
+        ...(setup.view.chat!.queuedMessages ?? []),
+        { id, message: { text, origin: { kind: MessageKind.User }, ...(model ? { model } : {}) } },
+      ]
+      setup.emit()
+    })
+    vi.mocked(setup.bridge.removeQueued!).mockImplementation(async (_target, id) => {
+      const remaining = (setup.view.chat!.queuedMessages ?? []).filter((item) => item.id !== id)
+      setup.view.chat!.queuedMessages = remaining.length ? remaining : undefined
+      setup.emit()
+    })
+
+    const user = userEvent.setup()
+    render(<AgentHostPanel task={demoTasks[1]} target={setup.target} onDetach={vi.fn()} onClose={vi.fn()} />)
+
+    // Model selector remains interactive while responding, and both Stop and Queue buttons are available.
+    const modelPicker = await screen.findByRole('combobox', { name: 'Agent Host model' })
+    expect(modelPicker).toBeEnabled()
+    await user.selectOptions(modelPicker, await screen.findByRole('option', { name: 'GPT-6' }))
+    expect(screen.getByRole('button', { name: 'Stop Agent Host response' })).toBeEnabled()
+
+    const input = screen.getByRole('textbox', { name: 'Message Agent Host' })
+    expect(input).toHaveAttribute('placeholder', 'Queue message for next turn…')
+    const queueBtn = screen.getByRole('button', { name: 'Queue for next turn' })
+    expect(queueBtn).toBeDisabled()
+
+    // Queue first message via button click
+    await user.type(input, 'Compare P95 latency after warmup')
+    expect(queueBtn).toBeEnabled()
+    await user.click(queueBtn)
+    expect(setup.bridge.queue).toHaveBeenCalledTimes(1)
+    expect(setup.bridge.send).not.toHaveBeenCalled()
+    expect(input).toHaveValue('')
+
+    // Queue second message via Enter key while still responding
+    await user.type(input, 'Export summary table{Enter}')
+    expect(setup.bridge.queue).toHaveBeenCalledTimes(2)
+    expect(input).toHaveValue('')
+
+    const pendingRegion = screen.getByRole('region', { name: 'Pending session messages' })
+    expect(within(pendingRegion).getAllByText('Queued for next turn')).toHaveLength(2)
+    expect(within(pendingRegion).getByText('Compare P95 latency after warmup')).toBeInTheDocument()
+    expect(within(pendingRegion).getByText('Export summary table')).toBeInTheDocument()
+
+    // Type an unsent third draft, then cancel the first queued message without disturbing the draft or second queued item.
+    await user.type(input, 'Keep this unsent draft')
+    const firstQueuedId = vi.mocked(setup.bridge.queue!).mock.calls[0][1]
+    await user.click(within(pendingRegion).getByRole('button', { name: 'Cancel queued message: Compare P95 latency after warmup' }))
+    expect(setup.bridge.removeQueued).toHaveBeenCalledExactlyOnceWith(setup.target, firstQueuedId)
+    expect(within(pendingRegion).queryByText('Compare P95 latency after warmup')).not.toBeInTheDocument()
+    expect(within(pendingRegion).getByText('Export summary table')).toBeInTheDocument()
+    expect(input).toHaveValue('Keep this unsent draft')
+
+    // Even if the active turn is cancelled/stopped while a queued message remains, update blocker stays active until cleared.
+    act(() => {
+      setup.view.chat!.activeTurn = undefined
+      setup.emit()
+    })
+    expect(updateBlockers(document)).toContain('Wait for Agent Host work and image processing to finish before updating.')
+
+    const secondQueuedId = vi.mocked(setup.bridge.queue!).mock.calls[1][1]
+    await user.click(within(pendingRegion).getByRole('button', { name: 'Cancel queued message: Export summary table' }))
+    expect(setup.bridge.removeQueued).toHaveBeenLastCalledWith(setup.target, secondQueuedId)
+    expect(screen.queryByRole('region', { name: 'Pending session messages' })).not.toBeInTheDocument()
+
+    // Once idle with zero queued messages, button switches back to immediate Send to Agent Host.
+    act(() => {
+      setup.view.canSend = true
+      setup.emit()
+    })
+    expect(screen.getByRole('button', { name: 'Send to Agent Host' })).toBeEnabled()
   })
 })
 

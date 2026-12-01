@@ -338,6 +338,34 @@ export function registerAgentHostBridge(
       return await connection.send(command.id, command.text, command.images, () => current(event, window, root, target), actor, selection)
     } finally { release() }
   })
+  handleDesktopOperation(ipcMain, 'agent-host:queue', async (event, value: unknown, id: unknown, text: unknown, images: unknown, model: unknown) => {
+    const window = requireWindow(event)
+    const root = await currentRoot()
+    const target = agentHostTargetSchema.parse(value)
+    const command = chatSubmissionSchema.parse({ id, text, ...(images === undefined ? {} : { images }) })
+    const selection = agentHostModelSelectionSchema.optional().parse(model)
+    const { connection, release } = await acquire(event, window, root, target)
+    try {
+      const [identity, profile] = await Promise.all([
+        readClientIdentity(app.getPath('userData')),
+        resolveLocalUserProfile(app.getPath('userData'), root).catch(() => undefined),
+      ])
+      const actor = profile?.displayName && profile.displayName !== identity.username
+        ? { ...identity, displayName: profile.displayName }
+        : identity
+      return await connection.queue(command.id, command.text, command.images, () => current(event, window, root, target), actor, selection)
+    } finally { release() }
+  })
+  handleDesktopOperation(ipcMain, 'agent-host:remove-queued', async (event, value: unknown, idValue: unknown) => {
+    const window = requireWindow(event)
+    const root = await currentRoot()
+    const target = agentHostTargetSchema.parse(value)
+    const queuedId = z.string().min(1).max(200).parse(idValue)
+    const { connection, release } = await acquire(event, window, root, target)
+    try {
+      return await connection.removeQueued(queuedId, () => current(event, window, root, target))
+    } finally { release() }
+  })
   handleDesktopOperation(ipcMain, 'agent-host:resolve-delivery', async (event, value: unknown, turnValue: unknown, actionValue: unknown, acknowledged: unknown) => {
     const window = requireWindow(event)
     const root = await currentRoot()
