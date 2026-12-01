@@ -1511,10 +1511,19 @@ export const AgentHostPanel = memo(function AgentHostPanel({ task, workspace, ta
       <span className="ahp-chat-machine" title={machineName}>{!minimalHeader && <Icon name="server" />}<span>{minimalHeader ? ownerLabel : `Copilot @ ${ownerLabel}`}</span></span>
     </div>
     <div className="ahp-chat-actions">
-      <IconButton icon={headerTarget || minimalHeader ? 'ellipsis' : 'info'} label="Chat details" title={headerTarget || minimalHeader ? 'Chat details and actions' : 'Chat details'} aria-haspopup="dialog" aria-expanded={detailsOpen} onClick={() => setDetailsKey(key)} />
+      <IconButton icon={headerTarget || minimalHeader || paneSlot === 'primary' || paneSlot === 'secondary' ? 'ellipsis' : 'info'} label="Chat details" title={headerTarget || minimalHeader || paneSlot === 'primary' || paneSlot === 'secondary' ? 'Chat details and actions' : 'Chat details'} aria-haspopup="dialog" aria-expanded={detailsOpen} onClick={() => setDetailsKey(key)} />
       {minimalHeader
         ? (!workspace && !hideClose && <IconButton icon="close" label={closeLabel} onClick={() => { setDetailsKey(undefined); onClose() }} />)
-        : <div className="ahp-chat-secondary-actions">{chatActions}</div>}
+        : headerTarget
+          ? <IconButton icon="refresh" label="Reconnect Agent Host" title="Reconnect Agent Host (F5)" aria-keyshortcuts="F5" disabled={busy} onClick={() => { setDetailsKey(undefined); void reconnect() }} />
+          : (paneSlot === 'primary' || paneSlot === 'secondary')
+            ? <div className="ahp-chat-secondary-actions">
+                {onToggleSplitOrientation && <IconButton icon={splitOrientation === 'vertical' ? 'split-horizontal' : 'split-vertical'} label={splitOrientation === 'vertical' ? 'Switch to left/right split' : 'Switch to top/bottom split'} title={splitOrientation === 'vertical' ? 'Switch to left/right split' : 'Switch to top/bottom split'} onClick={() => { setDetailsKey(undefined); onToggleSplitOrientation() }} />}
+                {onSwapSplit && <IconButton icon="arrow-swap" label="Swap split panes" title="Swap split panes" onClick={() => { setDetailsKey(undefined); onSwapSplit() }} />}
+                <IconButton icon="refresh" label="Reconnect Agent Host" title="Reconnect Agent Host (F5)" aria-keyshortcuts="F5" disabled={busy} onClick={() => { setDetailsKey(undefined); void reconnect() }} />
+                {!workspace && !hideClose && <IconButton icon="close" label={closeLabel} onClick={() => { setDetailsKey(undefined); onClose() }} />}
+              </div>
+            : <div className="ahp-chat-secondary-actions">{chatActions}</div>}
     </div>
   </HeaderTag>
   return <ChatLinkTargetContext.Provider value={stableTarget}><ChatLinkActiveContext.Provider value={active}><aside ref={panel} className="chat-panel ahp-panel" data-pane-slot={paneSlot} data-pane-focused={paneSlot && paneSlot !== 'single' ? active || undefined : undefined} aria-label={workspace ? 'Agent Host task creation chat' : paneSlot === 'secondary' ? 'Secondary split Agent Host task chat' : 'Agent Host task chat'} aria-keyshortcuts="F5" data-update-blocker={updateBlocker} onPointerDownCapture={onActivatePane ? () => onActivatePane() : undefined} onFocusCapture={onActivatePane ? () => onActivatePane() : undefined}>
@@ -1530,7 +1539,7 @@ export const AgentHostPanel = memo(function AgentHostPanel({ task, workspace, ta
         <dt>Chat ID</dt><dd><code>{chatId}</code></dd>
         <dt>Protocol</dt><dd>{view?.protocolVersion ? `AHP ${view.protocolVersion}` : 'Not negotiated'}</dd>
       </dl>
-      {(headerTarget || minimalHeader) && <div className="dialog-actions" role="group" aria-label="Chat actions">{chatActions}</div>}
+      {(headerTarget || minimalHeader || paneSlot === 'primary' || paneSlot === 'secondary') && <div className="dialog-actions" role="group" aria-label="Chat actions">{chatActions}</div>}
     </Dialog>}
     <div className="chat-log" ref={log} role="log" aria-label={`Agent Host conversation for ${contextLabel}`} aria-live="polite" onCopy={(event) => {
       try { copyMarkdownSelection(event) }

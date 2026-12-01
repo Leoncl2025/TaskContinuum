@@ -869,18 +869,27 @@ describe('Agent Host chat UI', () => {
       return <>
         <div ref={setSlot} aria-label="Titlebar slot" />
         <AgentHostPanel task={demoTasks[1]} target={setup.target} headerTarget={slot} active={active}
-          onDevices={onDevices} onDetach={vi.fn()} onClose={vi.fn()} />
+          onSplitRight={vi.fn()} onPopOut={vi.fn()} onDevices={onDevices} onDetach={vi.fn()} onClose={vi.fn()} />
       </>
     }
     const mounted = render(<DockedPanel active />)
     const slot = screen.getByLabelText('Titlebar slot')
     await within(slot).findByText('Connected')
+    // Titlebar slot keeps only Chat details (...) and Reconnect Agent Host, omitting secondary clutter icons.
+    expect(within(slot).getByRole('button', { name: 'Chat details' })).toBeInTheDocument()
+    expect(within(slot).getByRole('button', { name: 'Reconnect Agent Host' })).toBeInTheDocument()
+    for (const removedLabel of ['Split chat right', 'Open session in new window', 'Manage devices', 'Detach conversation', 'Hide chat panel']) {
+      expect(within(slot).queryByRole('button', { name: removedLabel })).not.toBeInTheDocument()
+    }
     const panel = screen.getByRole('complementary', { name: 'Agent Host task chat' })
     expect(within(panel).queryByLabelText('Chat header')).not.toBeInTheDocument()
     await user.type(within(panel).getByRole('textbox'), 'Keep my draft')
     await user.click(within(slot).getByRole('button', { name: 'Chat details' }))
     const details = screen.getByRole('dialog', { name: 'Chat details' })
     expect(within(details).getByText(setup.target.sessionId)).toBeInTheDocument()
+    for (const retainedInDetails of ['Split chat right', 'Open session in new window', 'Manage devices', 'Detach conversation', 'Hide chat panel']) {
+      expect(within(details).getByRole('button', { name: retainedInDetails })).toBeInTheDocument()
+    }
     await user.click(within(details).getByRole('button', { name: 'Manage devices' }))
     expect(onDevices).toHaveBeenCalledOnce()
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
