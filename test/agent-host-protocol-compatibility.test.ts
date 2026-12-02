@@ -128,7 +128,7 @@ describe('Agent Host protocol compatibility', () => {
     } finally { await f.close() }
   })
 
-  it.each(['0.8.0', '1.1.0', '2.0.0'])('does not accept an unoffered %s initialize response', async (selected) => {
+  it.each(['0.8.0', '1.2.0', '2.0.0'])('does not accept an unoffered %s initialize response', async (selected) => {
     const f = await fixture(selected, '0.10.0')
     try {
       expect(await discoverAgentHosts([f.discovery])).toEqual([f.endpoint])

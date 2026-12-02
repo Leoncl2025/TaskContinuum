@@ -567,8 +567,11 @@ export class SessionCollaborationService {
     await this.initialize()
     const canonical = await this.canonicalRoot(root)
     const parsedTarget = parseCollaborationTargetRef(request.targetRef)
+    const hashPayload = request.delivery === 'steer'
+      ? { taskId: parsedTarget.taskId, targetRef: request.targetRef, text: request.text, delivery: 'steer' as const }
+      : { taskId: parsedTarget.taskId, targetRef: request.targetRef, text: request.text }
     const requestHash = createHash('sha256')
-      .update(JSON.stringify({ taskId: parsedTarget.taskId, targetRef: request.targetRef, text: request.text }))
+      .update(JSON.stringify(hashPayload))
       .digest('hex')
     const key = `${canonical}:${request.messageId}`
     const inFlight = this.inFlightMessages.get(key)
@@ -620,8 +623,13 @@ export class SessionCollaborationService {
         ? 'Target session has an unsent human draft; collaboration message was not sent.'
         : view.pendingTurn?.state === 'uncertain' ? 'Target session has an uncertain delivery awaiting manual review.' : undefined
       const hasQueuedAhead = this.messages.some((item) => item.status.state === 'queued' && messageTargetKey(item) === targetKey)
-      const targetBusy = hasQueuedAhead
-        || Boolean(view.chat?.activeTurn) || Boolean(view.pendingTurn) || Boolean(view.chat?.queuedMessages?.length)
+      const canSteerNow = !blockedReason && request.delivery === 'steer' && Boolean(view.chat?.activeTurn)
+      const targetBusy = !canSteerNow && (
+        hasQueuedAhead
+        || Boolean(view.chat?.activeTurn)
+        || Boolean(view.pendingTurn)
+        || Boolean(view.chat?.queuedMessages?.length)
+      )
       const queued = !blockedReason && targetBusy
       const record: SavedMessage = {
         root: canonical,
@@ -647,6 +655,9 @@ export class SessionCollaborationService {
         this.scheduleDrainTarget(targetKey)
       }
       if (record.status.state !== 'dispatching') return this.enrichStatus(record)
+      if (canSteerNow) {
+        return this.enrichStatus(await this.steerNow(canonical, record, request.text, link, connection, view.chat!.activeTurn!.id, source?.beforeAccept))
+      }
       return this.enrichStatus(await this.dispatchNow(canonical, record, request.text, link, connection, source?.beforeAccept))
     } finally { release() }
   }
@@ -725,6 +736,78 @@ export class SessionCollaborationService {
           reason: error instanceof CollaborationError || error instanceof AgentHostTurnNotDispatchedError
             ? error.message.slice(0, 512) : 'Target session rejected or could not start the collaboration message.',
         }
+      }
+    }
+    const finished = { ...record, text: undefined, status }
+    if (!await this.replaceMessage(record, finished)) {
+      throw new CollaborationError('UNAVAILABLE', 'The original collaboration delivery record is no longer available.')
+    }
+    return finished
+  }
+
+  private async steerNow(
+    canonicalRoot: string,
+    record: SavedMessage,
+    messageText: string,
+    link: AgentHostTarget,
+    connection: AgentHostConnection,
+    activeTurnId: string,
+    beforeDispatch?: () => Promise<void>,
+  ): Promise<SavedMessage> {
+    let status: CollaborationMessageStatus
+    try {
+      const actor = await this.deps.identity()
+      const source = record.sourceTarget
+      const nativeSourceSupported = link.owner.clientId === actor.clientId || connection.supportsNativeCollaborationSource
+      const collaborationMeta: TaskContinuumCollaborationMeta = {
+        version: 1,
+        taskId: record.status.taskId,
+        messageId: record.status.messageId,
+        senderDevice: {
+          clientId: actor.clientId,
+          machineName: actor.machineName,
+          ...(actor.username ? { username: actor.username } : {}),
+        },
+        sourceKind: source && nativeSourceSupported ? 'agent-host-client' : 'mcp-client',
+        ...(source?.owner.clientId === actor.clientId ? { sourceTarget: source } : {}),
+        ...(source && source.owner.clientId !== actor.clientId && nativeSourceSupported ? {
+          relayedSourceTarget: { sessionId: source.sessionId, chatId: source.chatId, owner: { clientId: source.owner.clientId } },
+        } : {}),
+      }
+      await connection.setPendingMessage(
+        record.status.messageId,
+        'steering',
+        messageText,
+        undefined,
+        async () => {
+          await this.resolveTargetLink(canonicalRoot, record.status.targetRef, record.status.taskId)
+          if (record.sourceTarget) await this.authorizeSource(canonicalRoot, record.sourceTarget)
+          await beforeDispatch?.()
+          if (this.closed) throw new CollaborationError('UNAVAILABLE', 'Session collaboration service is closed.')
+        },
+        actor,
+        undefined,
+        collaborationMeta,
+      )
+      const deliveredAt = this.isoNow()
+      status = {
+        ...record.status,
+        state: 'delivered',
+        updatedAt: deliveredAt,
+        deliveredAt,
+        ...(z.uuid().safeParse(activeTurnId).success ? { turnId: activeTurnId } : {}),
+        turnStatus: resolveTurnStatus(connection.view.chat, activeTurnId) ?? 'in-progress',
+        reason: undefined,
+      }
+    } catch (error) {
+      const timestamp = this.isoNow()
+      status = {
+        ...record.status,
+        state: 'failed',
+        updatedAt: timestamp,
+        reason: error instanceof CollaborationError
+          ? error.message.slice(0, 512)
+          : (error instanceof Error ? error.message.slice(0, 512) : 'Target session could not accept the steering message.'),
       }
     }
     const finished = { ...record, text: undefined, status }

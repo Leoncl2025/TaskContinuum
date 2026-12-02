@@ -157,6 +157,16 @@ export async function startAgentHostFixture(initializeMeta?: Record<string, unkn
           const pending = session.inputNeeded?.find((request) => request.kind === 'toolClientExecution'
             && request.chat === channel && request.toolCall.toolCallId === dispatched.toolCallId)
           if (pending) sessionAction({ type: 'session/inputNeededRemoved', id: pending.id })
+        } else if (dispatched.type === 'chat/toolCallConfirmed' || dispatched.type === 'chat/toolCallResultConfirmed') {
+          if (channel === chatId) action(dispatched)
+          const pending = session.inputNeeded?.find((request) => request.kind === 'toolConfirmation'
+            && request.chat === channel && request.turnId === dispatched.turnId && request.toolCall.toolCallId === dispatched.toolCallId)
+          if (pending) sessionAction({ type: 'session/inputNeededRemoved', id: pending.id })
+        } else if (dispatched.type === 'chat/inputCompleted') {
+          if (channel === chatId) action(dispatched)
+          const pending = session.inputNeeded?.find((request) => request.kind === 'chatInput'
+            && request.chat === channel && request.request.id === dispatched.requestId)
+          if (pending) sessionAction({ type: 'session/inputNeededRemoved', id: pending.id })
         } else action(dispatched)
       }
       const delayed = message.method === 'subscribe' ? terminalDelays.get(message.params.channel) : undefined
@@ -177,6 +187,8 @@ export async function startAgentHostFixture(initializeMeta?: Record<string, unkn
   }
   return { endpoint, hostId, sessionId, chatId, dispatches, dispatchChannels, methods, initializations, action, sessionAction, snapshot, addTerminal, historyTerminals, terminalAction,
     setWorkingDirectories: (directories: string[]) => { session.workingDirectories = [...directories] },
+    setSessionConfig: (config: SessionState['config']) => { session = { ...session, config: config ? structuredClone(config) : undefined } },
+    setChatConfig: (config: ChatState['config']) => { chat = { ...chat, config: config ? structuredClone(config) : undefined } },
     historyBytes: (bytes: number, responseId = 3, metadataPadding = false) => {
       const metadata = { largeHistory: '' }
       chat = { ...chat, _meta: metadataPadding ? metadata : undefined, turns: Array.from({ length: 32 }, (_, index) => ({

@@ -265,6 +265,7 @@ export const collaborationSendRequestSchema = z.object({
   taskId: collaborationTaskIdSchema.optional().describe('Optional caller task hint. The targetRef selects the destination.'),
   messageId: z.uuid(),
   text: z.string().max(COLLABORATION_LIMITS.maxMessageLength).refine((value) => value.trim().length > 0, 'Collaboration message text cannot be empty.'),
+  delivery: z.enum(['queue', 'steer']).optional().describe('Use steer to guide an active turn immediately, or queue (default) for a separate turn.'),
 }).strict()
 export type CollaborationSendRequest = z.infer<typeof collaborationSendRequestSchema>
 

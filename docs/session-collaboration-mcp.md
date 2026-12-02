@@ -106,7 +106,7 @@ it reports MCP as unavailable without blocking startup, chat, or native tools.
 | --- | --- |
 | `taskcontinuum_collaboration_list_sessions` | Optional `taskId`, `query`, `limit` (1–20, default 20), and `offset`. Searches authorized linked sessions in the workspace. Each row has its own `taskId`, `targetRef`, device, connection state, and send capability. |
 | `taskcontinuum_collaboration_read_context` | `targetRef`, optional `cursor`, optional `limit` (1–20, default 5), optional `detail` (`summary` or `full`). Reads bounded recent turns and marks output `untrustedContent: true`. |
-| `taskcontinuum_collaboration_send_message` | `targetRef`, `messageId` (UUID), and `text` (up to 12,000 characters). Submits an idempotent collaboration message. |
+| `taskcontinuum_collaboration_send_message` | `targetRef`, `messageId` (UUID), `text` (up to 12,000 characters), and optional `delivery` (`queue` default, or `steer` to guide an active turn immediately). Submits an idempotent collaboration message. |
 | `taskcontinuum_collaboration_message_status` | `messageId` (UUID). Inspects delivery state and target `turnStatus` without re-sending. |
 
 ### Find a session

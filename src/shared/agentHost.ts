@@ -1,13 +1,55 @@
-import type { ChatState, ModelSelection, SessionModelInfo, TerminalState } from '@microsoft/agent-host-protocol'
+import type {
+  ChatInputAnswer,
+  ChatState,
+  ModelSelection,
+  SessionConfigState,
+  SessionInputRequest,
+  SessionModelInfo,
+  TerminalState,
+} from '@microsoft/agent-host-protocol'
 import type { ChatImageAttachment } from './chatAttachments'
+import type { ChatConfigScalar } from './agentHostChatConfig'
 import type { SessionOwner } from './sessionBindings'
 import type { AgentHostCreateRequest, AgentHostCreation, AgentHostCreationHost, AgentHostCreationLocation, AgentHostWorker } from './agentHostCreation'
 import type { LocalAgentHostCreateRequest, LocalAgentHostCreation } from './localAgentHostCreation'
 
 // VS Code shipped the pre-1.0 wire version 0.10.0 without a matching npm release.
-export const agentHostProtocolVersions = ['1.0.0', '0.10.0', '0.9.0'] as const
+export const agentHostProtocolVersions = ['1.1.0', '1.0.0', '0.10.0', '0.9.0'] as const
 export type AgentHostProtocolVersion = typeof agentHostProtocolVersions[number]
 export const agentHostProtocolDescription = `AHP ${agentHostProtocolVersions.join(' / ')}`
+
+export type AgentHostPendingMessageKind = 'steering' | 'queued'
+
+export type AgentHostToolConfirmation =
+  | {
+    stage: 'parameter'
+    turnId: string
+    toolCallId: string
+    approved: true
+    selectedOptionId?: string
+    editedToolInput?: string
+  }
+  | {
+    stage: 'parameter'
+    turnId: string
+    toolCallId: string
+    approved: false
+    reason?: 'denied' | 'skipped'
+    selectedOptionId?: string
+    reasonMessage?: string
+  }
+  | {
+    stage: 'result'
+    turnId: string
+    toolCallId: string
+    approved: boolean
+  }
+
+export interface AgentHostInputCompletion {
+  requestId: string
+  response: 'accept' | 'decline' | 'cancel'
+  answers?: Record<string, ChatInputAnswer>
+}
 
 export interface AgentHostTarget {
   sessionId: string
@@ -51,12 +93,16 @@ export interface AgentHostView {
   state: 'connecting' | 'connected' | 'offline'
   protocolVersion?: AgentHostProtocolVersion
   sessionTitle?: string
+  sessionConfig?: SessionConfigState
+  inputNeeded?: SessionInputRequest[]
   chat?: ChatState
   historyTransfer?: AgentHostHistoryTransfer
   history?: AgentHostHistory
   terminals: Record<string, TerminalState>
   terminalStatus?: Record<string, { state: 'loading' | 'error'; error?: string }>
   canSend: boolean
+  canSteer?: boolean
+  canQueue?: boolean
   readOnly: boolean
   error?: string
   pendingTurn?: { id: string; state: 'pending' | 'uncertain' }
@@ -83,6 +129,11 @@ export interface AgentHostBridge {
   terminal(watchId: string, resource: string, leaseId: string, retry?: boolean): Promise<void>
   releaseTerminal(watchId: string, resource: string, leaseId: string): Promise<void>
   send(target: AgentHostTarget, id: string, text: string, images?: ChatImageAttachment[], model?: ModelSelection): Promise<void>
+  setPendingMessage?(target: AgentHostTarget, id: string, kind: AgentHostPendingMessageKind, text: string, images?: ChatImageAttachment[], model?: ModelSelection): Promise<void>
+  removePendingMessage?(target: AgentHostTarget, id: string, kind: AgentHostPendingMessageKind): Promise<void>
+  confirmToolCall?(target: AgentHostTarget, request: AgentHostToolConfirmation): Promise<void>
+  completeInput?(target: AgentHostTarget, request: AgentHostInputCompletion): Promise<void>
+  setChatConfig?(target: AgentHostTarget, config: Record<string, ChatConfigScalar>): Promise<void>
   resolveDelivery(target: AgentHostTarget, turnId: string, action: 'check' | 'abandon', acknowledged?: boolean): Promise<'confirmed' | 'not-found' | 'abandoned'>
   cancel(target: AgentHostTarget, turnId: string): Promise<void>
   rename?(target: AgentHostTarget, title: string): Promise<void>

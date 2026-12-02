@@ -4,7 +4,15 @@ import { createPortal } from 'react-dom'
 import stripAnsi from 'strip-ansi'
 import type { ResponsePart, TerminalState, Turn } from '@microsoft/agent-host-protocol'
 import { agentHostKey, MAX_SESSION_TITLE_LENGTH } from '../../shared/agentHost'
-import type { AgentHostBridge, AgentHostHistoryTransfer, AgentHostTarget, AgentHostView } from '../../shared/agentHost'
+import type {
+  AgentHostBridge,
+  AgentHostHistoryTransfer,
+  AgentHostPendingMessageKind,
+  AgentHostTarget,
+  AgentHostView,
+} from '../../shared/agentHost'
+import type { ChatConfigScalar } from '../../shared/agentHostChatConfig'
+import { partitionPendingMessages } from '../../shared/agentHostChatConfig'
 import type { TaskRecord } from '../../shared/tasks'
 import type { WorkspaceSnapshot } from '../../shared/workspace'
 import { MAX_CHAT_TEXT_LENGTH } from '../../shared/chatAttachments'
@@ -20,6 +28,12 @@ import { useChatImageInput } from '../chat/useChatImageInput'
 import { readModelPreference, saveModelPreference } from '../chat/modelPreferences'
 import { Dialog, Icon, IconButton } from './Primitives'
 import { AgentHostModelOptions } from './AgentHostModelConfig'
+import {
+  AgentHostChatConfigControls,
+  InputRequestCard,
+  PendingMessagesSection,
+  ToolConfirmationCard,
+} from './AgentHostInteractiveControls'
 import { modelConfigErrors } from '../../shared/agentHostModelConfig'
 import type { ModelConfig } from '../../shared/agentHostModelConfig'
 import { sessionTitle } from '../chat/useSessionTitles'
@@ -77,6 +91,11 @@ function turnReferencesTerminal(turn: DisplayedTurn): boolean {
   return false
 }
 
+function pendingMessagesSignature(chat: NonNullable<AgentHostView['chat']>): string {
+  const { steering, queued } = partitionPendingMessages(chat)
+  return [...steering, ...queued].map((item) => `${item.kind ?? 'queued'}:${item.id}:${item.message.text}`).join('\n')
+}
+
 function retainChatHistory(previous: AgentHostView | undefined, value: AgentHostView): AgentHostView {
   if (value.chat === undefined && previous?.chat) return { ...value, chat: previous.chat }
   if (value.chat && previous?.chat && previous.chat.turns.length > 0 && value.chat.turns.length > 0) {
@@ -100,8 +119,8 @@ function retainChatHistory(previous: AgentHostView | undefined, value: AgentHost
       && value.chat.modifiedAt === previous.chat.modifiedAt
       && value.chat.turnsNextCursor === previous.chat.turnsNextCursor
       && value.chat.draft?.text === previous.chat.draft?.text
-      && (value.chat.steeringMessage?.id ?? '') === (previous.chat.steeringMessage?.id ?? '')
-      && (value.chat.queuedMessages?.length ?? 0) === (previous.chat.queuedMessages?.length ?? 0)) {
+      && JSON.stringify(value.chat.config ?? null) === JSON.stringify(previous.chat.config ?? null)
+      && pendingMessagesSignature(value.chat) === pendingMessagesSignature(previous.chat)) {
       return { ...value, chat: previous.chat }
     }
     if (reusedAny) {
@@ -145,6 +164,11 @@ type ResponseContext = {
   owner: string
   bridge: AgentHostBridge | undefined
   watchId: string | undefined
+  target: AgentHostTarget
+  turnId: string
+  isResponding: boolean
+  readOnly: boolean
+  connected: boolean
 }
 
 function toolFailed(tool: ToolPart['toolCall']): boolean {
@@ -185,10 +209,28 @@ function ToolActivity({ parts, ...context }: ResponseContext & { parts: ToolPart
   </details>
 }
 
-function ToolResponse({ part, terminals, terminalStatus, owner, bridge, watchId }: ResponseContext & { part: ToolPart }) {
+function ToolResponse({
+  part,
+  terminals,
+  terminalStatus,
+  owner,
+  bridge,
+  watchId,
+  target,
+  turnId,
+  isResponding,
+  readOnly,
+  connected,
+}: ResponseContext & { part: ToolPart }) {
   const tool = part.toolCall
   const content = 'content' in tool ? tool.content ?? [] : []
   const pending = tool.status === 'pending-confirmation' || tool.status === 'pending-result-confirmation' || tool.status === 'auth-required'
+  const canConfirmInline = isResponding
+    && connected
+    && !readOnly
+    && Boolean(bridge?.confirmToolCall)
+    && tool.contributor?.kind !== 'client'
+    && (tool.status === 'pending-confirmation' || tool.status === 'pending-result-confirmation')
   const failed = toolFailed(tool)
   const name = tool.displayName || tool.toolName
   const description = toolDescription(tool)
@@ -261,6 +303,14 @@ function ToolResponse({ part, terminals, terminalStatus, owner, bridge, watchId 
       })}</div>}
     </details>
     {pending && <p className="message-notice" role="status">{tool.status === 'auth-required' ? 'Authentication required' : 'Awaiting confirmation'} on {owner}</p>}
+    {canConfirmInline && (tool.status === 'pending-confirmation' || tool.status === 'pending-result-confirmation') && (
+      <ToolConfirmationCard
+        turnId={turnId}
+        tool={tool}
+        disabled={!watchId}
+        onConfirm={(request) => bridge!.confirmToolCall!(target, request)}
+      />
+    )}
     {failed && <p className="message-notice error" role="alert">{'error' in tool && tool.error ? tool.error.message : 'The tool reported a failure. Review its output for details.'}</p>}
     {tool.status === 'cancelled' && tool.reasonMessage && <p className="message-notice">{typeof tool.reasonMessage === 'string' ? tool.reasonMessage : tool.reasonMessage.markdown}</p>}
   </div>
@@ -270,7 +320,18 @@ function Response({ part, ...context }: ResponseContext & { part: ResponsePart }
   if (part.kind === 'markdown') return <ChatMarkdown source={part.content} />
   if (part.kind === 'reasoning') return <details className="ahp-tool ahp-reasoning"><summary><Icon name="lightbulb" /><span>Reasoning</span><Icon name="chevron-right" className="ahp-disclosure" /></summary><ChatMarkdown source={part.content} /></details>
   if (part.kind === 'error') return <p className="message-notice error" role="alert">{part.error.message}</p>
-  if (part.kind === 'inputRequest') return <div className={`ahp-input-request${part.response ? '' : ' ahp-tool-attention'}`}><strong>{part.response ? 'Input completed' : `Input required on ${context.owner}`}</strong>{typeof part.request.message === 'string' && <p>{part.request.message}</p>}</div>
+  if (part.kind === 'inputRequest') {
+    return (
+      <InputRequestCard
+        request={part.request}
+        response={part.response}
+        owner={context.owner}
+        interactive={context.isResponding && context.connected && !context.readOnly && Boolean(context.bridge?.completeInput)}
+        disabled={!context.watchId}
+        onComplete={context.bridge?.completeInput ? (completion) => context.bridge!.completeInput!(context.target, completion) : undefined}
+      />
+    )
+  }
   if (part.kind === 'systemNotification') return <p className="message-notice">{typeof part.content === 'string' ? part.content : part.content.markdown}</p>
   if (part.kind !== 'toolCall') return <p className="message-notice">Referenced output</p>
   return <ToolResponse part={part} {...context} />
@@ -308,9 +369,10 @@ const ChatTurnItem = memo(function ChatTurnItem({
   owner,
   bridge,
   watchId,
-}: ResponseContext & {
+  readOnly,
+  connected,
+}: Omit<ResponseContext, 'target' | 'turnId'> & {
   turn: DisplayedTurn
-  isResponding: boolean
   currentTarget: AgentHostTarget
   machineName: string
   ownerDisplay: string
@@ -404,7 +466,19 @@ const ChatTurnItem = memo(function ChatTurnItem({
         <strong className="turn-actor-name">Copilot</strong>
         <span className="turn-machine-badge is-assistant" title={machineName}>{ownerDisplay}</span>
       </header>
-      <Responses parts={turn.responseParts} terminals={terminals} terminalStatus={terminalStatus} owner={owner} bridge={bridge} watchId={watchId} />
+      <Responses
+        parts={turn.responseParts}
+        terminals={terminals}
+        terminalStatus={terminalStatus}
+        owner={owner}
+        bridge={bridge}
+        watchId={watchId}
+        target={currentTarget}
+        turnId={turn.id}
+        isResponding={isResponding}
+        readOnly={readOnly}
+        connected={connected}
+      />
       {isResponding && <p className="message-notice" role="status">Responding...</p>}
     </article>
     {times.assistant && (
@@ -417,6 +491,9 @@ const ChatTurnItem = memo(function ChatTurnItem({
 }, (prev, next) => {
   if (prev.turn !== next.turn
     || prev.isResponding !== next.isResponding
+    || prev.readOnly !== next.readOnly
+    || prev.connected !== next.connected
+    || (next.isResponding && prev.watchId !== next.watchId)
     || prev.currentTarget !== next.currentTarget
     || prev.owner !== next.owner
     || prev.ownerDisplay !== next.ownerDisplay
@@ -435,7 +512,21 @@ const ChatTurnItem = memo(function ChatTurnItem({
     && prev.terminalStatus === next.terminalStatus
 })
 
-const ChatTranscript = memo(function ChatTranscript({ view, currentTarget, machineName, ownerDisplay, aliases, models, userProfile, linkedSessions, onSelectLinkedSession, ...context }: Pick<ResponseContext, 'owner' | 'bridge' | 'watchId'> & {
+const ChatTranscript = memo(function ChatTranscript({
+  view,
+  currentTarget,
+  machineName,
+  ownerDisplay,
+  aliases,
+  models,
+  userProfile,
+  linkedSessions,
+  onSelectLinkedSession,
+  busy,
+  onUpdatePending,
+  onRemovePending,
+  ...context
+}: Pick<ResponseContext, 'owner' | 'bridge' | 'watchId'> & {
   view: AgentHostView | undefined
   currentTarget: AgentHostTarget
   machineName: string
@@ -445,21 +536,38 @@ const ChatTranscript = memo(function ChatTranscript({ view, currentTarget, machi
   userProfile: UserProfileValue
   linkedSessions?: readonly LinkedSessionReference[]
   onSelectLinkedSession?(taskId: string, binding: SessionBinding): void
+  busy: boolean
+  onUpdatePending?(id: string, kind: AgentHostPendingMessageKind, text: string): Promise<void>
+  onRemovePending?(id: string, kind: AgentHostPendingMessageKind): Promise<void>
 }) {
   const activeTurn = view?.chat?.activeTurn
   const turns = [...view?.chat?.turns ?? [], ...activeTurn ? [activeTurn] : []]
-  const steering = view?.chat?.steeringMessage
-  const queued = view?.chat?.queuedMessages ?? []
-  const hasPendingMessages = Boolean(steering || queued.length)
+  const { steering, queued } = partitionPendingMessages(view?.chat)
+  const hasPendingMessages = Boolean(steering.length || queued.length)
+  const connected = view?.state === 'connected'
+  const readOnly = Boolean(view?.readOnly)
   const terminals = view?.terminals && Object.keys(view.terminals).length > 0 ? view.terminals : EMPTY_TERMINALS
   const terminalStatus = view?.terminalStatus && Object.keys(view.terminalStatus).length > 0 ? view.terminalStatus : EMPTY_TERMINAL_STATUS
+  const inlineToolIds = new Set(
+    (activeTurn?.responseParts ?? []).flatMap((part) => part.kind === 'toolCall' ? [part.toolCall.toolCallId] : []),
+  )
+  const inlineRequestIds = new Set(
+    (activeTurn?.responseParts ?? []).flatMap((part) => part.kind === 'inputRequest' ? [part.request.id] : []),
+  )
+  const fallbackSessionInputs = (view?.inputNeeded ?? []).filter((entry) => {
+    if (entry.kind === 'toolConfirmation') return !inlineToolIds.has(entry.toolCall.toolCallId)
+    if (entry.kind === 'chatInput') return !inlineRequestIds.has(entry.request.id)
+    return entry.kind === 'toolAuthentication'
+  })
   return <>
-    {!turns.length && !hasPendingMessages && <p className="ahp-chat-placeholder muted">{view?.state === 'connected' ? 'No messages.' : view?.historyTransfer ? historyTransferLabel(view.historyTransfer) : 'Waiting for original history...'}</p>}
+    {!turns.length && !hasPendingMessages && <p className="ahp-chat-placeholder muted">{connected ? 'No messages.' : view?.historyTransfer ? historyTransferLabel(view.historyTransfer) : 'Waiting for original history...'}</p>}
     {turns.map((turn) => (
       <ChatTurnItem
         key={turn.id}
         turn={turn}
         isResponding={activeTurn?.id === turn.id}
+        readOnly={readOnly}
+        connected={connected}
         currentTarget={currentTarget}
         machineName={machineName}
         ownerDisplay={ownerDisplay}
@@ -473,22 +581,53 @@ const ChatTranscript = memo(function ChatTranscript({ view, currentTarget, machi
         {...context}
       />
     ))}
-    {hasPendingMessages && <section className="ahp-pending-messages" aria-label="Pending session messages">
-      {steering && (() => {
-        const origin = describeMessageOrigin(steering.message, currentTarget, aliases, linkedSessions)
-        return <div key={`steer:${steering.id}`} className="ahp-pending-item" data-pending-kind="steering">
-          <header><Icon name="arrow-right" /><strong>Steering current turn</strong><span>{origin.provenance?.label ?? origin.senderLabel}</span></header>
-          <p>{steering.message.text}</p>
-        </div>
-      })()}
-      {queued.map((item) => {
-        const origin = describeMessageOrigin(item.message, currentTarget, aliases, linkedSessions)
-        return <div key={`queue:${item.id}`} className="ahp-pending-item" data-pending-kind="queued">
-          <header><Icon name="clock" /><strong>Queued for next turn</strong><span>{origin.provenance?.label ?? origin.senderLabel}</span></header>
-          <p>{item.message.text}</p>
-        </div>
-      })}
-    </section>}
+    {fallbackSessionInputs.length > 0 && (
+      <section className="ahp-session-inputs" aria-label="Pending session approvals">
+        {fallbackSessionInputs.map((entry) => {
+          if (entry.kind === 'toolConfirmation' && (entry.toolCall.status === 'pending-confirmation' || entry.toolCall.status === 'pending-result-confirmation')) {
+            return connected && !readOnly && context.bridge?.confirmToolCall ? (
+              <ToolConfirmationCard
+                key={entry.id}
+                turnId={entry.turnId}
+                tool={entry.toolCall}
+                disabled={!context.watchId || busy}
+                onConfirm={(request) => context.bridge!.confirmToolCall!(currentTarget, request)}
+              />
+            ) : (
+              <p key={entry.id} className="message-notice" role="status">Awaiting confirmation on {context.owner}</p>
+            )
+          }
+          if (entry.kind === 'chatInput') {
+            return (
+              <InputRequestCard
+                key={entry.id}
+                request={entry.request}
+                owner={context.owner}
+                interactive={connected && !readOnly && Boolean(context.bridge?.completeInput)}
+                disabled={!context.watchId || busy}
+                onComplete={context.bridge?.completeInput ? (completion) => context.bridge!.completeInput!(currentTarget, completion) : undefined}
+              />
+            )
+          }
+          return (
+            <p key={entry.id} className="message-notice" role="status">
+              Authentication required on {context.owner}
+            </p>
+          )
+        })}
+      </section>
+    )}
+    <PendingMessagesSection
+      chat={view?.chat}
+      currentTarget={currentTarget}
+      aliases={aliases}
+      linkedSessions={linkedSessions}
+      canManage={connected && !readOnly && Boolean(context.watchId)}
+      canSteer={connected && !readOnly && Boolean(activeTurn)}
+      busy={busy}
+      onUpdate={onUpdatePending}
+      onRemove={onRemovePending}
+    />
   </>
 })
 
@@ -815,7 +954,12 @@ export const AgentHostPanel = memo(function AgentHostPanel({ task, workspace, ta
     const command = attempted.current
     if (command && (view?.chat?.activeTurn?.id === command.id || view?.chat?.turns.some((turn) => turn.id === command.id))) confirmed()
   }, [view])
-  const canSend = Boolean(bridge && watchId && modelReady && !configErrors.length && !busy && !pending && !activeTurn && !view?.readOnly && (view?.canSend || view?.state === 'offline'))
+  const { steering: pendingSteering, queued: pendingQueued } = partitionPendingMessages(view?.chat)
+  const hasPendingQueue = Boolean(pendingSteering.length || pendingQueued.length)
+  const canSend = Boolean(bridge && watchId && modelReady && !configErrors.length && !busy && !pending && !activeTurn && !hasPendingQueue && !view?.readOnly && (view?.canSend || view?.state === 'offline'))
+  const modelValidOrUnset = !modelId || modelReady
+  const canSteer = Boolean(bridge?.setPendingMessage && watchId && modelValidOrUnset && !configErrors.length && !busy && !pending && !view?.readOnly && view?.state === 'connected' && (view.canSteer ?? Boolean(activeTurn)))
+  const canQueue = Boolean(bridge?.setPendingMessage && watchId && modelValidOrUnset && !configErrors.length && !busy && !pending && !view?.readOnly && view?.state === 'connected' && (view.canQueue ?? Boolean(activeTurn || hasPendingQueue)))
   function chooseModel(id: string, config?: ModelConfig): void {
     const provider = models[0]?.provider
     if (!provider) {
@@ -843,6 +987,67 @@ export const AgentHostPanel = memo(function AgentHostPanel({ task, workspace, ta
     } catch (failure) { if (attempted.current?.id === command.id) setError(failure instanceof Error ? failure.message : 'Delivery was not confirmed. Inspect the original before retrying.') }
     // Hidden Activities retain state even while their effects are paused.
     finally { operating.current = false; setBusy(false) }
+  }
+  async function submitPending(kind: AgentHostPendingMessageKind): Promise<void> {
+    const allowed = kind === 'steering' ? canSteer : canQueue
+    if (!allowed || !bridge?.setPendingMessage || operating.current || imageInput.isReading() || (!draft.trim() && !images.length)) return
+    operating.current = true
+    following.current = true
+    setUnseenBelow(false)
+    if (log.current) log.current.scrollTop = log.current.scrollHeight
+    setBusy(true)
+    setError(undefined)
+    const pendingId = crypto.randomUUID()
+    const snapshotDraft = draft.trim()
+    const snapshotImages = images
+    const selected = modelId ? { id: modelId, ...(Object.keys(config).length ? { config } : {}) } : undefined
+    try {
+      await bridge.setPendingMessage(target, pendingId, kind, snapshotDraft, snapshotImages.length ? snapshotImages : undefined, selected)
+      if (!mounted.current) return
+      setDraft((current) => current.trim() === snapshotDraft ? '' : current)
+      setImages((current) => current.filter((image) => !snapshotImages.some((sent) => sent.id === image.id)))
+    } catch (failure) {
+      if (mounted.current) setError(failure instanceof Error ? failure.message : 'The pending message could not be accepted by the Host.')
+    } finally {
+      operating.current = false
+      setBusy(false)
+    }
+  }
+  async function updatePendingMessage(id: string, kind: AgentHostPendingMessageKind, text: string): Promise<void> {
+    if (!bridge?.setPendingMessage || operating.current) return
+    operating.current = true
+    setError(undefined)
+    try {
+      await bridge.setPendingMessage(target, id, kind, text)
+    } catch (failure) {
+      if (mounted.current) setError(failure instanceof Error ? failure.message : 'The pending message could not be updated.')
+    } finally {
+      operating.current = false
+    }
+  }
+  async function removePendingMessage(id: string, kind: AgentHostPendingMessageKind): Promise<void> {
+    if (!bridge?.removePendingMessage || operating.current) return
+    operating.current = true
+    setError(undefined)
+    try {
+      await bridge.removePendingMessage(target, id, kind)
+    } catch (failure) {
+      if (mounted.current) setError(failure instanceof Error ? failure.message : 'The pending message could not be removed.')
+    } finally {
+      operating.current = false
+    }
+  }
+  async function updateChatConfig(patch: Record<string, ChatConfigScalar>): Promise<void> {
+    if (!bridge?.setChatConfig || operating.current || view?.readOnly || view?.state !== 'connected') return
+    operating.current = true
+    setError(undefined)
+    try {
+      await bridge.setChatConfig(target, patch)
+    } catch (failure) {
+      if (mounted.current) setError(failure instanceof Error ? failure.message : 'Per-chat configuration could not be updated.')
+    } finally {
+      operating.current = false
+    }
   }
   async function cancel(): Promise<void> {
     if (!bridge || !activeTurn || view?.readOnly || operating.current) return
@@ -902,7 +1107,15 @@ export const AgentHostPanel = memo(function AgentHostPanel({ task, workspace, ta
   const connectionError = error ?? view?.error
   const catalogError = currentCatalog?.error !== connectionError ? currentCatalog?.error : undefined
   const historyFailure = view?.history?.error ?? (historyLoadError?.key === watchKey ? historyLoadError.message : undefined)
-  const stateLabel = !bridge ? 'Desktop update required' : !view && (error || currentCatalog?.error) ? 'Connection failed' : !view || view.state === 'connecting' ? view?.historyTransfer ? historyTransferLabel(view.historyTransfer) : 'Connecting...' : view.state === 'offline' ? 'Offline history' : pending ? 'Delivery pending' : activeTurn ? 'Agent responding' : historyBusy ? 'Loading earlier history...' : view.readOnly ? 'Read only' : 'Connected'
+  const awaitingUserInput = Boolean(
+    view?.state === 'connected' && (
+      (view.inputNeeded?.length ?? 0) > 0
+      || activeTurn?.responseParts.some((part) =>
+        (part.kind === 'inputRequest' && part.response === undefined)
+        || (part.kind === 'toolCall' && (part.toolCall.status === 'pending-confirmation' || part.toolCall.status === 'pending-result-confirmation')))
+    ),
+  )
+  const stateLabel = !bridge ? 'Desktop update required' : !view && (error || currentCatalog?.error) ? 'Connection failed' : !view || view.state === 'connecting' ? view?.historyTransfer ? historyTransferLabel(view.historyTransfer) : 'Connecting...' : view.state === 'offline' ? 'Offline history' : pending ? 'Delivery pending' : awaitingUserInput ? 'Input needed' : activeTurn ? 'Agent responding' : historyBusy ? 'Loading earlier history...' : view.readOnly ? 'Read only' : 'Connected'
   const modelStatus = !bridge ? 'Desktop update required.' : view?.state !== 'connected' ? undefined : !currentCatalog ? 'Loading models from the owner Host...' : currentCatalog.error ? undefined : !modelId ? 'Choose a model below to enable sending.' : !modelReady ? 'The selected model is unavailable. Choose another model or retry loading models.' : undefined
   const liveHostTitle = view && agentHostKey(view.target) === key ? hostViewTitle(view) : undefined
   const displayTitle = customTitle || liveHostTitle || cachedTitle || 'Original Host chat'
@@ -1012,7 +1225,23 @@ export const AgentHostPanel = memo(function AgentHostPanel({ task, workspace, ta
         {view?.state === 'offline' && <p className="muted">Only previously loaded history is available offline.</p>}
         {historyFailure && <p className="copilot-error" role="alert">{historyFailure}</p>}
       </div>}
-      <ChatTranscript view={view} currentTarget={stableTarget} machineName={machineName} ownerDisplay={ownerDisplay} aliases={aliases} models={models} userProfile={userProfile} linkedSessions={linkedSessions} onSelectLinkedSession={onSelectLinkedSession} owner={ownerLabel} bridge={bridge} watchId={watchId} />
+      <ChatTranscript
+        view={view}
+        currentTarget={stableTarget}
+        machineName={machineName}
+        ownerDisplay={ownerDisplay}
+        aliases={aliases}
+        models={models}
+        userProfile={userProfile}
+        linkedSessions={linkedSessions}
+        onSelectLinkedSession={onSelectLinkedSession}
+        owner={ownerLabel}
+        bridge={bridge}
+        watchId={watchId}
+        busy={busy}
+        onUpdatePending={bridge?.setPendingMessage ? updatePendingMessage : undefined}
+        onRemovePending={bridge?.removePendingMessage ? removePendingMessage : undefined}
+      />
       {unseenBelow && <div className="ahp-new-activity-bar"><button type="button" className="ahp-new-activity-pill" onClick={() => {
         following.current = true
         setUnseenBelow(false)
@@ -1022,7 +1251,11 @@ export const AgentHostPanel = memo(function AgentHostPanel({ task, workspace, ta
         }
       }}><Icon name="arrow-down" /><span>New activity below</span></button></div>}
     </div>
-    <form className="composer-area" onSubmit={(event) => { event.preventDefault(); void send() }}>
+    <form className="composer-area" onSubmit={(event) => {
+      event.preventDefault()
+      if (activeTurn || hasPendingQueue) void submitPending('queued')
+      else void send()
+    }}>
       <ChatImageStatus input={imageInput} />
       {connectionError && <p className="copilot-error vscode-chat-notice" role="alert">{connectionError}</p>}
       {view?.pendingTurn?.state === 'uncertain' && <div className="vscode-chat-notice" role="group" aria-label="Resolve uncertain delivery">
@@ -1044,14 +1277,88 @@ export const AgentHostPanel = memo(function AgentHostPanel({ task, workspace, ta
       {configErrors.map((message) => <p key={message} className="copilot-error message-notice" role="alert">{message}</p>)}
       <div className="composer">
         <ChatImages images={images} onRemove={imageInput.remove} disabled={busy} />
-        <textarea ref={composer} id={active ? 'chat-composer' : undefined} aria-label="Message Agent Host" placeholder="Message original Agent" rows={3} maxLength={MAX_CHAT_TEXT_LENGTH} value={draft} onChange={(event) => setDraft(event.target.value)} onPaste={imageInput.paste} onKeyDown={(event) => { if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); void send() } }} />
+        <textarea
+          ref={composer}
+          id={active ? 'chat-composer' : undefined}
+          aria-label="Message Agent Host"
+          placeholder={activeTurn && bridge?.setPendingMessage ? 'Steer current turn (Ctrl+Enter) or queue next message (Enter)' : 'Message original Agent'}
+          rows={3}
+          maxLength={MAX_CHAT_TEXT_LENGTH}
+          value={draft}
+          onChange={(event) => setDraft(event.target.value)}
+          onPaste={imageInput.paste}
+          onKeyDown={(event) => {
+            if (event.key !== 'Enter' || event.shiftKey || event.nativeEvent.isComposing) return
+            if ((event.ctrlKey || event.metaKey) && activeTurn && bridge?.setPendingMessage) {
+              event.preventDefault()
+              void submitPending('steering')
+              return
+            }
+            if (!event.ctrlKey && !event.metaKey) {
+              event.preventDefault()
+              if (activeTurn || hasPendingQueue) void submitPending('queued')
+              else void send()
+            }
+          }}
+        />
         <div className="composer-toolbar">
           <div className="ahp-model-controls">
-            <label title={selectedModel?.name ?? 'Your model and options are remembered on this device for this Agent Host provider.'}><Icon name="copilot" /><select aria-label="Agent Host model" value={modelId} disabled={busy || pending || responding || view?.readOnly || !models.length} onChange={(event) => chooseModel(event.target.value)}><option value="">{!currentCatalog ? 'Loading models...' : !models.length ? 'Models unavailable' : 'Choose a model'}</option>{modelId && !modelReady && <option value={modelId} disabled>{modelId} (unavailable)</option>}{models.map((model) => <option key={model.id} value={model.id}>{model.name}</option>)}</select></label>
+            <label title={selectedModel?.name ?? 'Your model and options are remembered on this device for this Agent Host provider.'}><Icon name="copilot" /><select aria-label="Agent Host model" value={modelId} disabled={busy || pending || (!bridge?.setPendingMessage && responding) || view?.readOnly || !models.length} onChange={(event) => chooseModel(event.target.value)}><option value="">{!currentCatalog ? 'Loading models...' : !models.length ? 'Models unavailable' : 'Choose a model'}</option>{modelId && !modelReady && <option value={modelId} disabled>{modelId} (unavailable)</option>}{models.map((model) => <option key={model.id} value={model.id}>{model.name}</option>)}</select></label>
           </div>
-          {selectedModel && <AgentHostModelOptions key={`${key}:${selectedModel.provider}:${modelId}`} schema={selectedModel.configSchema} config={config} disabled={busy || pending || responding || Boolean(view?.readOnly)} onChange={(config) => chooseModel(modelId, config)} />}
+          {selectedModel && <AgentHostModelOptions key={`${key}:${selectedModel.provider}:${modelId}`} schema={selectedModel.configSchema} config={config} disabled={busy || pending || (!bridge?.setPendingMessage && responding) || Boolean(view?.readOnly)} onChange={(config) => chooseModel(modelId, config)} />}
+          {bridge?.setChatConfig && (
+            <AgentHostChatConfigControls
+              protocolVersion={view?.protocolVersion}
+              sessionConfig={view?.sessionConfig}
+              chatConfig={view?.chat?.config}
+              disabled={busy || Boolean(view?.readOnly) || view?.state !== 'connected'}
+              onChange={updateChatConfig}
+            />
+          )}
           <IconButton icon="refresh" label="Retry loading models" title="Retry loading models (F5)" aria-keyshortcuts="F5" disabled={!bridge || busy || !currentCatalog} onClick={() => { void reconnect() }} />
-          {activeTurn ? <IconButton icon="debug-stop" label="Stop Agent Host response" disabled={busy || view?.readOnly || view?.state !== 'connected'} onClick={() => { void cancel() }} /> : <button className="send-button" type="submit" aria-label="Send to Agent Host" title="Send to Agent Host" disabled={!canSend || imageInput.reading || !draft.trim() && !images.length}><Icon name="arrow-up" /></button>}
+          {activeTurn ? (
+            <div className="ahp-composer-live-actions">
+              {bridge?.setPendingMessage && (
+                <>
+                  <button
+                    type="button"
+                    className="ahp-steer-button"
+                    aria-label="Steer current turn"
+                    title="Steer current turn (Ctrl+Enter)"
+                    disabled={!canSteer || imageInput.reading || (!draft.trim() && !images.length)}
+                    onClick={() => { void submitPending('steering') }}
+                  >
+                    <Icon name="arrow-right" />
+                    <span>Steer</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="ahp-queue-button"
+                    aria-label="Queue message"
+                    title="Queue for next turn (Enter)"
+                    disabled={!canQueue || imageInput.reading || (!draft.trim() && !images.length)}
+                    onClick={() => { void submitPending('queued') }}
+                  >
+                    <Icon name="clock" />
+                    <span>Queue</span>
+                  </button>
+                </>
+              )}
+              <IconButton icon="debug-stop" label="Stop Agent Host response" disabled={busy || view?.readOnly || view?.state !== 'connected'} onClick={() => { void cancel() }} />
+            </div>
+          ) : hasPendingQueue && bridge?.setPendingMessage ? (
+            <button
+              className="send-button"
+              type="submit"
+              aria-label="Queue message"
+              title="Queue message"
+              disabled={!canQueue || imageInput.reading || (!draft.trim() && !images.length)}
+            >
+              <Icon name="clock" />
+            </button>
+          ) : (
+            <button className="send-button" type="submit" aria-label="Send to Agent Host" title="Send to Agent Host" disabled={!canSend || imageInput.reading || !draft.trim() && !images.length}><Icon name="arrow-up" /></button>
+          )}
         </div>
       </div>
     </form>

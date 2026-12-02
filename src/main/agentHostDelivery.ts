@@ -3,6 +3,9 @@ import { z } from 'zod'
 export const SUBMIT_TURN_METHOD = 'taskcontinuum/submitTurn'
 export const TURN_DELIVERY_CAPABILITY = { taskcontinuumTurnDelivery: 1 } as const
 
+export const DISPATCH_ACTION_RPC_METHOD = 'taskcontinuum/dispatchAction'
+export const INTERACTIVE_ACTIONS_CAPABILITY = { taskcontinuumInteractiveActions: 1 } as const
+
 const rejectionMessages = {
   models: 'No turn was sent. The model or its configuration was rejected by the owner Host.',
   authorization: 'No turn was sent. Access to the owner chat changed.',
@@ -16,6 +19,31 @@ export const turnDeliveryReceiptSchema = z.discriminatedUnion('status', [
   z.object({ status: z.literal('confirmed'), turnId: z.uuid() }).strict(),
   z.object({ status: z.literal('rejected'), turnId: z.uuid(), reason: z.enum(['models', 'authorization', 'validation', 'unavailable']) }).strict(),
 ])
+
+const interactiveRejectionMessages = {
+  models: 'The selected model or configuration was rejected by the owner Host.',
+  authorization: 'Access to the owner chat changed before the action could be applied.',
+  validation: 'The chat action parameters were rejected before dispatch.',
+  staleState: 'The chat state changed on the owner Host before this action arrived.',
+  unsupported: 'Update the owner Agent Host to use per-chat configuration.',
+} as const
+
+export type InteractiveRejectionReason = keyof typeof interactiveRejectionMessages
+
+export const interactiveActionReceiptSchema = z.discriminatedUnion('status', [
+  z.object({ status: z.literal('accepted') }).strict(),
+  z.object({
+    status: z.literal('rejected'),
+    reason: z.enum(['models', 'authorization', 'validation', 'staleState', 'unsupported']),
+  }).strict(),
+])
+
+export class AgentHostInteractiveActionRejectedError extends Error {
+  constructor(readonly reason: InteractiveRejectionReason, options?: ErrorOptions) {
+    super(interactiveRejectionMessages[reason], options)
+    this.name = 'AgentHostInteractiveActionRejectedError'
+  }
+}
 
 export class AgentHostTurnNotDispatchedError extends Error {
   constructor(readonly reason: TurnRejectionReason, options?: ErrorOptions) {

@@ -4,8 +4,17 @@ import { randomUUID } from 'node:crypto'
 import { z } from 'zod'
 import type { AgentHostTarget } from '../shared/agentHost'
 import { agentHostKey } from '../shared/agentHost'
-import { chatSubmissionSchema } from '../shared/chatAttachments'
-import { agentHostModelSelectionSchema, agentHostTargetSchema, agentHostTerminalIdSchema } from './agentHostProtocol'
+import { chatContentSchema, chatSubmissionSchema } from '../shared/chatAttachments'
+import { chatConfigPatchSchema } from '../shared/agentHostChatConfig'
+import {
+  agentHostInputCompletionSchema,
+  agentHostModelSelectionSchema,
+  agentHostPendingIdSchema,
+  agentHostPendingKindSchema,
+  agentHostTargetSchema,
+  agentHostTerminalIdSchema,
+  agentHostToolConfirmationSchema,
+} from './agentHostProtocol'
 import { logAgentHostDiagnostic } from './agentHostDiagnostics'
 import type { AgentHostManager } from './agentHostManager'
 import type { AgentHostConnection } from './agentHostConnection'
@@ -210,7 +219,20 @@ export function registerAgentHostBridge(
       if (stopped) return
       if (event?.type === 'history-progress') return
       dirty = true
-      urgent ||= event !== undefined && isAgentHostTurnBoundary(event)
+      const actionType = event?.type === 'action' ? event.envelope.action.type : undefined
+      urgent ||= event !== undefined && (
+        isAgentHostTurnBoundary(event)
+        || actionType === 'chat/inputRequested'
+        || actionType === 'chat/inputCompleted'
+        || actionType === 'chat/toolCallReady'
+        || actionType === 'chat/toolCallConfirmed'
+        || actionType === 'chat/toolCallResultConfirmed'
+        || actionType === 'chat/pendingMessageSet'
+        || actionType === 'chat/pendingMessageRemoved'
+        || actionType === 'chat/configChanged'
+        || actionType === 'session/inputNeededSet'
+        || actionType === 'session/inputNeededRemoved'
+      )
       if (refreshing) return
       if (urgent) { clearTimeout(timer); timer = undefined; void publish() }
       else if (!timer) timer = setTimeout(() => { void publish() }, 25)
@@ -320,6 +342,15 @@ export function registerAgentHostBridge(
       throw error
     }
   })
+  const resolveActor = async (root: string) => {
+    const [identity, profile] = await Promise.all([
+      readClientIdentity(app.getPath('userData')),
+      resolveLocalUserProfile(app.getPath('userData'), root).catch(() => undefined),
+    ])
+    return profile?.displayName && profile.displayName !== identity.username
+      ? { ...identity, displayName: profile.displayName }
+      : identity
+  }
   handleDesktopOperation(ipcMain, 'agent-host:send', async (event, value: unknown, id: unknown, text: unknown, images: unknown, model: unknown) => {
     const window = requireWindow(event)
     const root = await currentRoot()
@@ -328,14 +359,63 @@ export function registerAgentHostBridge(
     const selection = agentHostModelSelectionSchema.optional().parse(model)
     const { connection, release } = await acquire(event, window, root, target)
     try {
-      const [identity, profile] = await Promise.all([
-        readClientIdentity(app.getPath('userData')),
-        resolveLocalUserProfile(app.getPath('userData'), root).catch(() => undefined),
-      ])
-      const actor = profile?.displayName && profile.displayName !== identity.username
-        ? { ...identity, displayName: profile.displayName }
-        : identity
+      const actor = await resolveActor(root)
       return await connection.send(command.id, command.text, command.images, () => current(event, window, root, target), actor, selection)
+    } finally { release() }
+  })
+  handleDesktopOperation(ipcMain, 'agent-host:set-pending-message', async (event, value: unknown, idValue: unknown, kindValue: unknown, text: unknown, images: unknown, model: unknown) => {
+    const window = requireWindow(event)
+    const root = await currentRoot()
+    const target = agentHostTargetSchema.parse(value)
+    const id = agentHostPendingIdSchema.parse(idValue)
+    const kind = agentHostPendingKindSchema.parse(kindValue)
+    const content = chatContentSchema.parse({ text, ...(images === undefined ? {} : { images }) })
+    const selection = agentHostModelSelectionSchema.optional().parse(model)
+    const { connection, release } = await acquire(event, window, root, target)
+    try {
+      const actor = await resolveActor(root)
+      await connection.setPendingMessage(id, kind, content.text, content.images, () => current(event, window, root, target), actor, selection)
+    } finally { release() }
+  })
+  handleDesktopOperation(ipcMain, 'agent-host:remove-pending-message', async (event, value: unknown, idValue: unknown, kindValue: unknown) => {
+    const window = requireWindow(event)
+    const root = await currentRoot()
+    const target = agentHostTargetSchema.parse(value)
+    const id = agentHostPendingIdSchema.parse(idValue)
+    const kind = agentHostPendingKindSchema.parse(kindValue)
+    const { connection, release } = await acquire(event, window, root, target)
+    try {
+      await connection.removePendingMessage(id, kind, () => current(event, window, root, target))
+    } finally { release() }
+  })
+  handleDesktopOperation(ipcMain, 'agent-host:confirm-tool-call', async (event, value: unknown, requestValue: unknown) => {
+    const window = requireWindow(event)
+    const root = await currentRoot()
+    const target = agentHostTargetSchema.parse(value)
+    const request = agentHostToolConfirmationSchema.parse(requestValue)
+    const { connection, release } = await acquire(event, window, root, target)
+    try {
+      await connection.confirmToolCall(request, () => current(event, window, root, target))
+    } finally { release() }
+  })
+  handleDesktopOperation(ipcMain, 'agent-host:complete-input', async (event, value: unknown, requestValue: unknown) => {
+    const window = requireWindow(event)
+    const root = await currentRoot()
+    const target = agentHostTargetSchema.parse(value)
+    const request = agentHostInputCompletionSchema.parse(requestValue)
+    const { connection, release } = await acquire(event, window, root, target)
+    try {
+      await connection.completeInput(request, () => current(event, window, root, target))
+    } finally { release() }
+  })
+  handleDesktopOperation(ipcMain, 'agent-host:set-chat-config', async (event, value: unknown, configValue: unknown) => {
+    const window = requireWindow(event)
+    const root = await currentRoot()
+    const target = agentHostTargetSchema.parse(value)
+    const config = chatConfigPatchSchema.parse(configValue)
+    const { connection, release } = await acquire(event, window, root, target)
+    try {
+      await connection.setChatConfig(config, () => current(event, window, root, target))
     } finally { release() }
   })
   handleDesktopOperation(ipcMain, 'agent-host:resolve-delivery', async (event, value: unknown, turnValue: unknown, actionValue: unknown, acknowledged: unknown) => {

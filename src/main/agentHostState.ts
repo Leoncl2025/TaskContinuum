@@ -20,6 +20,8 @@ export class AgentHostChatState {
   get lastSequence(): number { return this.sequence }
   get value(): ChatState | undefined { return this.state ? structuredClone(this.state) : undefined }
   get title(): string | undefined { return this.state?.title }
+  get provider(): string | undefined { return this.state?.provider }
+  get config(): ChatState['config'] | undefined { return this.state?.config ? structuredClone(this.state.config) : undefined }
   get loaded(): boolean { return this.state !== undefined }
   get completedTurns(): number { return this.state?.turns.length ?? 0 }
   get oldestTurnId(): string | undefined { return this.state?.turns[0]?.id }
@@ -28,11 +30,15 @@ export class AgentHostChatState {
     const turn = this.state?.activeTurn
     return turn && { id: turn.id, message: turn.message }
   }
+  get activeParts(): readonly ResponsePart[] {
+    return this.state?.activeTurn?.responseParts ?? []
+  }
   get sendState() {
     return {
       activeTurnId: this.state?.activeTurn?.id,
       hasDraft: Boolean(this.state?.draft?.text || this.state?.draft?.attachments?.length),
-      hasQueuedMessages: Boolean(this.state?.queuedMessages?.length),
+      hasQueuedMessages: Boolean(this.state?.queuedMessages?.length || this.state?.steeringMessage),
+      pendingCount: (this.state?.queuedMessages?.length ?? 0) + (this.state?.steeringMessage && !(this.state?.queuedMessages ?? []).some((item) => item.id === this.state?.steeringMessage?.id) ? 1 : 0),
       readOnly: this.state?.interactivity === 'read-only' || this.state?.interactivity === 'hidden',
     }
   }

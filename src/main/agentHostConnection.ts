@@ -3,23 +3,80 @@ import { join } from 'node:path'
 import { z } from 'zod'
 import { AhpClient, RpcError } from '@microsoft/agent-host-protocol/client'
 import type { AhpTransport, ServerRequestHandler, Subscription } from '@microsoft/agent-host-protocol/client'
-import { MessageKind, sessionReducer, terminalReducer } from '@microsoft/agent-host-protocol'
-import type { ActionEnvelope, ChatToolCallCompleteAction, ChatTurnStartedAction, ChatTurnCancelledAction, InitializeResult, MessageEmbeddedResourceAttachment, ModelSelection, SessionActiveClientRemovedAction, SessionActiveClientSetAction, SessionModelInfo, SessionState, SessionTitleChangedAction, Snapshot, TerminalState } from '@microsoft/agent-host-protocol'
-import type { AgentHostHistoryTransfer, AgentHostProtocolVersion, AgentHostTarget, AgentHostView } from '../shared/agentHost'
+import { compareProtocolVersions, MessageKind, sessionReducer, terminalReducer } from '@microsoft/agent-host-protocol'
+import type {
+  ActionEnvelope,
+  ChatConfigChangedAction,
+  ChatInputCompletedAction,
+  ChatInputRequest,
+  ChatInputResponseKind,
+  ChatPendingMessageRemovedAction,
+  ChatPendingMessageSetAction,
+  ChatToolCallCompleteAction,
+  ChatToolCallConfirmedAction,
+  ChatToolCallResultConfirmedAction,
+  ChatTurnCancelledAction,
+  ChatTurnStartedAction,
+  InitializeResult,
+  MessageEmbeddedResourceAttachment,
+  ModelSelection,
+  PendingMessageKind,
+  SessionActiveClientRemovedAction,
+  SessionActiveClientSetAction,
+  SessionInputRequest,
+  SessionModelInfo,
+  SessionState,
+  SessionTitleChangedAction,
+  Snapshot,
+  TerminalState,
+  ToolCallCancellationReason,
+  ToolCallConfirmationReason,
+} from '@microsoft/agent-host-protocol'
+import type {
+  AgentHostHistoryTransfer,
+  AgentHostInputCompletion,
+  AgentHostPendingMessageKind,
+  AgentHostProtocolVersion,
+  AgentHostTarget,
+  AgentHostToolConfirmation,
+  AgentHostView,
+} from '../shared/agentHost'
 import { agentHostProtocolVersions, MAX_SESSION_TITLE_LENGTH } from '../shared/agentHost'
-import { chatSubmissionSchema } from '../shared/chatAttachments'
+import { chatContentSchema, chatSubmissionSchema } from '../shared/chatAttachments'
 import type { ChatImageAttachment } from '../shared/chatAttachments'
+import { projectChatSessionConfig, validateChatConfigPatch } from '../shared/agentHostChatConfig'
+import type { ChatConfigScalar } from '../shared/agentHostChatConfig'
 import { COLLABORATION_LIMITS, CollaborationError, RELAYED_COLLABORATION_SOURCE_KEY, taskContinuumCollaborationSendMetaSchema } from '../shared/sessionCollaboration'
 import type { TaskContinuumCollaborationMeta } from '../shared/sessionCollaboration'
 import { modelConfigErrors, sanitizeInheritedModelSelection } from '../shared/agentHostModelConfig'
 import { AgentHostChatState, AgentHostHistoryCursorError } from './agentHostState'
 import { agentHostDiagnosticChannel, logAgentHostDiagnostic } from './agentHostDiagnostics'
 import type { AgentHostDiagnosticDetails, AgentHostDiagnosticEvent } from './agentHostDiagnostics'
-import { agentHostKey, agentHostModelInfoSchema, agentHostModelSelectionSchema, agentHostTargetSchema, agentHostTerminalIdSchema, requireAgentHostProtocolVersion } from './agentHostProtocol'
+import {
+  agentHostInputCompletionSchema,
+  agentHostKey,
+  agentHostModelInfoSchema,
+  agentHostModelSelectionSchema,
+  agentHostPendingIdSchema,
+  agentHostPendingKindSchema,
+  agentHostTargetSchema,
+  agentHostTerminalIdSchema,
+  agentHostToolConfirmationSchema,
+  requireAgentHostProtocolVersion,
+} from './agentHostProtocol'
 import { JsonFileSizeError, readJsonBounded, writeJsonAtomic, writeTextAtomic } from './shared/storage'
 import { abortable } from './shared/abortable'
 import { AGENT_HOST_LIMITS, AgentHostSizeLimitError, agentHostSizeLimit } from './agentHostLimits'
-import { AgentHostTurnNotDispatchedError, SUBMIT_TURN_METHOD, TURN_DELIVERY_CAPABILITY, turnDeliveryReceiptSchema } from './agentHostDelivery'
+import {
+  AgentHostInteractiveActionRejectedError,
+  AgentHostTurnNotDispatchedError,
+  DISPATCH_ACTION_RPC_METHOD,
+  INTERACTIVE_ACTIONS_CAPABILITY,
+  interactiveActionReceiptSchema,
+  SUBMIT_TURN_METHOD,
+  TURN_DELIVERY_CAPABILITY,
+  turnDeliveryReceiptSchema,
+} from './agentHostDelivery'
 import {
   AgentHostSnapshotSupersededError, SNAPSHOT_TRANSFER_LIMITS, SNAPSHOT_TRANSFER_METHODS, chatSnapshotCacheCapabilitySchema, chunkedSnapshotCapabilitySchema,
   historyContainsTurnResponseSchema, isAgentHostSnapshotSuperseded, pagedChatHistoryCapabilitySchema,
@@ -46,10 +103,19 @@ const cacheSchema = z.discriminatedUnion('schemaVersion', [
 type Command = z.infer<typeof commandSchema>
 type ModelCatalog = Pick<SessionModelInfo, 'id' | 'name' | 'provider' | 'configSchema'>[]
 const TURN_CONFIRMATION_TIMEOUT_MS = 15_000
+const MAX_PENDING_CHAT_MESSAGES = 32
 type ActiveConnection = {
   client: AhpClient; clientId: string; abort: AbortController; traceId: string; toolCalls?: Set<string>
   remoteTurn?: { id: string; relay?: RelayToolToCaller }
   sentTurn?: { id: string; calls: Set<string>; running: number }
+  remotePendingRelays?: Map<string, RelayToolToCaller>
+  sentPendingIds?: Set<string>
+}
+
+function scopedSessionInputNeeded(sessionState: SessionState | undefined, chatId: string): SessionInputRequest[] {
+  return (sessionState?.inputNeeded ?? [])
+    .filter((entry) => entry.chat === chatId && entry.kind !== 'toolClientExecution')
+    .map((entry) => structuredClone(entry))
 }
 
 export class AgentHostConnection {
@@ -128,7 +194,8 @@ export class AgentHostConnection {
   nativeToolChannel(): NativeToolChannel | undefined {
     const active = this.current
     const state = this.snapshots.get(this.target.sessionId)?.state as SessionState | undefined
-    if (!this.isNative || !active || !state || !this.connected || this.initialized?.protocolVersion !== '1.0.0') return undefined
+    if (!this.isNative || !active || !state || !this.connected || !this.initialized
+      || compareProtocolVersions(this.initialized.protocolVersion, '1.0.0') < 0) return undefined
     const dispatch = (channel: string, action: Parameters<AhpClient['dispatch']>[1]) => {
       if (this.current !== active || !this.connected || active.abort.signal.aborted) throw new Error('The native tool connection changed.')
       return active.client.dispatch(channel, action).clientSeq
@@ -179,6 +246,12 @@ export class AgentHostConnection {
   closeToolRelay(relay: RelayToolToCaller): void {
     const turn = this.current?.remoteTurn
     if (turn?.relay === relay) turn.relay = undefined
+    const pending = this.current?.remotePendingRelays
+    if (pending) {
+      for (const [key, candidate] of pending) {
+        if (candidate === relay) pending.delete(key)
+      }
+    }
   }
 
   private async receiveRelayedTool(active: ActiveConnection, value: unknown): Promise<ToolRelayResult> {
@@ -252,10 +325,16 @@ export class AgentHostConnection {
   get view(): AgentHostView {
     const chat = this.chat.value
     const sessionState = this.snapshots.get(this.target.sessionId)?.state as SessionState | undefined
+    const sessionConfig = projectChatSessionConfig(sessionState?.config)
+    const inputNeeded = scopedSessionInputNeeded(sessionState, this.target.chatId)
     const pending = this.commands.find((command) => command.state === 'pending' || command.state === 'uncertain')
     const readOnly = this.readOnly
+    const writableReady = this.connected && !readOnly && !pending && !this.sending
+    const hasPendingQueue = Boolean(chat?.queuedMessages?.length || chat?.steeringMessage)
     return { target: this.target, state: this.state, protocolVersion: this.initialized?.protocolVersion,
       ...(sessionState?.title ? { sessionTitle: sessionState.title } : {}),
+      ...(sessionConfig ? { sessionConfig } : {}),
+      ...(inputNeeded.length ? { inputNeeded } : {}),
       chat,
       ...(this.historyTransfer ? { historyTransfer: { ...this.historyTransfer } } : {}),
       ...(this.historyPage || this.chat.nativeHistoryCursor ? { history: {
@@ -267,7 +346,10 @@ export class AgentHostConnection {
       } } : {}),
       terminals: Object.fromEntries([...this.snapshots].filter(([resource]) => this.referencedTerminals.has(resource)).map(([resource, snapshot]) => [resource, structuredClone(snapshot.state) as TerminalState])),
       terminalStatus: Object.fromEntries([...this.terminalStatus].filter(([resource]) => this.referencedTerminals.has(resource)).map(([resource, status]) => [resource, { ...status }])),
-      canSend: this.connected && !readOnly && !pending && !this.sending && !chat?.activeTurn && !chat?.draft?.text && !chat?.draft?.attachments?.length && !chat?.queuedMessages?.length, readOnly,
+      canSend: writableReady && !chat?.activeTurn && !chat?.draft?.text && !chat?.draft?.attachments?.length && !hasPendingQueue,
+      canSteer: writableReady && Boolean(chat?.activeTurn),
+      canQueue: writableReady && Boolean(chat?.activeTurn || hasPendingQueue),
+      readOnly,
       error: [this.error, this.cacheError].filter(Boolean).join(' ') || undefined, ...(pending ? { pendingTurn: { id: pending.id, state: pending.state as 'pending' | 'uncertain' } } : {}) }
   }
 
@@ -282,6 +364,25 @@ export class AgentHostConnection {
 
   private requestExtension(active: ActiveConnection, method: string, params: Record<string, unknown>): Promise<unknown> {
     return active.client.request(method as Parameters<AhpClient['request']>[0], params as never)
+  }
+
+  private async dispatchInteractiveChatAction(
+    active: ActiveConnection,
+    action: Parameters<AhpClient['dispatch']>[1],
+  ): Promise<void> {
+    if (this.isGateway && this.initialized?._meta?.taskcontinuumInteractiveActions === INTERACTIVE_ACTIONS_CAPABILITY.taskcontinuumInteractiveActions) {
+      const receipt = interactiveActionReceiptSchema.parse(
+        await abortable(
+          this.requestExtension(active, DISPATCH_ACTION_RPC_METHOD, { channel: this.target.chatId, action }),
+          AbortSignal.timeout(TURN_CONFIRMATION_TIMEOUT_MS),
+        ),
+      )
+      if (receipt.status === 'rejected') {
+        throw new AgentHostInteractiveActionRejectedError(receipt.reason)
+      }
+      return
+    }
+    active.client.dispatch(this.target.chatId, action)
   }
 
   historySnapshot(beforeTurnId?: string): ReturnType<AgentHostChatState['historySnapshot']> {
@@ -433,8 +534,12 @@ export class AgentHostConnection {
     if (!this.connected || !snapshot) throw new Error('This Agent Host channel is unavailable.')
     if (resource === this.target.sessionId) {
       const state = snapshot.state as SessionState
+      const config = projectChatSessionConfig(state.config)
+      const inputNeeded = scopedSessionInputNeeded(state, this.target.chatId)
       return { ...snapshot, state: { provider: state.provider, title: state.title, lifecycle: state.lifecycle, status: state.status,
         activeClients: [], chats: structuredClone(state.chats.filter((chat) => chat.resource === this.target.chatId)), defaultChat: this.target.chatId,
+        ...(config ? { config } : {}),
+        ...(inputNeeded.length ? { inputNeeded } : {}),
         ...(state.workingDirectories ? { workingDirectories: structuredClone(state.workingDirectories) } : {}) } }
     }
     return structuredClone(snapshot)
@@ -785,6 +890,18 @@ export class AgentHostConnection {
           const loading = this.historyLoading
           const previousCount = this.chat.completedTurns
           if (!this.chat.apply(envelope)) continue
+          if (envelope.action.type === 'chat/turnStarted') {
+            const startedAction = envelope.action as ChatTurnStartedAction
+            const consumedId = startedAction.queuedMessageId
+            if (consumedId && active.sentPendingIds?.delete(consumedId)) {
+              active.sentTurn = { id: startedAction.turnId, calls: new Set(), running: 0 }
+            }
+            const pendingRelay = consumedId ? active.remotePendingRelays?.get(consumedId) : undefined
+            if (consumedId && pendingRelay) {
+              active.remotePendingRelays?.delete(consumedId)
+              active.remoteTurn = { id: startedAction.turnId, relay: pendingRelay }
+            }
+          }
           if (isAgentHostTurnBoundary({ type: 'action', envelope })) {
             const activeTurn = this.chat.activeMessage?.id
             if (active.sentTurn && active.sentTurn.id !== activeTurn && this.chat.hasTurn(active.sentTurn.id)) active.sentTurn = undefined
@@ -907,12 +1024,16 @@ export class AgentHostConnection {
     }
   }
 
+  private effectiveProvider(): string | undefined {
+    return this.chat.provider ?? (this.snapshots.get(this.target.sessionId)?.state as SessionState | undefined)?.provider
+  }
+
   private async loadModels(active: NonNullable<typeof this.current>): Promise<ModelCatalog> {
     const { result, subscription } = await active.client.subscribe('ahp-root://')
     try {
       if (this.current !== active || result.snapshot?.resource !== 'ahp-root://') throw new Error('The model catalog is unavailable.')
       const root = z.object({ agents: z.array(z.object({ provider: z.string(), models: z.array(agentHostModelInfoSchema).max(1000) })).max(100) }).parse(result.snapshot.state)
-      const provider = (this.snapshots.get(this.target.sessionId)?.state as SessionState | undefined)?.provider
+      const provider = this.effectiveProvider()
       const agent = root.agents.find((item) => item.provider === provider)
       if (!agent) throw new Error('The original session provider has no model catalog.')
       return agent.models.filter((model) => model.provider === provider && model.policyState !== 'disabled').map(({ id, name, provider, configSchema }) => ({ id, name, provider, ...(configSchema ? { configSchema } : {}) }))
@@ -930,7 +1051,7 @@ export class AgentHostConnection {
   }
 
   private validateModel(model: ModelSelection, models: ModelCatalog): void {
-    const provider = (this.snapshots.get(this.target.sessionId)?.state as SessionState | undefined)?.provider
+    const provider = this.effectiveProvider()
     const selected = models.find((item) => item.id === model.id && item.provider === provider)
     if (!selected) throw new Error('The selected model is no longer available. Refresh the model list and choose another model.')
     if (Object.keys(model.config ?? {}).length && this.initialized?._meta?.taskcontinuumCanSend !== undefined && this.initialized._meta.taskcontinuumModelConfig !== true) throw new Error('Update Task Continuum on the owner device to configure remote models.')
@@ -942,7 +1063,7 @@ export class AgentHostConnection {
     if (!model) return undefined
     const catalog = this.modelCatalog
     if (catalog?.active === active && catalog.models && !catalog.pending && !catalog.failed) {
-      const provider = (this.snapshots.get(this.target.sessionId)?.state as SessionState | undefined)?.provider
+      const provider = this.effectiveProvider()
       const selected = catalog.models.find((item) => item.id === model.id && item.provider === provider)
       if (!selected) return undefined
       return sanitizeInheritedModelSelection(model, selected.configSchema ?? { type: 'object', properties: {} })
@@ -1149,6 +1270,285 @@ export class AgentHostConnection {
     const active = this.current
     if (!active || !this.connected || this.readOnly || this.chat.sendState.activeTurnId !== turnId) throw new Error('This exact turn is no longer running or control is not permitted.')
     active.client.dispatch(this.target.chatId, { type: 'chat/turnCancelled' as ChatTurnCancelledAction['type'], turnId, duration: 0 })
+  }
+
+  async setPendingMessage(
+    rawId: string,
+    rawKind: AgentHostPendingMessageKind,
+    text: string,
+    images: ChatImageAttachment[] | undefined,
+    authorize: () => Promise<void>,
+    actor?: { clientId: string; machineName: string; username?: string; displayName?: string },
+    model?: ModelSelection,
+    collaboration?: TaskContinuumCollaborationMeta,
+    remoteOrigin?: { relay?: RelayToolToCaller },
+  ): Promise<void> {
+    const id = agentHostPendingIdSchema.parse(rawId)
+    const kind = agentHostPendingKindSchema.parse(rawKind)
+    const content = chatContentSchema.parse({ text, ...(images?.length ? { images } : {}) })
+    const explicitModel = model === undefined ? undefined : agentHostModelSelectionSchema.parse(model)
+    const validatedCollaboration = collaboration === undefined ? undefined : taskContinuumCollaborationSendMetaSchema.parse(collaboration)
+    if (validatedCollaboration && validatedCollaboration.messageId !== id) {
+      throw new Error('Collaboration messageId must match the pending message ID.')
+    }
+    if (this.sending || this.reviewing) throw new Error('Another delivery or review is in progress for this chat.')
+    await this.load()
+    await this.open()
+    await authorize()
+    if (explicitModel) this.validateModel(explicitModel, await this.modelsForSend())
+    const active = this.current
+    if (!active || !this.connected || !this.chat.loaded || this.readOnly) {
+      throw new Error('The original Agent Host is offline or read-only.')
+    }
+    if (this.commands.some((item) => item.state === 'pending' || item.state === 'uncertain')) {
+      throw new Error('Resolve the uncertain delivery before queueing or steering this chat.')
+    }
+    const currentChat = this.chat.value!
+    if (kind === 'steering' && !currentChat.activeTurn) {
+      throw new Error('No turn is currently running to steer. Send or queue the message instead.')
+    }
+    const alreadyExists = (currentChat.queuedMessages ?? []).some((entry) => entry.id === id)
+      || currentChat.steeringMessage?.id === id
+    if (!alreadyExists && this.chat.sendState.pendingCount >= MAX_PENDING_CHAT_MESSAGES) {
+      throw new Error('Too many pending messages are queued in this chat.')
+    }
+    await authorize()
+    if (this.current !== active || !this.connected || this.readOnly) {
+      throw new Error('The connection changed before queueing the message. Nothing was sent.')
+    }
+    if (kind === 'steering' && !this.chat.sendState.activeTurnId) {
+      throw new Error('The running turn finished before steering could be sent. Send or queue the message instead.')
+    }
+    if (explicitModel) {
+      const catalog = this.modelCatalog
+      if (catalog?.active !== active || !catalog.models || catalog.pending || catalog.failed) {
+        throw new Error('The model catalog changed before queueing. Retry after loading models.')
+      }
+      this.validateModel(explicitModel, catalog.models)
+    }
+    const isGateway = this.isGateway
+    const selection = isGateway ? undefined : this.chat.selection
+    const selectedModel = explicitModel ?? (isGateway || validatedCollaboration ? undefined : this.inheritedModel(selection?.model, active))
+    const attachments: MessageEmbeddedResourceAttachment[] | undefined = content.images?.map((image) => ({
+      type: 'embeddedResource' as MessageEmbeddedResourceAttachment['type'],
+      label: image.name,
+      displayKind: 'image',
+      contentType: image.mimeType,
+      data: image.data,
+      _meta: { taskcontinuumImageId: image.id },
+    }))
+    const { relayedSourceTarget, ...collaborationMeta } = validatedCollaboration ?? {}
+    const messageMeta = actor || validatedCollaboration ? {
+      ...(actor ? { taskcontinuumActor: actor } : {}),
+      ...(validatedCollaboration ? { taskcontinuumCollaboration: collaborationMeta } : {}),
+      ...(relayedSourceTarget ? { [RELAYED_COLLABORATION_SOURCE_KEY]: relayedSourceTarget } : {}),
+    } : undefined
+    if (kind === 'queued') {
+      if (this.executeRelayedTool && toolRelayCapabilitySchema.safeParse(this.initialized?._meta?.taskcontinuumCollaboration).success) {
+        active.sentPendingIds ??= new Set()
+        if (active.sentPendingIds.size >= MAX_PENDING_CHAT_MESSAGES) active.sentPendingIds.delete(active.sentPendingIds.values().next().value!)
+        active.sentPendingIds.add(id)
+      }
+      if (remoteOrigin?.relay) {
+        active.remotePendingRelays ??= new Map()
+        if (active.remotePendingRelays.size >= MAX_PENDING_CHAT_MESSAGES) active.remotePendingRelays.delete(active.remotePendingRelays.keys().next().value!)
+        active.remotePendingRelays.set(id, remoteOrigin.relay)
+      }
+    } else {
+      active.sentPendingIds?.delete(id)
+      active.remotePendingRelays?.delete(id)
+    }
+    await this.dispatchInteractiveChatAction(active, {
+      type: 'chat/pendingMessageSet' as ChatPendingMessageSetAction['type'],
+      kind: kind as PendingMessageKind,
+      id,
+      message: {
+        text: content.text,
+        origin: { kind: MessageKind.User },
+        ...(attachments?.length ? { attachments } : {}),
+        ...(selection?.agent ? { agent: selection.agent } : {}),
+        ...(selectedModel ? { model: selectedModel } : {}),
+        ...(messageMeta ? { _meta: messageMeta } : {}),
+      },
+    })
+  }
+
+  async removePendingMessage(rawId: string, rawKind: AgentHostPendingMessageKind, authorize: () => Promise<void>): Promise<void> {
+    const id = agentHostPendingIdSchema.parse(rawId)
+    const kind = agentHostPendingKindSchema.parse(rawKind)
+    await this.open()
+    await authorize()
+    const active = this.current
+    if (!active || !this.connected || this.readOnly) {
+      throw new Error('The original Agent Host is offline or read-only.')
+    }
+    active.sentPendingIds?.delete(id)
+    active.remotePendingRelays?.delete(id)
+    await this.dispatchInteractiveChatAction(active, {
+      type: 'chat/pendingMessageRemoved' as ChatPendingMessageRemovedAction['type'],
+      kind: kind as PendingMessageKind,
+      id,
+    })
+  }
+
+  async confirmToolCall(rawRequest: AgentHostToolConfirmation, authorize: () => Promise<void>): Promise<void> {
+    const request = agentHostToolConfirmationSchema.parse(rawRequest)
+    await this.open()
+    await authorize()
+    const active = this.current
+    if (!active || !this.connected || !this.chat.loaded || this.readOnly) {
+      throw new Error('The original Agent Host is offline or read-only.')
+    }
+    if (this.chat.sendState.activeTurnId !== request.turnId) {
+      throw new Error('This tool call is no longer awaiting confirmation in the active turn.')
+    }
+    const partTool = this.chat.activeParts.find(
+      (part): part is Extract<typeof part, { kind: 'toolCall' }> =>
+        part.kind === 'toolCall' && part.toolCall.toolCallId === request.toolCallId,
+    )?.toolCall
+    const sessionState = this.snapshots.get(this.target.sessionId)?.state as SessionState | undefined
+    const sessionTool = scopedSessionInputNeeded(sessionState, this.target.chatId).find(
+      (entry): entry is Extract<SessionInputRequest, { kind: 'toolConfirmation' }> =>
+        entry.kind === 'toolConfirmation' && entry.turnId === request.turnId && entry.toolCall.toolCallId === request.toolCallId,
+    )?.toolCall
+    const toolCall = partTool ?? sessionTool
+    if (!toolCall || toolCall.contributor?.kind === 'client') {
+      throw new Error('This tool call is not eligible for user confirmation.')
+    }
+    await authorize()
+    if (this.current !== active || !this.connected || this.readOnly || this.chat.sendState.activeTurnId !== request.turnId) {
+      throw new Error('The connection or active turn changed before confirmation was sent.')
+    }
+    if (request.stage === 'parameter') {
+      if (toolCall.status !== 'pending-confirmation') {
+        throw new Error('This tool call is no longer awaiting parameter confirmation.')
+      }
+      if (request.selectedOptionId !== undefined) {
+        const option = toolCall.options?.find((candidate) => candidate.id === request.selectedOptionId)
+        if (!option || (option.kind === 'approve') !== request.approved) {
+          throw new Error('The selected confirmation option is not valid for this tool call.')
+        }
+      }
+      if (request.approved) {
+        if (request.editedToolInput !== undefined && toolCall.editable !== true) {
+          throw new Error('This tool call does not allow editing parameters.')
+        }
+        await this.dispatchInteractiveChatAction(active, {
+          type: 'chat/toolCallConfirmed' as ChatToolCallConfirmedAction['type'],
+          turnId: request.turnId,
+          toolCallId: request.toolCallId,
+          approved: true,
+          confirmed: 'user-action' as ToolCallConfirmationReason,
+          ...(request.selectedOptionId ? { selectedOptionId: request.selectedOptionId } : {}),
+          ...(request.editedToolInput !== undefined ? { editedToolInput: request.editedToolInput } : {}),
+        })
+      } else {
+        const reason = (request.reason ?? (request.selectedOptionId === 'skip' ? 'skipped' : 'denied')) as
+          | ToolCallCancellationReason.Denied
+          | ToolCallCancellationReason.Skipped
+        await this.dispatchInteractiveChatAction(active, {
+          type: 'chat/toolCallConfirmed' as ChatToolCallConfirmedAction['type'],
+          turnId: request.turnId,
+          toolCallId: request.toolCallId,
+          approved: false,
+          reason,
+          ...(request.selectedOptionId ? { selectedOptionId: request.selectedOptionId } : {}),
+          ...(request.reasonMessage ? { reasonMessage: request.reasonMessage } : {}),
+        })
+      }
+      return
+    }
+    if (toolCall.status !== 'pending-result-confirmation') {
+      throw new Error('This tool call is no longer awaiting result confirmation.')
+    }
+    await this.dispatchInteractiveChatAction(active, {
+      type: 'chat/toolCallResultConfirmed' as ChatToolCallResultConfirmedAction['type'],
+      turnId: request.turnId,
+      toolCallId: request.toolCallId,
+      approved: request.approved,
+    })
+  }
+
+  async completeInput(rawRequest: AgentHostInputCompletion, authorize: () => Promise<void>): Promise<void> {
+    const request = agentHostInputCompletionSchema.parse(rawRequest)
+    await this.open()
+    await authorize()
+    const active = this.current
+    if (!active || !this.connected || !this.chat.loaded || this.readOnly) {
+      throw new Error('The original Agent Host is offline or read-only.')
+    }
+    const partRequest = this.chat.activeParts.find(
+      (part): part is Extract<typeof part, { kind: 'inputRequest' }> =>
+        part.kind === 'inputRequest' && part.response === undefined && part.request.id === request.requestId,
+    )?.request
+    const sessionState = this.snapshots.get(this.target.sessionId)?.state as SessionState | undefined
+    const sessionRequest = scopedSessionInputNeeded(sessionState, this.target.chatId).find(
+      (entry): entry is Extract<SessionInputRequest, { kind: 'chatInput' }> =>
+        entry.kind === 'chatInput' && entry.request.id === request.requestId,
+    )?.request
+    const targetRequest: ChatInputRequest | undefined = partRequest ?? sessionRequest
+    if (!targetRequest) {
+      throw new Error('This input request is no longer awaiting a response.')
+    }
+    const questions = targetRequest.questions ?? []
+    const questionById = new Map(questions.map((question) => [question.id, question]))
+    for (const [questionId, answer] of Object.entries(request.answers ?? {})) {
+      const question = questionById.get(questionId)
+      if (!question) throw new Error(`Unknown input question: ${questionId}.`)
+      if (answer.state === 'skipped') continue
+      if (question.kind === 'text' && answer.value.kind !== 'text') throw new Error(`Question '${questionId}' requires a text answer.`)
+      if ((question.kind === 'number' || question.kind === 'integer') && (answer.value.kind !== 'number' || (question.kind === 'integer' && !Number.isInteger(answer.value.value)))) {
+        throw new Error(`Question '${questionId}' requires a valid ${question.kind} answer.`)
+      }
+      if (question.kind === 'boolean' && answer.value.kind !== 'boolean') throw new Error(`Question '${questionId}' requires a boolean answer.`)
+      if (question.kind === 'single-select' && answer.value.kind !== 'selected') throw new Error(`Question '${questionId}' requires a single selection.`)
+      if (question.kind === 'multi-select' && answer.value.kind !== 'selected-many') throw new Error(`Question '${questionId}' requires a multi-select answer.`)
+    }
+    if (request.response === 'accept') {
+      const merged = { ...(targetRequest.answers ?? {}), ...(request.answers ?? {}) }
+      for (const question of questions) {
+        if (!question.required) continue
+        const submitted = merged[question.id]
+        if (!submitted || submitted.state !== 'submitted') {
+          throw new Error(`Answer required question '${question.title || question.message}' before submitting.`)
+        }
+        if (question.kind === 'text' && submitted.value.kind === 'text' && question.min !== undefined && submitted.value.value.length < question.min) {
+          throw new Error(`Question '${question.title || question.message}' requires at least ${question.min} characters.`)
+        }
+      }
+    }
+    await authorize()
+    if (this.current !== active || !this.connected || this.readOnly) {
+      throw new Error('The connection changed before submitting the input response.')
+    }
+    await this.dispatchInteractiveChatAction(active, {
+      type: 'chat/inputCompleted' as ChatInputCompletedAction['type'],
+      requestId: request.requestId,
+      response: request.response as ChatInputResponseKind,
+      ...(request.answers && Object.keys(request.answers).length ? { answers: request.answers as ChatInputCompletedAction['answers'] } : {}),
+    })
+  }
+
+  async setChatConfig(rawConfig: Record<string, ChatConfigScalar>, authorize: () => Promise<void>): Promise<void> {
+    await this.open()
+    await authorize()
+    const active = this.current
+    if (!active || !this.connected || !this.chat.loaded || this.readOnly) {
+      throw new Error('The original Agent Host is offline or read-only.')
+    }
+    if (!this.initialized || compareProtocolVersions(this.initialized.protocolVersion, '1.1.0') < 0) {
+      throw new Error('Update the Agent Host to AHP 1.1.0 or newer to change per-chat configuration.')
+    }
+    const sessionState = this.snapshots.get(this.target.sessionId)?.state as SessionState | undefined
+    const validated = validateChatConfigPatch(sessionState?.config, this.chat.config, rawConfig)
+    await authorize()
+    if (this.current !== active || !this.connected || this.readOnly) {
+      throw new Error('The connection changed before updating per-chat configuration.')
+    }
+    await this.dispatchInteractiveChatAction(active, {
+      type: 'chat/configChanged' as ChatConfigChangedAction['type'],
+      config: validated,
+    })
   }
 
   async rename(title: string, authorize: () => Promise<void>): Promise<void> {

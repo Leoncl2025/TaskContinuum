@@ -472,11 +472,49 @@ a.chat-image-reference { color: var(--link); }
 .message-origin-link { padding: 2px 6px; margin-left: -6px; border-radius: var(--radius-sm); color: var(--link); }
 .message-origin-link:hover { background: var(--hover); text-decoration: underline; }
 .message-origin-label > span:last-child, .message-origin-link > span:last-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.ahp-pending-messages { max-width: 800px; margin: 8px auto 14px; padding-inline: 18px; display: grid; gap: 8px; }
+.ahp-pending-messages, .ahp-session-inputs { max-width: 800px; margin: 8px auto 14px; padding-inline: 18px; display: grid; gap: 8px; }
 .ahp-pending-item { padding: 10px 14px; border: 1px dashed var(--border); border-radius: var(--radius-md); background: var(--raised); font-size: 12px; }
+.ahp-pending-item[data-pending-kind="steering"] { border-color: var(--accent); border-style: solid; }
 .ahp-pending-item > header { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 10px; margin-bottom: 4px; font-size: 11px; }
 .ahp-pending-item > header > span:last-child { color: var(--muted); margin-left: auto; }
+.ahp-pending-actions { display: inline-flex; align-items: center; gap: 6px; margin-left: 6px; }
+.ahp-pending-actions .text-button { font-size: 11px; }
+.ahp-pending-edit { display: grid; gap: 6px; margin-top: 6px; }
+.ahp-pending-edit textarea { width: 100%; padding: 6px 8px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--input); color: var(--text); font-size: 12px; resize: vertical; }
 .ahp-pending-item > p { margin: 0; color: var(--muted); white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.5; }
+.ahp-chat-config-controls { display: inline-flex; align-items: center; gap: 4px; position: relative; min-width: 0; }
+.ahp-autopilot-toggle { display: inline-flex; align-items: center; gap: 4px; height: 26px; padding: 3px 8px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: transparent; color: var(--muted); font-size: 11px; cursor: pointer; }
+.ahp-autopilot-toggle:hover:not(:disabled) { background: var(--hover); color: var(--text); }
+.ahp-autopilot-toggle.is-active { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 16%, transparent); color: var(--text); }
+.ahp-autopilot-toggle:disabled { opacity: 0.55; cursor: default; }
+.ahp-chat-mode-select { display: inline-flex; align-items: center; min-width: 0; }
+.ahp-chat-mode-select select { height: 26px; padding: 3px 4px; border: 0; border-radius: var(--radius-sm); background: transparent; color: var(--muted); font-size: 11px; cursor: pointer; }
+.ahp-chat-mode-select select:hover:not(:disabled) { background: var(--hover); color: var(--text); }
+.ahp-chat-mode-select option { background: var(--input); color: var(--text); }
+.ahp-composer-live-actions { display: inline-flex; align-items: center; gap: 4px; margin-left: auto; }
+.ahp-steer-button, .ahp-queue-button { display: inline-flex; align-items: center; gap: 4px; height: 26px; padding: 3px 8px; border-radius: var(--radius-sm); font-size: 11px; cursor: pointer; }
+.ahp-steer-button { border: 1px solid var(--accent); background: color-mix(in srgb, var(--accent) 18%, transparent); color: var(--text); }
+.ahp-steer-button:hover:not(:disabled) { background: color-mix(in srgb, var(--accent) 28%, transparent); }
+.ahp-queue-button { border: 1px solid var(--border); background: var(--raised); color: var(--text); }
+.ahp-queue-button:hover:not(:disabled) { background: var(--hover); }
+.ahp-steer-button:disabled, .ahp-queue-button:disabled { opacity: 0.45; cursor: default; }
+.ahp-confirmation-card, .ahp-input-card { margin: 8px 0 8px 18px; padding: 10px 12px; border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--raised); display: grid; gap: 8px; font-size: 12px; }
+.ahp-input-card { margin-left: 0; }
+.ahp-confirmation-header { display: flex; align-items: center; gap: 6px; font-size: 12px; }
+.ahp-confirmation-message p { margin: 0; }
+.ahp-confirmation-risk { margin: 0; font-size: 11px; color: var(--muted); }
+.ahp-confirmation-input { max-height: 160px; overflow: auto; margin: 0; padding: 6px 8px; border-radius: var(--radius-sm); background: var(--editor-bg); font: 11px/1.45 Consolas, monospace; white-space: pre-wrap; overflow-wrap: anywhere; }
+.ahp-confirmation-editor { display: grid; gap: 4px; font-size: 11px; color: var(--muted); }
+.ahp-confirmation-editor textarea, .ahp-confirmation-editor input, .ahp-input-question input[type="text"], .ahp-input-question input[type="number"], .ahp-input-question select { width: 100%; padding: 5px 8px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--input); color: var(--text); font-size: 12px; }
+.ahp-confirmation-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+.ahp-confirm-btn { height: 26px; padding: 3px 10px; font-size: 11px; }
+.ahp-confirm-note-btn { font-size: 11px; margin-left: auto; }
+.ahp-input-url { margin: 0; font-size: 11px; color: var(--muted); overflow-wrap: anywhere; }
+.ahp-input-questions { display: grid; gap: 10px; }
+.ahp-input-question { display: grid; gap: 5px; }
+.ahp-input-question-header { display: grid; gap: 2px; font-size: 11px; }
+.ahp-input-options { display: grid; gap: 5px; }
+.ahp-input-choice { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; cursor: pointer; }
 .ahp-new-activity-bar { position: sticky; bottom: 8px; display: flex; justify-content: center; padding-block: 4px; pointer-events: none; }
 .ahp-new-activity-pill { pointer-events: auto; display: inline-flex; align-items: center; gap: 6px; padding: 5px 12px; border: 1px solid var(--border); border-radius: 999px; background: var(--panel); color: var(--text); font-size: 11px; box-shadow: 0 4px 14px var(--shadow); }
 .ahp-new-activity-pill:hover { background: var(--hover); }
