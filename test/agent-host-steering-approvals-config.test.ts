@@ -2083,5 +2083,54 @@ describe('AHP 1.1 steering, queueing, remote approvals/elicitations, and per-cha
       expect(done?.result).toMatchObject({ success: true, structuredContent: { result: { survived: true } } })
     })
     expect(relayCaller).toHaveBeenCalledTimes(3)
+
+    // Scenario 5 (Mixed-version against older v2 Gateway `16a3744` without `taskcontinuumPendingRelayTokens`):
+    // New client MUST omit `relayToken` when the Gateway only advertises `taskcontinuumInteractiveActions: 2`,
+    // so both `setPendingMessage` and `updatePendingMessage` succeed against `16a3744`'s strict schema!
+    const oldV2Relay = vi.fn(async () => ({ result: { oldV2Ok: true } }))
+    const newClientAgainstOldV2Gateway = new AgentHostConnection(
+      target,
+      join(root, 'old-v2-gw-client'),
+      async (signal) => {
+        const inner = await connectAgentHostWebSocket(
+          gatewayUrl,
+          { headers: { Host: `127.0.0.1:${port}`, Authorization: `Bearer ${token}` } },
+          signal,
+        )
+        return {
+          send(msg) {
+            const raw = typeof msg === 'string' ? msg : JSON.stringify(msg)
+            // Enforce `16a3744`'s strict RPC schema: reject if `relayToken` was ever sent!
+            if (raw.includes('"method":"taskcontinuum/dispatchAction"') && raw.includes('"relayToken"')) {
+              throw new Error('Legacy 16a3744 v2 Gateway strict schema rejects relayToken!')
+            }
+            // Also strip `taskcontinuumPendingRelayTokens` from clientInfo to test older v2 client -> new Gateway compatibility!
+            inner.send(msg)
+          },
+          close: () => inner.close(),
+          async recv() {
+            const frame = await inner.recv()
+            if (frame && frame.kind === 'text' && frame.text.includes('"taskcontinuumPendingRelayTokens"')) {
+              const parsed = JSON.parse(frame.text) as { result?: { _meta?: Record<string, unknown> } }
+              delete parsed.result?._meta?.taskcontinuumPendingRelayTokens
+              return { kind: 'text', text: JSON.stringify(parsed) }
+            }
+            return frame
+          },
+        }
+      },
+      false,
+      oldV2Relay,
+    )
+    cleanups.push(() => newClientAgainstOldV2Gateway.close())
+    await newClientAgainstOldV2Gateway.open()
+    expect(newClientAgainstOldV2Gateway.view.supportsInteractiveActions).toBe(true)
+    expect(newClientAgainstOldV2Gateway.view.canQueue).toBe(true)
+
+    const idOldV2 = randomUUID()
+    await newClientAgainstOldV2Gateway.setPendingMessage(idOldV2, 'queued', 'Queued on 16a3744 Gateway', undefined, async () => {}, caller)
+    await vi.waitFor(() => expect(newClientAgainstOldV2Gateway.view.chat?.queuedMessages?.map((m) => m.id)).toEqual([idOldV2]))
+    await newClientAgainstOldV2Gateway.updatePendingMessage(idOldV2, { expectedKind: 'queued', text: 'Edited on 16a3744 Gateway' }, async () => {})
+    await vi.waitFor(() => expect(newClientAgainstOldV2Gateway.view.chat?.queuedMessages?.[0]?.message.text).toBe('Edited on 16a3744 Gateway'))
   })
 })

@@ -6,6 +6,7 @@ export const TOOL_RELAY_METHOD = 'taskcontinuum/tools/invoke'
 export const PENDING_RELAY_RELEASED_METHOD = 'taskcontinuum/tools/pendingRelayReleased'
 export const TOOL_RELAY_CAPABILITY = { taskcontinuumToolRelay: 1 } as const
 export const toolRelayCapabilitySchema = z.object({ taskcontinuumToolRelay: z.literal(1) })
+export const pendingRelayTokenClientSchema = z.object({ taskcontinuumPendingRelayTokens: z.literal(1) })
 export const TOOL_RELAY_LIMITS = { timeoutMs: 30_000, executionMs: 25_000, responseBytes: 256 * 1024, perSocket: 4, global: 16 } as const
 
 export const pendingRelayReleasedSchema = z.object({

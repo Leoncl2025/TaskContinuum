@@ -37,6 +37,7 @@ import {
   AgentHostTurnNotDispatchedError,
   DISPATCH_ACTION_RPC_METHOD,
   INTERACTIVE_ACTIONS_CAPABILITY,
+  PENDING_RELAY_TOKEN_CAPABILITY,
   SUBMIT_TURN_METHOD,
   TURN_DELIVERY_CAPABILITY,
 } from './agentHostDelivery'
@@ -49,7 +50,8 @@ import type { SnapshotChunkRequest, SnapshotPrepareRequest, SnapshotTransferLimi
 import type { DesktopOperations } from './desktopOperations'
 import { DesktopOperationUnavailableError } from './desktopOperations'
 import {
-  PENDING_RELAY_RELEASED_METHOD, TOOL_RELAY_CAPABILITY, TOOL_RELAY_LIMITS, TOOL_RELAY_METHOD, toolRelayCapabilitySchema, toolRelayResponseSchema,
+  PENDING_RELAY_RELEASED_METHOD, TOOL_RELAY_CAPABILITY, TOOL_RELAY_LIMITS, TOOL_RELAY_METHOD,
+  pendingRelayTokenClientSchema, toolRelayCapabilitySchema, toolRelayResponseSchema,
 } from './taskContinuumToolRelay'
 import type { RelayToolToCaller, ToolRelayResult } from './taskContinuumToolRelay'
 import type { TaskContinuumAgentHostTools } from './taskContinuumAgentHostTools'
@@ -134,7 +136,11 @@ export function attachAgentHostGateway(server: Server, options: AgentHostGateway
   const checks = new Set<() => void>()
   const scheduler = new AgentHostGatewayScheduler()
   const snapshotStore = new AgentHostSnapshotStore(options.snapshotLimits)
-  const negotiatedClientVersions = new Map<string, AgentHostProtocolVersion>()
+  const negotiatedClientVersions = new Map<string, {
+    protocolVersion: AgentHostProtocolVersion
+    relaySupported: boolean
+    relayTokens: boolean
+  }>()
   let bufferedEventBytes = 0
   let bufferedResponseBytes = 0
   let terminalLeases = 0
@@ -248,6 +254,7 @@ export function attachAgentHostGateway(server: Server, options: AgentHostGateway
     let responseBytes = 0
     let closeReason: AgentHostDiagnosticDetails['reason']
     let detachTools: (() => void) | undefined
+    let clientSupportsRelayTokens = false
     let nextToolRequestId = 0
     let clientProtocolVersion: AgentHostProtocolVersion = negotiateGatewayProtocolVersion(
       connection.handshake.protocolVersion,
@@ -383,7 +390,7 @@ export function attachAgentHostGateway(server: Server, options: AgentHostGateway
                 channel: target.chatId,
                 id: release.id,
                 serverSeq: release.serverSeq,
-                ...(release.relayToken ? { relayToken: release.relayToken } : {}),
+                ...(clientSupportsRelayTokens && release.relayToken ? { relayToken: release.relayToken } : {}),
               },
             })
           }
@@ -619,20 +626,28 @@ export function attachAgentHostGateway(server: Server, options: AgentHostGateway
               if (request.method === 'initialize') {
                 const params = initializeSchema.parse(request.params)
                 clientProtocolVersion = negotiateGatewayProtocolVersion(connection.handshake.protocolVersion, params.protocolVersions)
+                relaySupported = toolRelayCapabilitySchema.safeParse(params.clientInfo).success
+                clientSupportsRelayTokens = pendingRelayTokenClientSchema.safeParse(params.clientInfo).success
                 const versionKey = `${initialAccess.actor.clientId}:${params.clientId}`
                 negotiatedClientVersions.delete(versionKey)
                 if (negotiatedClientVersions.size >= 512) {
                   negotiatedClientVersions.delete(negotiatedClientVersions.keys().next().value!)
                 }
-                negotiatedClientVersions.set(versionKey, clientProtocolVersion)
-                relaySupported = toolRelayCapabilitySchema.safeParse(params.clientInfo).success
+                negotiatedClientVersions.set(versionKey, {
+                  protocolVersion: clientProtocolVersion,
+                  relaySupported,
+                  relayTokens: clientSupportsRelayTokens,
+                })
                 resources = params.initialSubscriptions ?? []
               } else {
                 const params = reconnectSchema.parse(request.params)
                 const versionKey = `${initialAccess.actor.clientId}:${params.clientId}`
+                const remembered = negotiatedClientVersions.get(versionKey)
                 const upstream = connection.handshake.protocolVersion
-                clientProtocolVersion = negotiatedClientVersions.get(versionKey)
+                clientProtocolVersion = remembered?.protocolVersion
                   ?? (upstream.startsWith('1.') ? '1.0.0' : negotiateGatewayProtocolVersion(upstream, agentHostProtocolVersions))
+                relaySupported = remembered?.relaySupported ?? false
+                clientSupportsRelayTokens = remembered?.relayTokens ?? false
                 resources = params.subscriptions
               }
               if (resources.length > 2 || new Set(resources).size !== resources.length || resources.some((item) => item !== target.sessionId && item !== target.chatId)) throw new Error('Channel not authorized.')
@@ -656,7 +671,7 @@ export function attachAgentHostGateway(server: Server, options: AgentHostGateway
                 }
               }
               result = request.method === 'initialize'
-                ? { ...connection.handshake, protocolVersion: clientProtocolVersion, snapshots: ready.map((item) => item.snapshot), _meta: { ...TURN_DELIVERY_CAPABILITY, ...INTERACTIVE_ACTIONS_CAPABILITY, taskcontinuumCanSend: initialAccess.canSend, taskcontinuumModelSelection: true, taskcontinuumModelConfig: true, taskcontinuumStreamedSendValidation: true, taskcontinuumChunkedChatSnapshot: snapshotStore.capability, taskcontinuumPagedChatHistory: { version: 1 }, taskcontinuumChatSnapshotCache: { version: 1 }, taskcontinuumCollaboration: { version: 1, nativeSource: true, ...(detachTools ? TOOL_RELAY_CAPABILITY : {}) } } }
+                ? { ...connection.handshake, protocolVersion: clientProtocolVersion, snapshots: ready.map((item) => item.snapshot), _meta: { ...TURN_DELIVERY_CAPABILITY, ...INTERACTIVE_ACTIONS_CAPABILITY, ...PENDING_RELAY_TOKEN_CAPABILITY, taskcontinuumCanSend: initialAccess.canSend, taskcontinuumModelSelection: true, taskcontinuumModelConfig: true, taskcontinuumStreamedSendValidation: true, taskcontinuumChunkedChatSnapshot: snapshotStore.capability, taskcontinuumPagedChatHistory: { version: 1 }, taskcontinuumChatSnapshotCache: { version: 1 }, taskcontinuumCollaboration: { version: 1, nativeSource: true, ...(detachTools ? TOOL_RELAY_CAPABILITY : {}) } } }
                 : { type: 'snapshot', snapshots: ready.map((item) => item.snapshot) }
             } else if (request.method === 'ping') {
               z.object({ channel: z.literal('ahp-root://') }).strict().parse(request.params)

@@ -76,6 +76,7 @@ import {
   AgentHostTurnNotDispatchedError,
   DISPATCH_ACTION_RPC_METHOD,
   INTERACTIVE_ACTIONS_CAPABILITY,
+  PENDING_RELAY_TOKEN_CAPABILITY,
   interactiveActionReceiptSchema,
   SUBMIT_TURN_METHOD,
   TURN_DELIVERY_CAPABILITY,
@@ -215,6 +216,9 @@ export class AgentHostConnection {
   private get isGateway(): boolean { return !this.isNative && this.initialized?._meta?.taskcontinuumCanSend !== undefined }
   private get supportsInteractiveActions(): boolean {
     return !this.isGateway || this.initialized?._meta?.taskcontinuumInteractiveActions === INTERACTIVE_ACTIONS_CAPABILITY.taskcontinuumInteractiveActions
+  }
+  private get supportsPendingRelayTokens(): boolean {
+    return !this.isGateway || this.initialized?._meta?.taskcontinuumPendingRelayTokens === PENDING_RELAY_TOKEN_CAPABILITY.taskcontinuumPendingRelayTokens
   }
   get title(): string | undefined { return this.chat.title || (this.snapshots.get(this.target.sessionId)?.state as SessionState | undefined)?.title }
   get supportsNativeCollaborationSource(): boolean {
@@ -588,7 +592,7 @@ export class AgentHostConnection {
             channel: this.target.chatId,
             action,
             ...(options?.expectedTurnId ? { expectedTurnId: options.expectedTurnId } : {}),
-            ...(options?.relayToken ? { relayToken: options.relayToken } : {}),
+            ...(options?.relayToken && this.supportsPendingRelayTokens ? { relayToken: options.relayToken } : {}),
           }),
           AbortSignal.timeout(this.confirmationTimeoutMs),
         )
@@ -902,7 +906,7 @@ export class AgentHostConnection {
           client.setServerRequestHandler(handleTool as ServerRequestHandler)
         }
         client.connect()
-        const clientInfo = { name: 'TaskContinuum', version: '1', ...TOOL_RELAY_CAPABILITY }
+        const clientInfo = { name: 'TaskContinuum', version: '1', ...TOOL_RELAY_CAPABILITY, ...PENDING_RELAY_TOKEN_CAPABILITY }
         const initialized = await client.request('initialize', { channel: 'ahp-root://', clientId: active.clientId, protocolVersions: [...agentHostProtocolVersions],
           ...(this.executeRelayedTool ? { clientInfo } : {}) })
         this.initialized = { ...initialized, protocolVersion: requireAgentHostProtocolVersion(initialized.protocolVersion) }
@@ -1893,7 +1897,7 @@ export class AgentHostConnection {
               this.requestExtension(active, DISPATCH_ACTION_RPC_METHOD, {
                 version: 2,
                 channel: this.target.chatId,
-                ...(localRelayToken ? { relayToken: localRelayToken } : {}),
+                ...(localRelayToken && this.supportsPendingRelayTokens ? { relayToken: localRelayToken } : {}),
                 updatePending: {
                   id,
                   expectedKind: update.expectedKind,

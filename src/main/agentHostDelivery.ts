@@ -5,6 +5,7 @@ export const TURN_DELIVERY_CAPABILITY = { taskcontinuumTurnDelivery: 1 } as cons
 
 export const DISPATCH_ACTION_RPC_METHOD = 'taskcontinuum/dispatchAction'
 export const INTERACTIVE_ACTIONS_CAPABILITY = { taskcontinuumInteractiveActions: 2 } as const
+export const PENDING_RELAY_TOKEN_CAPABILITY = { taskcontinuumPendingRelayTokens: 1 } as const
 
 const rejectionMessages = {
   models: 'No turn was sent. The model or its configuration was rejected by the owner Host.',
