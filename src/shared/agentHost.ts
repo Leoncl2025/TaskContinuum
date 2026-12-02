@@ -20,6 +20,13 @@ export const agentHostProtocolDescription = `AHP ${agentHostProtocolVersions.joi
 
 export type AgentHostPendingMessageKind = 'steering' | 'queued'
 
+export interface AgentHostPendingMessageUpdate {
+  expectedKind: AgentHostPendingMessageKind
+  nextKind?: AgentHostPendingMessageKind
+  text?: string
+  expectedTurnId?: string
+}
+
 export type AgentHostToolConfirmation =
   | {
     stage: 'parameter'
@@ -103,6 +110,7 @@ export interface AgentHostView {
   canSend: boolean
   canSteer?: boolean
   canQueue?: boolean
+  supportsInteractiveActions?: boolean
   readOnly: boolean
   error?: string
   pendingTurn?: { id: string; state: 'pending' | 'uncertain' }
@@ -129,7 +137,8 @@ export interface AgentHostBridge {
   terminal(watchId: string, resource: string, leaseId: string, retry?: boolean): Promise<void>
   releaseTerminal(watchId: string, resource: string, leaseId: string): Promise<void>
   send(target: AgentHostTarget, id: string, text: string, images?: ChatImageAttachment[], model?: ModelSelection): Promise<void>
-  setPendingMessage?(target: AgentHostTarget, id: string, kind: AgentHostPendingMessageKind, text: string, images?: ChatImageAttachment[], model?: ModelSelection): Promise<void>
+  setPendingMessage?(target: AgentHostTarget, id: string, kind: AgentHostPendingMessageKind, text: string, images?: ChatImageAttachment[], model?: ModelSelection, expectedTurnId?: string): Promise<void>
+  updatePendingMessage?(target: AgentHostTarget, id: string, update: AgentHostPendingMessageUpdate): Promise<void>
   removePendingMessage?(target: AgentHostTarget, id: string, kind: AgentHostPendingMessageKind): Promise<void>
   confirmToolCall?(target: AgentHostTarget, request: AgentHostToolConfirmation): Promise<void>
   completeInput?(target: AgentHostTarget, request: AgentHostInputCompletion): Promise<void>

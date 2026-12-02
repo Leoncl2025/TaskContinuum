@@ -1,5 +1,5 @@
 import { chatReducer } from '@microsoft/agent-host-protocol'
-import type { ActionEnvelope, ChatAction, ChatState, ChatTurnsLoadedAction, Message, ResponsePart, Snapshot } from '@microsoft/agent-host-protocol'
+import type { ActionEnvelope, ChatAction, ChatState, ChatTurnsLoadedAction, Message, PendingMessage, ResponsePart, Snapshot } from '@microsoft/agent-host-protocol'
 import { sanitizeInheritedModelSelection } from '../shared/agentHostModelConfig'
 import { agentHostTerminalIdSchema } from './agentHostProtocol'
 
@@ -33,12 +33,20 @@ export class AgentHostChatState {
   get activeParts(): readonly ResponsePart[] {
     return this.state?.activeTurn?.responseParts ?? []
   }
+  get pendingCount(): number {
+    return (this.state?.queuedMessages?.length ?? 0)
+      + (this.state?.steeringMessage && !(this.state?.queuedMessages ?? []).some((item) => item.id === this.state?.steeringMessage?.id) ? 1 : 0)
+  }
+  findPendingMessage(id: string): PendingMessage | undefined {
+    const entry = (this.state?.queuedMessages ?? []).find((item) => item.id === id)
+      ?? (this.state?.steeringMessage?.id === id ? this.state.steeringMessage : undefined)
+    return entry ? structuredClone(entry) : undefined
+  }
   get sendState() {
     return {
       activeTurnId: this.state?.activeTurn?.id,
       hasDraft: Boolean(this.state?.draft?.text || this.state?.draft?.attachments?.length),
       hasQueuedMessages: Boolean(this.state?.queuedMessages?.length || this.state?.steeringMessage),
-      pendingCount: (this.state?.queuedMessages?.length ?? 0) + (this.state?.steeringMessage && !(this.state?.queuedMessages ?? []).some((item) => item.id === this.state?.steeringMessage?.id) ? 1 : 0),
       readOnly: this.state?.interactivity === 'read-only' || this.state?.interactivity === 'hidden',
     }
   }
@@ -151,6 +159,10 @@ export class AgentHostChatState {
     if (envelope.serverSeq <= this.sequence) return false
     if (!this.state) throw new Error('Agent Host chat needs a snapshot before incremental events.')
     if (!envelope.action.type.startsWith('chat/')) throw new Error('Agent Host returned a non-chat action for this chat.')
+    if (envelope.rejectionReason !== undefined) {
+      this.sequence = envelope.serverSeq
+      return false
+    }
     const history = this.state.turns
     this.state = chatReducer(this.state, structuredClone(envelope.action) as ChatAction)
     if (history !== this.state.turns) this.indexHistory()

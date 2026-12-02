@@ -11,9 +11,11 @@ import {
   agentHostModelSelectionSchema,
   agentHostPendingIdSchema,
   agentHostPendingKindSchema,
+  agentHostPendingUpdateSchema,
   agentHostTargetSchema,
   agentHostTerminalIdSchema,
   agentHostToolConfirmationSchema,
+  agentHostTurnIdRefSchema,
 } from './agentHostProtocol'
 import { logAgentHostDiagnostic } from './agentHostDiagnostics'
 import type { AgentHostManager } from './agentHostManager'
@@ -363,7 +365,7 @@ export function registerAgentHostBridge(
       return await connection.send(command.id, command.text, command.images, () => current(event, window, root, target), actor, selection)
     } finally { release() }
   })
-  handleDesktopOperation(ipcMain, 'agent-host:set-pending-message', async (event, value: unknown, idValue: unknown, kindValue: unknown, text: unknown, images: unknown, model: unknown) => {
+  handleDesktopOperation(ipcMain, 'agent-host:set-pending-message', async (event, value: unknown, idValue: unknown, kindValue: unknown, text: unknown, images: unknown, model: unknown, expectedTurnValue?: unknown) => {
     const window = requireWindow(event)
     const root = await currentRoot()
     const target = agentHostTargetSchema.parse(value)
@@ -371,10 +373,22 @@ export function registerAgentHostBridge(
     const kind = agentHostPendingKindSchema.parse(kindValue)
     const content = chatContentSchema.parse({ text, ...(images === undefined ? {} : { images }) })
     const selection = agentHostModelSelectionSchema.optional().parse(model)
+    const expectedTurnId = agentHostTurnIdRefSchema.optional().parse(expectedTurnValue)
     const { connection, release } = await acquire(event, window, root, target)
     try {
       const actor = await resolveActor(root)
-      await connection.setPendingMessage(id, kind, content.text, content.images, () => current(event, window, root, target), actor, selection)
+      await connection.setPendingMessage(id, kind, content.text, content.images, () => current(event, window, root, target), actor, selection, undefined, undefined, expectedTurnId)
+    } finally { release() }
+  })
+  handleDesktopOperation(ipcMain, 'agent-host:update-pending-message', async (event, value: unknown, idValue: unknown, updateValue: unknown) => {
+    const window = requireWindow(event)
+    const root = await currentRoot()
+    const target = agentHostTargetSchema.parse(value)
+    const id = agentHostPendingIdSchema.parse(idValue)
+    const update = agentHostPendingUpdateSchema.parse(updateValue)
+    const { connection, release } = await acquire(event, window, root, target)
+    try {
+      await connection.updatePendingMessage(id, update, () => current(event, window, root, target))
     } finally { release() }
   })
   handleDesktopOperation(ipcMain, 'agent-host:remove-pending-message', async (event, value: unknown, idValue: unknown, kindValue: unknown) => {

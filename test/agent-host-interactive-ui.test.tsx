@@ -92,6 +92,7 @@ function createInteractiveFixture() {
     onHistoryTransfer: vi.fn(() => () => {}),
     send: vi.fn(async () => {}),
     setPendingMessage: vi.fn(async () => {}),
+    updatePendingMessage: vi.fn(async () => {}),
     removePendingMessage: vi.fn(async () => {}),
     confirmToolCall: vi.fn(async () => {}),
     completeInput: vi.fn(async () => {}),
@@ -142,6 +143,7 @@ describe('AgentHostPanel steering, approvals, elicitations, and Autopilot UI', (
       'Skip docs for now',
       undefined,
       undefined,
+      'turn-active-1',
     )
     expect(composer).toHaveValue('')
 
@@ -152,6 +154,7 @@ describe('AgentHostPanel steering, approvals, elicitations, and Autopilot UI', (
       expect.any(String),
       'queued',
       'Run vitest after refactor',
+      undefined,
       undefined,
       undefined,
     )
@@ -184,7 +187,10 @@ describe('AgentHostPanel steering, approvals, elicitations, and Autopilot UI', (
     await user.clear(editBox)
     await user.type(editBox, 'Run vitest and eslint')
     await user.click(within(region).getByRole('button', { name: 'Save' }))
-    expect(setup.bridge.setPendingMessage).toHaveBeenLastCalledWith(setup.target, 'queue-1', 'queued', 'Run vitest and eslint')
+    expect(setup.bridge.updatePendingMessage).toHaveBeenLastCalledWith(setup.target, 'queue-1', {
+      expectedKind: 'queued',
+      text: 'Run vitest and eslint',
+    })
 
     await user.click(within(region).getByRole('button', { name: 'Remove steering message' }))
     expect(setup.bridge.removePendingMessage).toHaveBeenCalledExactlyOnceWith(setup.target, 'steer-1', 'steering')

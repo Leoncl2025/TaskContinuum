@@ -23,9 +23,9 @@ export const turnDeliveryReceiptSchema = z.discriminatedUnion('status', [
 const interactiveRejectionMessages = {
   models: 'The selected model or configuration was rejected by the owner Host.',
   authorization: 'Access to the owner chat changed before the action could be applied.',
-  validation: 'The chat action parameters were rejected before dispatch.',
+  validation: 'The chat action was rejected by the Host.',
   staleState: 'The chat state changed on the owner Host before this action arrived.',
-  unsupported: 'Update the owner Agent Host to use per-chat configuration.',
+  unsupported: 'Update Task Continuum or the Agent Host on the owner device to use this action.',
 } as const
 
 export type InteractiveRejectionReason = keyof typeof interactiveRejectionMessages

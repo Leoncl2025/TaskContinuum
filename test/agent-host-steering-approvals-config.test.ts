@@ -199,26 +199,96 @@ describe('AHP 1.1 steering, queueing, remote approvals/elicitations, and per-cha
     const dispatchedSteer = f.host.dispatches.at(-1) as { message: { _meta: { taskcontinuumActor: unknown } } }
     expect(dispatchedSteer.message._meta.taskcontinuumActor).toEqual(f.caller)
 
-    // Queue a follow-up, then edit it in place, then remove the steering message.
+    // Native Host explicit rejection must surface as an error and leave zero ghost items in state!
+    const rejectedQueueId = randomUUID()
+    f.host.rejectNextChatDispatch('Queue rejected by native policy')
+    await expect(
+      f.remoteConnection.setPendingMessage(rejectedQueueId, 'queued', 'Must not become ghost item', undefined, async () => {}, f.caller),
+    ).rejects.toThrow(/rejected/)
+    expect(f.remoteConnection.view.chat?.queuedMessages?.some((m) => m.id === rejectedQueueId)).toBe(false)
+    expect(f.ownerConnection.view.chat?.queuedMessages?.some((m) => m.id === rejectedQueueId)).toBe(false)
+
+    // Queue a follow-up WITH an explicit model & image attachment, then edit its text and toggle kind:
+    // attachments, explicit model, and actor metadata MUST be preserved!
     const queueId = randomUUID()
-    await f.remoteConnection.setPendingMessage(queueId, 'queued', 'Run targeted tests afterwards', undefined, async () => {}, f.caller)
+    const onePixelPng = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='
+    const imageId = randomUUID()
+    await f.remoteConnection.setPendingMessage(
+      queueId,
+      'queued',
+      'Run targeted tests afterwards',
+      [{ id: imageId, name: 'screenshot.png', mimeType: 'image/png', data: onePixelPng }],
+      async () => {},
+      f.caller,
+      { id: 'gpt-6', config: { thinkingLevel: 'max', contextSize: 872000 } },
+    )
     await vi.waitFor(() => expect(f.remoteConnection.view.chat?.queuedMessages).toHaveLength(2))
 
-    await f.remoteConnection.setPendingMessage(queueId, 'queued', 'Run targeted tests and lint afterwards', undefined, async () => {}, f.caller)
+    await f.remoteConnection.updatePendingMessage(
+      queueId,
+      { expectedKind: 'queued', text: 'Run targeted tests and lint afterwards' },
+      async () => {},
+    )
     await vi.waitFor(() => {
-      expect(f.remoteConnection.view.chat?.queuedMessages?.find((m) => m.id === queueId)?.message.text)
-        .toBe('Run targeted tests and lint afterwards')
+      const updated = f.remoteConnection.view.chat?.queuedMessages?.find((m) => m.id === queueId)
+      expect(updated?.message.text).toBe('Run targeted tests and lint afterwards')
+      expect(updated?.message.model).toEqual({ id: 'gpt-6', config: { thinkingLevel: 'max', contextSize: 872000 } })
+      expect(updated?.message.attachments).toHaveLength(1)
+      expect(updated?.message._meta).toMatchObject({ taskcontinuumActor: f.caller })
     })
 
+    // Toggle kind queued -> steering -> queued without losing attachments or model!
     await f.remoteConnection.removePendingMessage(steerId, 'steering', async () => {})
+    await vi.waitFor(() => expect(f.remoteConnection.view.chat?.steeringMessage).toBeUndefined())
+
+    await f.remoteConnection.updatePendingMessage(
+      queueId,
+      { expectedKind: 'queued', nextKind: 'steering', expectedTurnId: activeTurnId },
+      async () => {},
+    )
+    await vi.waitFor(() => {
+      const steered = f.remoteConnection.view.chat?.queuedMessages?.find((m) => m.id === queueId)
+      expect(steered?.kind).toBe('steering')
+      expect(steered?.message.attachments).toHaveLength(1)
+      expect(steered?.message.model?.id).toBe('gpt-6')
+    })
+
+    await f.remoteConnection.updatePendingMessage(
+      queueId,
+      { expectedKind: 'steering', nextKind: 'queued' },
+      async () => {},
+    )
     await vi.waitFor(() => {
       expect(f.remoteConnection.view.chat?.queuedMessages).toMatchObject([{ id: queueId, kind: 'queued' }])
-      expect(f.remoteConnection.view.chat?.steeringMessage).toBeUndefined()
     })
 
-    // Finish the active turn and remove the queued item, then verify steering when idle rejects cleanly WITHOUT closing the gateway WebSocket!
-    f.host.action({ type: 'chat/pendingMessageRemoved', kind: 'queued', id: queueId })
+    // Late edit race: while updatePendingMessage awaits authorize(), the item promotes to an active turn!
+    // Must reject with staleState and NEVER re-insert queueId into queuedMessages!
+    const editGate = Promise.withResolvers<void>()
+    const editEntered = Promise.withResolvers<void>()
+    const lateEdit = f.remoteConnection.updatePendingMessage(
+      queueId,
+      { expectedKind: 'queued', text: 'Stale late edit after promotion' },
+      async () => { editEntered.resolve(); await editGate.promise },
+    )
+    await editEntered.promise
+    const promotedTurnId = randomUUID()
     f.host.action({ type: 'chat/turnComplete', turnId: activeTurnId, duration: 20 })
+    f.host.action({
+      type: 'chat/turnStarted',
+      turnId: promotedTurnId,
+      queuedMessageId: queueId,
+      startedAt: '2026-12-02T11:01:00.000Z',
+      message: { text: 'Run targeted tests and lint afterwards', origin: { kind: MessageKind.User } },
+    })
+    await vi.waitFor(() => expect(f.remoteConnection.view.chat?.activeTurn?.id).toBe(promotedTurnId))
+    editGate.resolve()
+    await expect(lateEdit).rejects.toThrow(/changed/)
+    expect(f.remoteConnection.view.chat?.queuedMessages ?? []).toEqual([])
+    expect(f.ownerConnection.view.chat?.queuedMessages ?? []).toEqual([])
+
+    // Finish promotedTurnId, then verify steering when idle rejects cleanly WITHOUT closing the gateway WebSocket!
+    f.host.action({ type: 'chat/turnComplete', turnId: promotedTurnId, duration: 20 })
     await vi.waitFor(() => expect(f.remoteConnection.view.chat?.activeTurn).toBeUndefined())
 
     await expect(
@@ -263,16 +333,22 @@ describe('AHP 1.1 steering, queueing, remote approvals/elicitations, and per-cha
     await callerSideConnection.setPendingMessage(queuedId, 'queued', 'List sessions when my turn starts', undefined, async () => {}, f.caller)
     await vi.waitFor(() => expect(callerSideConnection.view.chat?.queuedMessages).toMatchObject([{ id: queuedId }]))
 
-    // Host finishes busy-initial and consumes queuedId into a new turn!
+    // Interleaved cancel + promotion: Host already dequeued queuedId into a new turn before the late removePendingMessage arrived!
+    // Tool relay for the promoted turn MUST still remain attached!
     const consumedTurnId = randomUUID()
-    f.host.action({ type: 'chat/turnComplete', turnId: 'busy-initial', duration: 10 })
-    f.host.action({
-      type: 'chat/turnStarted',
-      turnId: consumedTurnId,
-      queuedMessageId: queuedId,
-      startedAt: '2026-12-02T11:05:01.000Z',
-      message: { text: 'List sessions when my turn starts', origin: { kind: MessageKind.User }, _meta: { taskcontinuumActor: f.caller } },
+    const cancelRace = callerSideConnection.removePendingMessage(queuedId, 'queued', async () => {
+      if (f.host.snapshot(f.host.chatId).state && (f.host.snapshot(f.host.chatId).state as { activeTurn?: { id: string } }).activeTurn?.id === 'busy-initial') {
+        f.host.action({ type: 'chat/turnComplete', turnId: 'busy-initial', duration: 10 })
+        f.host.action({
+          type: 'chat/turnStarted',
+          turnId: consumedTurnId,
+          queuedMessageId: queuedId,
+          startedAt: '2026-12-02T11:05:01.000Z',
+          message: { text: 'List sessions when my turn starts', origin: { kind: MessageKind.User }, _meta: { taskcontinuumActor: f.caller } },
+        })
+      }
     })
+    await cancelRace
 
     const toolCallId = randomUUID()
     f.host.sessionAction({
@@ -490,9 +566,10 @@ describe('AHP 1.1 steering, queueing, remote approvals/elicitations, and per-cha
     await expect(f.remoteConnection.setChatConfig({ mode: 'interactive' }, async () => {})).rejects.toThrow()
   })
 
-  it('allows older AHP 1.0.0 clients to connect to a 1.1.0 gateway while filtering 1.1.0-only actions', async () => {
+  it('allows older AHP 1.0.0 clients to connect and reconnect to a 1.1.0 gateway while filtering 1.1.0-only actions, and disables interactive actions against legacy gateways', async () => {
     const f = await setupGatewayFixture('1.1.0')
     const abort = new AbortController()
+    const clientId = randomUUID()
     const legacyClient = new AhpClient(await connectAgentHostWebSocket(
       f.gatewayUrl,
       { headers: { Host: `127.0.0.1:${f.port}`, Authorization: `Bearer ${f.token}` } },
@@ -501,7 +578,7 @@ describe('AHP 1.1 steering, queueing, remote approvals/elicitations, and per-cha
     cleanups.push(async () => { abort.abort(); await legacyClient.shutdown() })
     legacyClient.connect()
     const init = await legacyClient.initialize({
-      clientId: randomUUID(),
+      clientId,
       protocolVersions: ['1.0.0', '0.9.0'],
       initialSubscriptions: [f.target.chatId],
     })
@@ -517,17 +594,77 @@ describe('AHP 1.1 steering, queueing, remote approvals/elicitations, and per-cha
 
     // Emit a 1.1.0-only action followed by a 1.0.0 action: only the 1.0.0 action reaches the 1.0.0 client!
     f.host.action({ type: 'chat/configChanged', config: { mode: 'autopilot' } })
+    const turn1 = randomUUID()
     f.host.action({
       type: 'chat/turnStarted',
-      turnId: randomUUID(),
+      turnId: turn1,
       startedAt: '2026-12-02T11:20:00.000Z',
       message: { text: 'Visible to 1.0 client', origin: { kind: MessageKind.User } },
     })
     await vi.waitFor(() => expect(seenActions).toContain('chat/turnStarted'))
     expect(seenActions).not.toContain('chat/configChanged')
+    f.host.action({ type: 'chat/turnComplete', turnId: turn1, duration: 5 })
+
+    // Reconnect the same 1.0.0 client on a brand-new WebSocket via `reconnect`: must STILL suppress 1.1.0-only actions!
+    await legacyClient.shutdown()
+    const reconnectedClient = new AhpClient(await connectAgentHostWebSocket(
+      f.gatewayUrl,
+      { headers: { Host: `127.0.0.1:${f.port}`, Authorization: `Bearer ${f.token}` } },
+      abort.signal,
+    ))
+    cleanups.push(() => reconnectedClient.shutdown())
+    reconnectedClient.connect()
+    const reconnectedActions: string[] = []
+    void (async () => {
+      for await (const ev of reconnectedClient.events()) {
+        if (ev.event.type === 'action') reconnectedActions.push(ev.event.params.action.type)
+      }
+    })()
+    await reconnectedClient.reconnect({
+      clientId,
+      lastSeenServerSeq: init.serverSeq,
+      subscriptions: [f.target.chatId],
+    })
+    f.host.action({ type: 'chat/configChanged', config: { mode: 'interactive' } })
+    f.host.action({
+      type: 'chat/turnStarted',
+      turnId: randomUUID(),
+      startedAt: '2026-12-02T11:21:00.000Z',
+      message: { text: 'After reconnect', origin: { kind: MessageKind.User } },
+    })
+    await vi.waitFor(() => expect(reconnectedActions).toContain('chat/turnStarted'))
+    expect(reconnectedActions).not.toContain('chat/configChanged')
+
+    // Reverse mixed-version check: new client against a legacy fe19922 gateway (taskcontinuumCanSend without taskcontinuumInteractiveActions)
+    // must report supportsInteractiveActions=false, canSteer=false, canQueue=false, and reject locally without 1008 disconnect!
+    const legacyGatewayHost = await startAgentHostFixture({ taskcontinuumCanSend: true }, '1.0.0')
+    cleanups.push(() => legacyGatewayHost.close())
+    const legacyGatewayConn = new AgentHostConnection(
+      { sessionId: legacyGatewayHost.sessionId, chatId: legacyGatewayHost.chatId, owner: f.target.owner },
+      join(f.root, 'legacy-gw-cache'),
+      (sig) => connectLocalAgentHost(legacyGatewayHost.endpoint, sig),
+      false,
+    )
+    cleanups.push(() => legacyGatewayConn.close())
+    await legacyGatewayConn.open()
+    legacyGatewayHost.action({
+      type: 'chat/turnStarted',
+      turnId: randomUUID(),
+      startedAt: '2026-12-02T11:22:00.000Z',
+      message: { text: 'Running on old gateway', origin: { kind: MessageKind.User } },
+    })
+    await vi.waitFor(() => expect(legacyGatewayConn.view.chat?.activeTurn).toBeDefined())
+    expect(legacyGatewayConn.view.supportsInteractiveActions).toBe(false)
+    expect(legacyGatewayConn.view.canSteer).toBe(false)
+    expect(legacyGatewayConn.view.canQueue).toBe(false)
+    await expect(
+      legacyGatewayConn.setPendingMessage(randomUUID(), 'queued', 'Should fail locally', undefined, async () => {}),
+    ).rejects.toThrow(/Update Task Continuum/)
+    expect(legacyGatewayHost.dispatches).toHaveLength(0)
+    expect(legacyGatewayConn.view.state).toBe('connected')
   })
 
-  it('supports delivery: "steer" in SessionCollaborationService when the target turn is active', async () => {
+  it('supports delivery: "steer" in SessionCollaborationService and rejects steering if a different turn started in between', async () => {
     const f = await setupGatewayFixture('1.1.0')
     await f.remoteConnection.open()
     const activeTurnId = randomUUID()
@@ -539,6 +676,7 @@ describe('AHP 1.1 steering, queueing, remote approvals/elicitations, and per-cha
     })
     await vi.waitFor(() => expect(f.remoteConnection.view.chat?.activeTurn?.id).toBe(activeTurnId))
 
+    let authorizeHook: (() => Promise<void>) | undefined
     const workspaceRoot = await tempDir('collab-steer-ws')
     const service = new SessionCollaborationService({
       directory: join(f.root, 'collab-data'),
@@ -547,7 +685,7 @@ describe('AHP 1.1 steering, queueing, remote approvals/elicitations, and per-cha
       agentHosts: {
         hasConsent: async () => true,
         local: { list: async () => ({ sessions: [], warnings: [] }) },
-        authorize: async () => {},
+        authorize: async () => { await authorizeHook?.() },
         connection: async () => f.remoteConnection,
       },
       readWorkspace: async () => ({ tasks: [{ id: 'T-0072', title: 'Steering task' }] }),
@@ -584,5 +722,39 @@ describe('AHP 1.1 steering, queueing, remote approvals/elicitations, and per-cha
         },
       ])
     })
+
+    // Turn A -> Turn B race during authorize: steering aimed at Turn A MUST fail rather than steering Turn B and recording Turn A!
+    let swapped = false
+    const secondTurnId = randomUUID()
+    authorizeHook = async () => {
+      if (!swapped && f.remoteConnection.view.chat?.activeTurn?.id === activeTurnId) {
+        swapped = true
+        // Let initial resolveTargetLink succeed, then swap active turn before dispatch re-check!
+      }
+    }
+    swapped = false
+    let authCalls = 0
+    authorizeHook = async () => {
+      authCalls++
+      if (authCalls === 3) {
+        f.host.action({ type: 'chat/turnComplete', turnId: activeTurnId, duration: 15 })
+        f.host.action({
+          type: 'chat/turnStarted',
+          turnId: secondTurnId,
+          startedAt: '2026-12-02T11:26:00.000Z',
+          message: { text: 'Completely unrelated Turn B', origin: { kind: MessageKind.User } },
+        })
+        await vi.waitFor(() => expect(f.remoteConnection.view.chat?.activeTurn?.id).toBe(secondTurnId))
+      }
+    }
+    const staleSteerId = randomUUID()
+    const staleReceipt = await service.forWorkspace(workspaceRoot).sendMessage({
+      targetRef,
+      messageId: staleSteerId,
+      text: 'Do not steer Turn B!',
+      delivery: 'steer',
+    })
+    expect(staleReceipt.state).toBe('failed')
+    expect(f.remoteConnection.view.chat?.queuedMessages?.some((m) => m.id === staleSteerId)).toBe(false)
   })
 })

@@ -46,6 +46,7 @@ export async function startAgentHostFixture(initializeMeta?: Record<string, unkn
   const methods: string[] = []
   const initializations: string[][] = []
   let loseNextSend = false
+  let nextChatRejection: string | undefined
   let stallRoot = false
   let modelQueries = 0
   let failModels = false
@@ -84,9 +85,17 @@ export async function startAgentHostFixture(initializeMeta?: Record<string, unkn
     const envelope = { channel: resource, serverSeq: ++sequence, origin: undefined, action } as ActionEnvelope
     for (const [socket, subscribed] of subscriptions) if (subscribed.has(resource) && socket.readyState === socket.OPEN) socket.send(JSON.stringify({ jsonrpc: '2.0', method: 'action', params: envelope }))
   }
-  function action(value: Record<string, unknown>) {
-    const envelope = { channel: chatId, serverSeq: ++sequence, origin: undefined, action: value } as unknown as ActionEnvelope
-    chat = chatReducer(chat, envelope.action as Parameters<typeof chatReducer>[1])
+  function action(value: Record<string, unknown>, origin?: ActionEnvelope['origin'], rejectionReason?: string) {
+    const envelope = {
+      channel: chatId,
+      serverSeq: ++sequence,
+      origin,
+      ...(rejectionReason !== undefined ? { rejectionReason } : {}),
+      action: value,
+    } as unknown as ActionEnvelope
+    if (rejectionReason === undefined) {
+      chat = chatReducer(chat, envelope.action as Parameters<typeof chatReducer>[1])
+    }
     for (const [socket, subscribed] of subscriptions) if (subscribed.has(chatId) && socket.readyState === socket.OPEN) socket.send(JSON.stringify({ jsonrpc: '2.0', method: 'action', params: envelope }))
   }
   function sessionAction(value: Record<string, unknown>, origin?: ActionEnvelope['origin']) {
@@ -150,24 +159,33 @@ export async function startAgentHostFixture(initializeMeta?: Record<string, unkn
         const { channel, clientSeq, action: dispatched } = message.params
         dispatchChannels.push({ channel, type: dispatched.type })
         if (loseNextSend) { loseNextSend = false; socket.terminate(); return }
+        const dispatchOrigin = { clientId: identities.get(socket)!, clientSeq }
+        const rejection = channel === chatId ? nextChatRejection : undefined
+        if (channel === chatId) nextChatRejection = undefined
         if (channel === sessionId && (dispatched.type === 'session/activeClientSet' || dispatched.type === 'session/activeClientRemoved')) {
-          sessionAction(dispatched, { clientId: identities.get(socket)!, clientSeq })
+          sessionAction(dispatched, dispatchOrigin)
         } else if (dispatched.type === 'chat/toolCallComplete') {
-          if (channel === chatId) action(dispatched)
-          const pending = session.inputNeeded?.find((request) => request.kind === 'toolClientExecution'
-            && request.chat === channel && request.toolCall.toolCallId === dispatched.toolCallId)
-          if (pending) sessionAction({ type: 'session/inputNeededRemoved', id: pending.id })
+          if (channel === chatId) action(dispatched, dispatchOrigin, rejection)
+          if (rejection === undefined) {
+            const pending = session.inputNeeded?.find((request) => request.kind === 'toolClientExecution'
+              && request.chat === channel && request.toolCall.toolCallId === dispatched.toolCallId)
+            if (pending) sessionAction({ type: 'session/inputNeededRemoved', id: pending.id })
+          }
         } else if (dispatched.type === 'chat/toolCallConfirmed' || dispatched.type === 'chat/toolCallResultConfirmed') {
-          if (channel === chatId) action(dispatched)
-          const pending = session.inputNeeded?.find((request) => request.kind === 'toolConfirmation'
-            && request.chat === channel && request.turnId === dispatched.turnId && request.toolCall.toolCallId === dispatched.toolCallId)
-          if (pending) sessionAction({ type: 'session/inputNeededRemoved', id: pending.id })
+          if (channel === chatId) action(dispatched, dispatchOrigin, rejection)
+          if (rejection === undefined) {
+            const pending = session.inputNeeded?.find((request) => request.kind === 'toolConfirmation'
+              && request.chat === channel && request.turnId === dispatched.turnId && request.toolCall.toolCallId === dispatched.toolCallId)
+            if (pending) sessionAction({ type: 'session/inputNeededRemoved', id: pending.id })
+          }
         } else if (dispatched.type === 'chat/inputCompleted') {
-          if (channel === chatId) action(dispatched)
-          const pending = session.inputNeeded?.find((request) => request.kind === 'chatInput'
-            && request.chat === channel && request.request.id === dispatched.requestId)
-          if (pending) sessionAction({ type: 'session/inputNeededRemoved', id: pending.id })
-        } else action(dispatched)
+          if (channel === chatId) action(dispatched, dispatchOrigin, rejection)
+          if (rejection === undefined) {
+            const pending = session.inputNeeded?.find((request) => request.kind === 'chatInput'
+              && request.chat === channel && request.request.id === dispatched.requestId)
+            if (pending) sessionAction({ type: 'session/inputNeededRemoved', id: pending.id })
+          }
+        } else action(dispatched, dispatchOrigin, rejection)
       }
       const delayed = message.method === 'subscribe' ? terminalDelays.get(message.params.channel) : undefined
       if (delayed) {
@@ -229,5 +247,8 @@ export async function startAgentHostFixture(initializeMeta?: Record<string, unkn
       terminals.set(resource, { ...state, claim: { kind: 'session', session: sessionId, chat: 'ahp-chat:/private-other' } } as TerminalState)
     },
     terminalSubscriptions: (resource: string) => terminalSubscriptions.get(resource) ?? 0,
-    drop: () => { for (const socket of sockets.clients) socket.terminate() }, loseNextSend: () => { loseNextSend = true }, stallRoot: () => { stallRoot = true }, draft: (text: string, selection: Pick<Message, 'model' | 'agent'> = {}) => { chat = { ...chat, draft: { ...selection, text, origin: { kind: MessageKind.User } } } }, close: async () => { for (const socket of sockets.clients) socket.terminate(); sockets.close(); await new Promise<void>((resolve) => server.close(() => resolve())) } }
+    drop: () => { for (const socket of sockets.clients) socket.terminate() },
+    loseNextSend: () => { loseNextSend = true },
+    rejectNextChatDispatch: (reason = 'Rejected by native Host') => { nextChatRejection = reason },
+    stallRoot: () => { stallRoot = true }, draft: (text: string, selection: Pick<Message, 'model' | 'agent'> = {}) => { chat = { ...chat, draft: { ...selection, text, origin: { kind: MessageKind.User } } } }, close: async () => { for (const socket of sockets.clients) socket.terminate(); sockets.close(); await new Promise<void>((resolve) => server.close(() => resolve())) } }
 }

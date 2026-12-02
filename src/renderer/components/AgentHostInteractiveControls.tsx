@@ -15,6 +15,7 @@ import type {
 import type {
   AgentHostInputCompletion,
   AgentHostPendingMessageKind,
+  AgentHostPendingMessageUpdate,
   AgentHostTarget,
   AgentHostToolConfirmation,
 } from '../../shared/agentHost'
@@ -737,6 +738,7 @@ export function InputRequestCard({
 function PendingMessageItemCard({
   item,
   kind,
+  activeTurnId,
   currentTarget,
   aliases,
   linkedSessions,
@@ -748,13 +750,14 @@ function PendingMessageItemCard({
 }: {
   item: PendingMessage
   kind: AgentHostPendingMessageKind
+  activeTurnId?: string
   currentTarget: AgentHostTarget
   aliases: Readonly<Record<string, string>>
   linkedSessions?: readonly LinkedSessionReference[]
   canManage: boolean
   canSteer: boolean
   busy: boolean
-  onUpdate?(id: string, kind: AgentHostPendingMessageKind, text: string): Promise<void>
+  onUpdate?(id: string, update: AgentHostPendingMessageUpdate): Promise<void>
   onRemove?(id: string, kind: AgentHostPendingMessageKind): Promise<void>
 }) {
   const [editing, setEditing] = useState(false)
@@ -768,7 +771,11 @@ function PendingMessageItemCard({
     if (!trimmed || !onUpdate || disabled) return
     setOperating(true)
     try {
-      await onUpdate(item.id, kind, trimmed)
+      await onUpdate(item.id, {
+        expectedKind: kind,
+        text: trimmed,
+        ...(kind === 'steering' && activeTurnId ? { expectedTurnId: activeTurnId } : {}),
+      })
       setEditing(false)
     } finally {
       setOperating(false)
@@ -778,10 +785,14 @@ function PendingMessageItemCard({
   async function toggleKind(): Promise<void> {
     if (!onUpdate || disabled) return
     const nextKind: AgentHostPendingMessageKind = kind === 'steering' ? 'queued' : 'steering'
-    if (nextKind === 'steering' && !canSteer) return
+    if (nextKind === 'steering' && (!canSteer || !activeTurnId)) return
     setOperating(true)
     try {
-      await onUpdate(item.id, nextKind, item.message.text)
+      await onUpdate(item.id, {
+        expectedKind: kind,
+        nextKind,
+        ...(nextKind === 'steering' && activeTurnId ? { expectedTurnId: activeTurnId } : {}),
+      })
     } finally {
       setOperating(false)
     }
@@ -880,11 +891,12 @@ export function PendingMessagesSection({
   canManage: boolean
   canSteer: boolean
   busy: boolean
-  onUpdate?(id: string, kind: AgentHostPendingMessageKind, text: string): Promise<void>
+  onUpdate?(id: string, update: AgentHostPendingMessageUpdate): Promise<void>
   onRemove?(id: string, kind: AgentHostPendingMessageKind): Promise<void>
 }) {
   const { steering, queued } = partitionPendingMessages(chat)
   if (!steering.length && !queued.length) return null
+  const activeTurnId = chat?.activeTurn?.id
   return (
     <section className="ahp-pending-messages" aria-label="Pending session messages">
       {steering.map((item) => (
@@ -892,6 +904,7 @@ export function PendingMessagesSection({
           key={`steer:${item.id}`}
           item={item}
           kind="steering"
+          activeTurnId={activeTurnId}
           currentTarget={currentTarget}
           aliases={aliases}
           linkedSessions={linkedSessions}
@@ -907,6 +920,7 @@ export function PendingMessagesSection({
           key={`queue:${item.id}`}
           item={item}
           kind="queued"
+          activeTurnId={activeTurnId}
           currentTarget={currentTarget}
           aliases={aliases}
           linkedSessions={linkedSessions}

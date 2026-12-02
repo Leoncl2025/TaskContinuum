@@ -18,8 +18,10 @@ import {
   agentHostModelSelectionSchema,
   agentHostPendingIdSchema,
   agentHostPendingKindSchema,
+  agentHostPendingUpdateSchema,
   agentHostTargetSchema,
   agentHostTerminalIdSchema,
+  agentHostTurnIdRefSchema,
   chatInputAnswerSchema,
   negotiateGatewayProtocolVersion,
 } from './agentHostProtocol'
@@ -31,6 +33,7 @@ import { AgentHostGatewayScheduler, GATEWAY_LIMITS } from './agentHostGatewaySch
 import { abortable } from './shared/abortable'
 import { AGENT_HOST_LIMIT_HEADER, AGENT_HOST_LIMIT_RPC_CODE, AGENT_HOST_LIMITS, AgentHostSizeLimitError, agentHostSizeLimit } from './agentHostLimits'
 import {
+  AgentHostInteractiveActionRejectedError,
   AgentHostTurnNotDispatchedError,
   DISPATCH_ACTION_RPC_METHOD,
   INTERACTIVE_ACTIONS_CAPABILITY,
@@ -71,6 +74,23 @@ const subscribeSchema = z.object({ channel: z.string().max(512), delivery: z.unk
 const initializeSchema = z.object({ channel: z.literal('ahp-root://'), clientId: z.string().min(1).max(128), protocolVersions: z.array(agentHostAdvertisedVersionSchema).min(1).max(10), initialSubscriptions: z.array(z.string().max(512)).max(18).optional(), locale: z.string().max(100).optional(), clientInfo: z.unknown().optional() }).strict()
 const reconnectSchema = z.object({ channel: z.literal('ahp-root://'), clientId: z.string().min(1).max(128), lastSeenServerSeq: z.number().int().nonnegative(), subscriptions: z.array(z.string().max(512)).max(18) }).strict()
 const submitTurnSchema = z.object({ channel: z.string().max(512), action: z.record(z.string(), z.unknown()) }).strict()
+const interactiveActionRpcSchema = z.union([
+  z.object({
+    channel: z.string().max(512),
+    action: z.record(z.string(), z.unknown()),
+    expectedTurnId: agentHostTurnIdRefSchema.optional(),
+  }).strict(),
+  z.object({
+    channel: z.string().max(512),
+    updatePending: z.object({
+      id: agentHostPendingIdSchema,
+      expectedKind: agentHostPendingKindSchema,
+      nextKind: agentHostPendingKindSchema.optional(),
+      text: z.string().trim().min(1).max(MAX_CHAT_TEXT_LENGTH).refine((text) => !text.includes('\0'), 'Invalid message.').optional(),
+      expectedTurnId: agentHostTurnIdRefSchema.optional(),
+    }).strict(),
+  }).strict(),
+])
 const dispatchSchema = submitTurnSchema.extend({ clientSeq: z.number().int().nonnegative() })
 const gatewayMessageSchema = z.object({
   text: z.string().max(MAX_CHAT_TEXT_LENGTH),
@@ -109,6 +129,7 @@ export function attachAgentHostGateway(server: Server, options: AgentHostGateway
   const checks = new Set<() => void>()
   const scheduler = new AgentHostGatewayScheduler()
   const snapshotStore = new AgentHostSnapshotStore(options.snapshotLimits)
+  const negotiatedClientVersions = new Map<string, AgentHostProtocolVersion>()
   let bufferedEventBytes = 0
   let bufferedResponseBytes = 0
   let terminalLeases = 0
@@ -378,7 +399,7 @@ export function attachAgentHostGateway(server: Server, options: AgentHostGateway
       const forwarded = event.envelope.channel === target.sessionId
         ? projectSessionEnvelope(event.envelope)
         : event.envelope
-      if (!forwarded || !isActionKnownToVersion(forwarded.action, clientProtocolVersion)) return
+      if (!forwarded || forwarded.rejectionReason !== undefined || !isActionKnownToVersion(forwarded.action, clientProtocolVersion)) return
       const resource = forwarded.channel
       if (pagedSubscriptions.has(resource) && forwarded.action.type === 'chat/turnsLoaded') return
       const pending = pendingSubscriptions.get(resource)
@@ -552,9 +573,22 @@ export function attachAgentHostGateway(server: Server, options: AgentHostGateway
               if (request.method === 'initialize') {
                 const params = initializeSchema.parse(request.params)
                 clientProtocolVersion = negotiateGatewayProtocolVersion(connection.handshake.protocolVersion, params.protocolVersions)
+                const versionKey = `${initialAccess.actor.clientId}:${params.clientId}`
+                negotiatedClientVersions.delete(versionKey)
+                if (negotiatedClientVersions.size >= 512) {
+                  negotiatedClientVersions.delete(negotiatedClientVersions.keys().next().value!)
+                }
+                negotiatedClientVersions.set(versionKey, clientProtocolVersion)
                 relaySupported = toolRelayCapabilitySchema.safeParse(params.clientInfo).success
                 resources = params.initialSubscriptions ?? []
-              } else resources = reconnectSchema.parse(request.params).subscriptions
+              } else {
+                const params = reconnectSchema.parse(request.params)
+                const versionKey = `${initialAccess.actor.clientId}:${params.clientId}`
+                const upstream = connection.handshake.protocolVersion
+                clientProtocolVersion = negotiatedClientVersions.get(versionKey)
+                  ?? (upstream.startsWith('1.') ? '1.0.0' : negotiateGatewayProtocolVersion(upstream, agentHostProtocolVersions))
+                resources = params.subscriptions
+              }
               if (resources.length > 2 || new Set(resources).size !== resources.length || resources.some((item) => item !== target.sessionId && item !== target.chatId)) throw new Error('Channel not authorized.')
               for (const item of resources) {
                 const snapshot = connection.snapshot(item)
@@ -704,154 +738,290 @@ export function attachAgentHostGateway(server: Server, options: AgentHostGateway
                 step = 'authorization'
                 const access = await requestAuthorization(true)
                 step = 'validation'
-                const params = (acknowledgeDelivery || interactiveRpc ? submitTurnSchema : dispatchSchema).parse(request.params)
-                if (acknowledgeDelivery && (id === undefined || params.action.type !== 'chat/turnStarted')) {
-                  throw new Error('Turn submission requires a request ID and a turn-start action.')
-                }
-                if (interactiveRpc && params.action.type === 'chat/turnStarted') {
-                  throw new Error('Turn starts must use the dedicated turn submission method.')
-                }
-                if (params.channel === target.sessionId && params.action.type === 'session/titleChanged') {
-                  const action = z.object({ type: z.literal('session/titleChanged'), title: z.string().trim().min(1).max(200) }).strict().parse(params.action)
-                  step = 'native'
-                  await connection.rename(action.title, async () => { await requestAuthorization(true) })
-                } else {
-                  if (params.channel !== target.chatId) throw new Error('Only the selected chat can receive input.')
-                  if (params.action.type === 'chat/turnStarted') {
-                    const action = z.object({ type: z.literal('chat/turnStarted'), turnId: z.uuid(), startedAt: z.iso.datetime(), message: gatewayMessageSchema }).strict().parse(params.action)
-                    const { images, model, effectiveActor, collaboration } = parseMessageEnvelope(action.message, action.turnId, access)
-                    const command = chatSubmissionSchema.parse({ id: action.turnId, text: action.message.text, ...(images?.length ? { images } : {}) })
+                if (interactiveRpc) {
+                  const rpcParams = interactiveActionRpcSchema.parse(request.params)
+                  if (rpcParams.channel !== target.chatId) {
+                    throw new Error('Only the selected chat can receive interactive actions.')
+                  }
+                  if ('updatePending' in rpcParams) {
+                    const { id: pendingId, ...restUpdate } = rpcParams.updatePending
+                    const parsedUpdate = agentHostPendingUpdateSchema.parse(restUpdate)
                     step = 'native'
-                    enteredNativeSend = true
-                    await connection.send(command.id, command.text, command.images, () => authorizeCollaboration(collaboration), effectiveActor, model, collaboration, { relay: detachTools ? relayTool : undefined, acknowledgeDelivery })
-                    if (acknowledgeDelivery) result = { status: 'confirmed', turnId: command.id }
-                  } else if (params.action.type === 'chat/turnCancelled') {
-                    const action = z.object({ type: z.literal('chat/turnCancelled'), turnId: z.string().min(1).max(200), duration: z.number().nonnegative() }).strict().parse(params.action)
-                    step = 'native'
-                    await connection.cancel(action.turnId, async () => { await requestAuthorization(true) })
-                  } else if (params.action.type === 'chat/pendingMessageSet') {
-                    const action = z.object({
-                      type: z.literal('chat/pendingMessageSet'),
-                      kind: agentHostPendingKindSchema,
-                      id: agentHostPendingIdSchema,
-                      message: gatewayMessageSchema,
-                    }).strict().parse(params.action)
-                    const { images, model, effectiveActor, collaboration } = parseMessageEnvelope(action.message, action.id, access)
-                    const content = chatContentSchema.parse({ text: action.message.text, ...(images?.length ? { images } : {}) })
-                    step = 'native'
-                    await connection.setPendingMessage(
-                      action.id,
-                      action.kind,
-                      content.text,
-                      content.images,
-                      () => authorizeCollaboration(collaboration),
-                      effectiveActor,
-                      model,
-                      collaboration,
+                    await connection.updatePendingMessage(
+                      pendingId,
+                      parsedUpdate,
+                      async () => { await requestAuthorization(true) },
                       { relay: detachTools ? relayTool : undefined },
                     )
-                  } else if (params.action.type === 'chat/pendingMessageRemoved') {
-                    const action = z.object({
-                      type: z.literal('chat/pendingMessageRemoved'),
-                      kind: agentHostPendingKindSchema,
-                      id: agentHostPendingIdSchema,
-                    }).strict().parse(params.action)
-                    step = 'native'
-                    await connection.removePendingMessage(action.id, action.kind, async () => { await requestAuthorization(true) })
-                  } else if (params.action.type === 'chat/toolCallConfirmed') {
-                    const action = z.union([
-                      z.object({
-                        type: z.literal('chat/toolCallConfirmed'),
+                    result = { status: 'accepted' }
+                  } else {
+                    if (rpcParams.action.type === 'chat/turnStarted') {
+                      throw new Error('Turn starts must use the dedicated turn submission method.')
+                    }
+                    if (rpcParams.action.type === 'chat/pendingMessageSet') {
+                      const action = z.object({
+                        type: z.literal('chat/pendingMessageSet'),
+                        kind: agentHostPendingKindSchema,
+                        id: agentHostPendingIdSchema,
+                        message: gatewayMessageSchema,
+                      }).strict().parse(rpcParams.action)
+                      const { images, model, effectiveActor, collaboration } = parseMessageEnvelope(action.message, action.id, access)
+                      const content = chatContentSchema.parse({ text: action.message.text, ...(images?.length ? { images } : {}) })
+                      step = 'native'
+                      await connection.setPendingMessage(
+                        action.id,
+                        action.kind,
+                        content.text,
+                        content.images,
+                        () => authorizeCollaboration(collaboration),
+                        effectiveActor,
+                        model,
+                        collaboration,
+                        { relay: detachTools ? relayTool : undefined },
+                        rpcParams.expectedTurnId,
+                      )
+                    } else if (rpcParams.expectedTurnId !== undefined) {
+                      throw new Error('expectedTurnId is only valid for pending message submissions.')
+                    } else if (rpcParams.action.type === 'chat/pendingMessageRemoved') {
+                      const action = z.object({
+                        type: z.literal('chat/pendingMessageRemoved'),
+                        kind: agentHostPendingKindSchema,
+                        id: agentHostPendingIdSchema,
+                      }).strict().parse(rpcParams.action)
+                      step = 'native'
+                      await connection.removePendingMessage(action.id, action.kind, async () => { await requestAuthorization(true) })
+                    } else if (rpcParams.action.type === 'chat/toolCallConfirmed') {
+                      const action = z.union([
+                        z.object({
+                          type: z.literal('chat/toolCallConfirmed'),
+                          turnId: z.string().trim().min(1).max(200),
+                          toolCallId: z.string().trim().min(1).max(512),
+                          approved: z.literal(true),
+                          confirmed: z.literal('user-action'),
+                          selectedOptionId: z.string().trim().min(1).max(512).optional(),
+                          editedToolInput: z.string().max(MAX_CHAT_TEXT_LENGTH * 4).optional(),
+                        }).strict(),
+                        z.object({
+                          type: z.literal('chat/toolCallConfirmed'),
+                          turnId: z.string().trim().min(1).max(200),
+                          toolCallId: z.string().trim().min(1).max(512),
+                          approved: z.literal(false),
+                          reason: z.enum(['denied', 'skipped']),
+                          selectedOptionId: z.string().trim().min(1).max(512).optional(),
+                          reasonMessage: z.string().trim().min(1).max(2000).optional(),
+                        }).strict(),
+                      ]).parse(rpcParams.action)
+                      const confirmation: AgentHostToolConfirmation = action.approved
+                        ? {
+                            stage: 'parameter',
+                            turnId: action.turnId,
+                            toolCallId: action.toolCallId,
+                            approved: true,
+                            ...(action.selectedOptionId ? { selectedOptionId: action.selectedOptionId } : {}),
+                            ...(action.editedToolInput !== undefined ? { editedToolInput: action.editedToolInput } : {}),
+                          }
+                        : {
+                            stage: 'parameter',
+                            turnId: action.turnId,
+                            toolCallId: action.toolCallId,
+                            approved: false,
+                            reason: action.reason,
+                            ...(action.selectedOptionId ? { selectedOptionId: action.selectedOptionId } : {}),
+                            ...(action.reasonMessage ? { reasonMessage: action.reasonMessage } : {}),
+                          }
+                      step = 'native'
+                      await connection.confirmToolCall(confirmation, async () => { await requestAuthorization(true) })
+                    } else if (rpcParams.action.type === 'chat/toolCallResultConfirmed') {
+                      const action = z.object({
+                        type: z.literal('chat/toolCallResultConfirmed'),
                         turnId: z.string().trim().min(1).max(200),
                         toolCallId: z.string().trim().min(1).max(512),
-                        approved: z.literal(true),
-                        confirmed: z.literal('user-action'),
-                        selectedOptionId: z.string().trim().min(1).max(512).optional(),
-                        editedToolInput: z.string().max(MAX_CHAT_TEXT_LENGTH * 4).optional(),
-                      }).strict(),
-                      z.object({
-                        type: z.literal('chat/toolCallConfirmed'),
+                        approved: z.boolean(),
+                      }).strict().parse(rpcParams.action)
+                      step = 'native'
+                      await connection.confirmToolCall({
+                        stage: 'result',
+                        turnId: action.turnId,
+                        toolCallId: action.toolCallId,
+                        approved: action.approved,
+                      }, async () => { await requestAuthorization(true) })
+                    } else if (rpcParams.action.type === 'chat/inputCompleted') {
+                      const action = z.object({
+                        type: z.literal('chat/inputCompleted'),
+                        requestId: z.string().trim().min(1).max(512),
+                        response: z.enum(['accept', 'decline', 'cancel']),
+                        answers: z.record(z.string().min(1).max(256), chatInputAnswerSchema)
+                          .refine((answers) => Object.keys(answers).length <= 64, 'Too many input answers.')
+                          .optional(),
+                      }).strict().parse(rpcParams.action)
+                      step = 'native'
+                      await connection.completeInput(agentHostInputCompletionSchema.parse({
+                        requestId: action.requestId,
+                        response: action.response,
+                        ...(action.answers ? { answers: action.answers } : {}),
+                      }), async () => { await requestAuthorization(true) })
+                    } else if (rpcParams.action.type === 'chat/configChanged') {
+                      const action = z.object({
+                        type: z.literal('chat/configChanged'),
+                        config: chatConfigPatchSchema,
+                        replace: z.literal(false).optional(),
+                      }).strict().parse(rpcParams.action)
+                      step = 'native'
+                      await connection.setChatConfig(action.config, async () => { await requestAuthorization(true) })
+                    } else {
+                      throw new Error('This action is not available through the session gateway.')
+                    }
+                    result = { status: 'accepted' }
+                  }
+                } else {
+                  const params = (acknowledgeDelivery ? submitTurnSchema : dispatchSchema).parse(request.params)
+                  if (acknowledgeDelivery && (id === undefined || params.action.type !== 'chat/turnStarted')) {
+                    throw new Error('Turn submission requires a request ID and a turn-start action.')
+                  }
+                  if (params.channel === target.sessionId && params.action.type === 'session/titleChanged') {
+                    const action = z.object({ type: z.literal('session/titleChanged'), title: z.string().trim().min(1).max(200) }).strict().parse(params.action)
+                    step = 'native'
+                    await connection.rename(action.title, async () => { await requestAuthorization(true) })
+                  } else {
+                    if (params.channel !== target.chatId) throw new Error('Only the selected chat can receive input.')
+                    if (params.action.type === 'chat/turnStarted') {
+                      const action = z.object({ type: z.literal('chat/turnStarted'), turnId: z.uuid(), startedAt: z.iso.datetime(), message: gatewayMessageSchema }).strict().parse(params.action)
+                      const { images, model, effectiveActor, collaboration } = parseMessageEnvelope(action.message, action.turnId, access)
+                      const command = chatSubmissionSchema.parse({ id: action.turnId, text: action.message.text, ...(images?.length ? { images } : {}) })
+                      step = 'native'
+                      enteredNativeSend = true
+                      await connection.send(command.id, command.text, command.images, () => authorizeCollaboration(collaboration), effectiveActor, model, collaboration, { relay: detachTools ? relayTool : undefined, acknowledgeDelivery })
+                      if (acknowledgeDelivery) result = { status: 'confirmed', turnId: command.id }
+                    } else if (params.action.type === 'chat/turnCancelled') {
+                      const action = z.object({ type: z.literal('chat/turnCancelled'), turnId: z.string().min(1).max(200), duration: z.number().nonnegative() }).strict().parse(params.action)
+                      step = 'native'
+                      await connection.cancel(action.turnId, async () => { await requestAuthorization(true) })
+                    } else if (params.action.type === 'chat/pendingMessageSet') {
+                      const action = z.object({
+                        type: z.literal('chat/pendingMessageSet'),
+                        kind: agentHostPendingKindSchema,
+                        id: agentHostPendingIdSchema,
+                        message: gatewayMessageSchema,
+                      }).strict().parse(params.action)
+                      const { images, model, effectiveActor, collaboration } = parseMessageEnvelope(action.message, action.id, access)
+                      const content = chatContentSchema.parse({ text: action.message.text, ...(images?.length ? { images } : {}) })
+                      step = 'native'
+                      await connection.setPendingMessage(
+                        action.id,
+                        action.kind,
+                        content.text,
+                        content.images,
+                        () => authorizeCollaboration(collaboration),
+                        effectiveActor,
+                        model,
+                        collaboration,
+                        { relay: detachTools ? relayTool : undefined },
+                      )
+                    } else if (params.action.type === 'chat/pendingMessageRemoved') {
+                      const action = z.object({
+                        type: z.literal('chat/pendingMessageRemoved'),
+                        kind: agentHostPendingKindSchema,
+                        id: agentHostPendingIdSchema,
+                      }).strict().parse(params.action)
+                      step = 'native'
+                      await connection.removePendingMessage(action.id, action.kind, async () => { await requestAuthorization(true) })
+                    } else if (params.action.type === 'chat/toolCallConfirmed') {
+                      const action = z.union([
+                        z.object({
+                          type: z.literal('chat/toolCallConfirmed'),
+                          turnId: z.string().trim().min(1).max(200),
+                          toolCallId: z.string().trim().min(1).max(512),
+                          approved: z.literal(true),
+                          confirmed: z.literal('user-action'),
+                          selectedOptionId: z.string().trim().min(1).max(512).optional(),
+                          editedToolInput: z.string().max(MAX_CHAT_TEXT_LENGTH * 4).optional(),
+                        }).strict(),
+                        z.object({
+                          type: z.literal('chat/toolCallConfirmed'),
+                          turnId: z.string().trim().min(1).max(200),
+                          toolCallId: z.string().trim().min(1).max(512),
+                          approved: z.literal(false),
+                          reason: z.enum(['denied', 'skipped']),
+                          selectedOptionId: z.string().trim().min(1).max(512).optional(),
+                          reasonMessage: z.string().trim().min(1).max(2000).optional(),
+                        }).strict(),
+                      ]).parse(params.action)
+                      const confirmation: AgentHostToolConfirmation = action.approved
+                        ? {
+                            stage: 'parameter',
+                            turnId: action.turnId,
+                            toolCallId: action.toolCallId,
+                            approved: true,
+                            ...(action.selectedOptionId ? { selectedOptionId: action.selectedOptionId } : {}),
+                            ...(action.editedToolInput !== undefined ? { editedToolInput: action.editedToolInput } : {}),
+                          }
+                        : {
+                            stage: 'parameter',
+                            turnId: action.turnId,
+                            toolCallId: action.toolCallId,
+                            approved: false,
+                            reason: action.reason,
+                            ...(action.selectedOptionId ? { selectedOptionId: action.selectedOptionId } : {}),
+                            ...(action.reasonMessage ? { reasonMessage: action.reasonMessage } : {}),
+                          }
+                      step = 'native'
+                      await connection.confirmToolCall(confirmation, async () => { await requestAuthorization(true) })
+                    } else if (params.action.type === 'chat/toolCallResultConfirmed') {
+                      const action = z.object({
+                        type: z.literal('chat/toolCallResultConfirmed'),
                         turnId: z.string().trim().min(1).max(200),
                         toolCallId: z.string().trim().min(1).max(512),
-                        approved: z.literal(false),
-                        reason: z.enum(['denied', 'skipped']),
-                        selectedOptionId: z.string().trim().min(1).max(512).optional(),
-                        reasonMessage: z.string().trim().min(1).max(2000).optional(),
-                      }).strict(),
-                    ]).parse(params.action)
-                    const confirmation: AgentHostToolConfirmation = action.approved
-                      ? {
-                          stage: 'parameter',
-                          turnId: action.turnId,
-                          toolCallId: action.toolCallId,
-                          approved: true,
-                          ...(action.selectedOptionId ? { selectedOptionId: action.selectedOptionId } : {}),
-                          ...(action.editedToolInput !== undefined ? { editedToolInput: action.editedToolInput } : {}),
-                        }
-                      : {
-                          stage: 'parameter',
-                          turnId: action.turnId,
-                          toolCallId: action.toolCallId,
-                          approved: false,
-                          reason: action.reason,
-                          ...(action.selectedOptionId ? { selectedOptionId: action.selectedOptionId } : {}),
-                          ...(action.reasonMessage ? { reasonMessage: action.reasonMessage } : {}),
-                        }
-                    step = 'native'
-                    await connection.confirmToolCall(confirmation, async () => { await requestAuthorization(true) })
-                  } else if (params.action.type === 'chat/toolCallResultConfirmed') {
-                    const action = z.object({
-                      type: z.literal('chat/toolCallResultConfirmed'),
-                      turnId: z.string().trim().min(1).max(200),
-                      toolCallId: z.string().trim().min(1).max(512),
-                      approved: z.boolean(),
-                    }).strict().parse(params.action)
-                    step = 'native'
-                    await connection.confirmToolCall({
-                      stage: 'result',
-                      turnId: action.turnId,
-                      toolCallId: action.toolCallId,
-                      approved: action.approved,
-                    }, async () => { await requestAuthorization(true) })
-                  } else if (params.action.type === 'chat/inputCompleted') {
-                    const action = z.object({
-                      type: z.literal('chat/inputCompleted'),
-                      requestId: z.string().trim().min(1).max(512),
-                      response: z.enum(['accept', 'decline', 'cancel']),
-                      answers: z.record(z.string().min(1).max(256), chatInputAnswerSchema)
-                        .refine((answers) => Object.keys(answers).length <= 64, 'Too many input answers.')
-                        .optional(),
-                    }).strict().parse(params.action)
-                    step = 'native'
-                    await connection.completeInput(agentHostInputCompletionSchema.parse({
-                      requestId: action.requestId,
-                      response: action.response,
-                      ...(action.answers ? { answers: action.answers } : {}),
-                    }), async () => { await requestAuthorization(true) })
-                  } else if (params.action.type === 'chat/configChanged') {
-                    const action = z.object({
-                      type: z.literal('chat/configChanged'),
-                      config: chatConfigPatchSchema,
-                      replace: z.literal(false).optional(),
-                    }).strict().parse(params.action)
-                    step = 'native'
-                    await connection.setChatConfig(action.config, async () => { await requestAuthorization(true) })
-                  } else throw new Error('This action is not available through the session gateway.')
+                        approved: z.boolean(),
+                      }).strict().parse(params.action)
+                      step = 'native'
+                      await connection.confirmToolCall({
+                        stage: 'result',
+                        turnId: action.turnId,
+                        toolCallId: action.toolCallId,
+                        approved: action.approved,
+                      }, async () => { await requestAuthorization(true) })
+                    } else if (params.action.type === 'chat/inputCompleted') {
+                      const action = z.object({
+                        type: z.literal('chat/inputCompleted'),
+                        requestId: z.string().trim().min(1).max(512),
+                        response: z.enum(['accept', 'decline', 'cancel']),
+                        answers: z.record(z.string().min(1).max(256), chatInputAnswerSchema)
+                          .refine((answers) => Object.keys(answers).length <= 64, 'Too many input answers.')
+                          .optional(),
+                      }).strict().parse(params.action)
+                      step = 'native'
+                      await connection.completeInput(agentHostInputCompletionSchema.parse({
+                        requestId: action.requestId,
+                        response: action.response,
+                        ...(action.answers ? { answers: action.answers } : {}),
+                      }), async () => { await requestAuthorization(true) })
+                    } else if (params.action.type === 'chat/configChanged') {
+                      const action = z.object({
+                        type: z.literal('chat/configChanged'),
+                        config: chatConfigPatchSchema,
+                        replace: z.literal(false).optional(),
+                      }).strict().parse(params.action)
+                      step = 'native'
+                      await connection.setChatConfig(action.config, async () => { await requestAuthorization(true) })
+                    } else throw new Error('This action is not available through the session gateway.')
+                  }
+                  result ??= {}
                 }
-                result ??= interactiveRpc ? { status: 'accepted' } : {}
               } catch (error) {
                 if (interactiveRpc && id !== undefined && !agentHostSizeLimit(error)) {
                   await requestAuthorization(false)
                   const message = error instanceof Error ? error.message : ''
-                  const reason: InteractiveRejectionReason = step === 'authorization'
-                    ? 'authorization'
-                    : step === 'validation'
-                      ? 'validation'
-                      : message.includes('AHP 1.1.0')
-                        ? 'unsupported'
-                        : /model/i.test(message)
-                          ? 'models'
-                          : 'staleState'
+                  const reason: InteractiveRejectionReason = error instanceof AgentHostInteractiveActionRejectedError
+                    ? error.reason
+                    : step === 'authorization'
+                      ? 'authorization'
+                      : step === 'validation' || message.includes('does not allow') || message.includes('not mutable') || message.includes('does not offer') || message.includes('requires a ') || message.includes('Unknown input question')
+                        ? 'validation'
+                        : message.includes('AHP 1.1.0')
+                          ? 'unsupported'
+                          : /model/i.test(message)
+                            ? 'models'
+                            : 'staleState'
                   result = { status: 'rejected', reason }
                 } else if (!acknowledgeDelivery || !candidateTurnId || agentHostSizeLimit(error)) {
                   throw error
@@ -938,7 +1108,7 @@ export function attachAgentHostGateway(server: Server, options: AgentHostGateway
               else pagedSubscriptions.delete(activatedSnapshot.resource)
               delivered.set(activatedSnapshot.resource, activatedSnapshot.fromSeq)
               for (const envelope of activatedSnapshot.tailEvents) {
-                if (connection.allowedChannel(activatedSnapshot.resource) && isActionKnownToVersion(envelope.action, clientProtocolVersion) && envelope.serverSeq > (delivered.get(activatedSnapshot.resource) ?? -1)) {
+                if (connection.allowedChannel(activatedSnapshot.resource) && envelope.rejectionReason === undefined && isActionKnownToVersion(envelope.action, clientProtocolVersion) && envelope.serverSeq > (delivered.get(activatedSnapshot.resource) ?? -1)) {
                   if (send({ jsonrpc: '2.0', method: 'action', params: envelope })) delivered.set(activatedSnapshot.resource, envelope.serverSeq)
                 }
               }
@@ -950,7 +1120,7 @@ export function attachAgentHostGateway(server: Server, options: AgentHostGateway
               delivered.set(item.resource, item.snapshot.fromSeq)
               const events = item.pending.events
               discard(events)
-              for (const envelope of events) if (connection.allowedChannel(item.resource) && isActionKnownToVersion(envelope.action, clientProtocolVersion) && envelope.serverSeq > (delivered.get(item.resource) ?? -1)) {
+              for (const envelope of events) if (connection.allowedChannel(item.resource) && envelope.rejectionReason === undefined && isActionKnownToVersion(envelope.action, clientProtocolVersion) && envelope.serverSeq > (delivered.get(item.resource) ?? -1)) {
                 if (send({ jsonrpc: '2.0', method: 'action', params: envelope })) delivered.set(item.resource, envelope.serverSeq)
               }
             }

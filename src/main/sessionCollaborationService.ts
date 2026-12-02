@@ -788,6 +788,8 @@ export class SessionCollaborationService {
         actor,
         undefined,
         collaborationMeta,
+        undefined,
+        activeTurnId,
       )
       const deliveredAt = this.isoNow()
       status = {

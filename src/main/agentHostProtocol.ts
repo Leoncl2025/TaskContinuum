@@ -46,6 +46,14 @@ export function negotiateGatewayProtocolVersion(upstreamValue: unknown, offered:
 
 export const agentHostPendingIdSchema = z.string().trim().min(1).max(200).refine((id) => !/[\r\n\0]/.test(id), 'Invalid pending message ID.')
 export const agentHostPendingKindSchema = z.enum(['steering', 'queued'])
+export const agentHostTurnIdRefSchema = z.string().trim().min(1).max(200).refine((id) => !/[\r\n\0]/.test(id), 'Invalid turn ID.')
+
+export const agentHostPendingUpdateSchema = z.object({
+  expectedKind: agentHostPendingKindSchema,
+  nextKind: agentHostPendingKindSchema.optional(),
+  text: z.string().trim().min(1).max(MAX_CHAT_TEXT_LENGTH).refine((text) => !text.includes('\0'), 'Invalid message.').optional(),
+  expectedTurnId: agentHostTurnIdRefSchema.optional(),
+}).strict().refine((val) => val.nextKind !== undefined || val.text !== undefined, 'Specify updated text or pending kind.')
 
 export const agentHostToolConfirmationSchema = z.union([
   z.object({

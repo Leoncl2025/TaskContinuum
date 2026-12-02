@@ -67,9 +67,20 @@ describe('Agent Host incremental chat state', () => {
       expect(chat.hasTurn('absent')).toBe(false)
       expect(spy).not.toHaveBeenCalled()
     } finally { spy.mockRestore() }
+    expect(chat.apply({
+      ...action(12, {
+        type: 'chat/pendingMessageSet',
+        kind: 'queued',
+        id: 'rejected-pending',
+        message: { text: 'Must be ignored', origin: { kind: 'user' } },
+      }),
+      rejectionReason: 'Rejected by host',
+    })).toBe(false)
+    expect(chat.lastSequence).toBe(12)
+    expect(chat.findPendingMessage('rejected-pending')).toBeUndefined()
     if ('message' in start.action && typeof start.action.message === 'object' && start.action.message) start.action.message.text = 'Mutated input'
     expect(chat.value?.activeTurn?.message.text).toBe('Original')
-    chat.apply(action(12, { type: 'chat/turnComplete', turnId: 'turn', duration: 1 }))
+    chat.apply(action(13, { type: 'chat/turnComplete', turnId: 'turn', duration: 1 }))
     expect(chat.sendState.activeTurnId).toBeUndefined()
     expect(chat.hasTurn('turn')).toBe(true)
     const selection = chat.selection!
