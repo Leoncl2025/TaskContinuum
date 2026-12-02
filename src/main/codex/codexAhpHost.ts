@@ -1,5 +1,4 @@
 import { randomUUID } from 'node:crypto'
-import { existsSync } from 'node:fs'
 import { mkdir, realpath, rm, writeFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -189,6 +188,8 @@ interface PendingApproval {
   readonly turnId: string
   readonly toolCallId: string
   readonly resultConfirmation: boolean
+  readonly completeOnApprove?: boolean
+  readonly pastTenseMessage?: string
   readonly requestedPermissions?: Record<string, unknown>
   resolve(decision: { approved: boolean; selectedOptionId?: string; reasonMessage?: string }): void
   reject(error: Error): void
@@ -390,8 +391,6 @@ const FALLBACK_CODEX_MODELS: SessionModelInfo[] = [
 export interface CodexAhpHostOptions {
   readonly stateDirectory: string
   readonly discovery?: CodexDiscoveryOptions
-  readonly cliScriptDirectory?: string
-  readonly resolveWorkspaceRoot?: (sessionCwd: string) => Promise<string | undefined> | string | undefined
   readonly createAppServerClient?: (target: CodexLaunchTarget, signal?: AbortSignal) => Promise<CodexAppServerClient>
 }
 
@@ -399,7 +398,6 @@ export class CodexAhpHost {
   readonly hostId = CODEX_LOCAL_HOST_ID
   private readonly store: CodexSessionStore
   private readonly discoveryOptions: CodexDiscoveryOptions
-  private readonly cliScriptDirectory?: string
   private readonly customClientFactory?: CodexAhpHostOptions['createAppServerClient']
   private readonly sessions = new Map<string, ManagedCodexSession>()
   private readonly sessionIdByThreadId = new Map<string, string>()
@@ -414,7 +412,6 @@ export class CodexAhpHost {
   constructor(private readonly options: CodexAhpHostOptions) {
     this.store = new CodexSessionStore(options.stateDirectory)
     this.discoveryOptions = options.discovery ?? {}
-    this.cliScriptDirectory = options.cliScriptDirectory
     this.customClientFactory = options.createAppServerClient
   }
 
@@ -1567,45 +1564,6 @@ export class CodexAhpHost {
     })
   }
 
-  private async buildMcpServersConfig(session: ManagedCodexSession): Promise<Record<string, unknown>> {
-    const resolvedRoot = await Promise.resolve(this.options.resolveWorkspaceRoot?.(session.cwd)).catch(() => undefined)
-    const workspaceRoot = resolvedRoot || session.cwd || undefined
-    if (!workspaceRoot) return {}
-
-    const scriptDir = this.cliScriptDirectory ?? resolve(__dirname, '../cli')
-    const servers: Record<string, unknown> = {}
-    const filesMcpPath = join(scriptDir, 'taskcontinuum-files-mcp.cjs')
-    if (existsSync(filesMcpPath)) {
-      servers.taskcontinuum_files = {
-        command: process.execPath,
-        args: [filesMcpPath],
-        env: {
-          ELECTRON_RUN_AS_NODE: '1',
-          TASKCONTINUUM_DATA_DIR: this.options.stateDirectory,
-          TASKCONTINUUM_WORKSPACE: workspaceRoot,
-        },
-      }
-    }
-    // For sessions not created via TC (where thread/start dynamicTools were not registered),
-    // also attach the stdio collaboration MCP server so collaboration tools work on resumed threads!
-    const hasClientCollabTools = session.createdViaTc && session.sessionState.activeClients.some(
-      (c) => c.tools?.some((t) => t.name.startsWith('taskcontinuum_collaboration_')),
-    )
-    const collabMcpPath = join(scriptDir, 'taskcontinuum-collab-mcp.cjs')
-    if (!hasClientCollabTools && existsSync(collabMcpPath)) {
-      servers.taskcontinuum_collaboration = {
-        command: process.execPath,
-        args: [collabMcpPath],
-        env: {
-          ELECTRON_RUN_AS_NODE: '1',
-          TASKCONTINUUM_DATA_DIR: this.options.stateDirectory,
-          TASKCONTINUUM_WORKSPACE: workspaceRoot,
-        },
-      }
-    }
-    return servers
-  }
-
   private collectDynamicTools(session: ManagedCodexSession): Array<{ type: 'function'; name: string; description: string; inputSchema: Record<string, unknown> }> {
     const seen = new Set<string>()
     const collected: Array<{ type: 'function'; name: string; description: string; inputSchema: Record<string, unknown> }> = []
@@ -1941,13 +1899,6 @@ export class CodexAhpHost {
           await this.cleanupSessionTempAttachments(session)
           return
         }
-        const mcpServers = await this.buildMcpServersConfig(session)
-        if (isTurnSuperseded()) {
-          await this.cleanupSessionTempAttachments(session)
-          return
-        }
-        const configPayload = Object.keys(mcpServers).length > 0 ? { mcp_servers: mcpServers } : undefined
-
         if (!session.threadId) {
           const dynamicTools = this.collectDynamicTools(session)
           const started = await client.request<{ thread: { id: string } }>('thread/start', {
@@ -1956,7 +1907,6 @@ export class CodexAhpHost {
             approvalPolicy: permissions.approvalPolicy,
             approvalsReviewer: permissions.approvalsReviewer,
             sandbox: permissions.sandbox,
-            ...(configPayload ? { config: configPayload } : {}),
             ...(dynamicTools.length > 0 ? { dynamicTools } : {}),
           }, 30_000)
           session.threadId = started.thread.id
@@ -1980,7 +1930,6 @@ export class CodexAhpHost {
             approvalPolicy: permissions.approvalPolicy,
             approvalsReviewer: permissions.approvalsReviewer,
             sandbox: permissions.sandbox,
-            ...(configPayload ? { config: configPayload } : {}),
             excludeTurns: true,
           }, 30_000)
           session.resumedInClient = true
@@ -2233,7 +2182,8 @@ export class CodexAhpHost {
       case 'item/autoApprovalReview/started': {
         if (!this.isNotificationForActiveTurn(session, params.turnId)) break
         const itemId = typeof params.targetItemId === 'string' ? params.targetItemId : typeof params.itemId === 'string' ? params.itemId : ''
-        if (itemId && session.activeHostTurnId && session.itemParts.get(itemId)?.kind === 'toolCall') {
+        const tracked = itemId ? session.itemParts.get(itemId) : undefined
+        if (itemId && session.activeHostTurnId && tracked?.kind === 'toolCall') {
           this.applyChatAction(session, {
             type: 'chat/toolCallReady' as ChatAction['type'],
             turnId: session.activeHostTurnId,
@@ -2242,6 +2192,19 @@ export class CodexAhpHost {
             riskAssessment: { kind: RISK_JUDGE, status: RISK_LOADING },
             confirmed: CONFIRM_NOT_NEEDED,
           } as ChatAction)
+          if (tracked.terminalResource) {
+            const termState = session.terminals.get(tracked.terminalResource)
+            this.applyChatAction(session, {
+              type: 'chat/toolCallContentChanged' as ChatAction['type'],
+              turnId: session.activeHostTurnId,
+              toolCallId: itemId,
+              content: [{
+                type: CONTENT_TERMINAL,
+                resource: tracked.terminalResource,
+                title: termState?.title ?? 'shell command',
+              }],
+            } as ChatAction)
+          }
         }
         break
       }
@@ -2306,6 +2269,32 @@ export class CodexAhpHost {
                 approved: true,
                 confirmed: CONFIRM_NOT_NEEDED,
               } as ChatAction)
+              if (pending.completeOnApprove) {
+                this.applyChatAction(session, {
+                  type: 'chat/toolCallComplete' as ChatAction['type'],
+                  turnId: pending.turnId,
+                  toolCallId: pending.toolCallId,
+                  result: {
+                    success: true,
+                    pastTenseMessage: pending.pastTenseMessage ?? 'Approved',
+                  },
+                } as ChatAction)
+              } else {
+                const tracked = session.itemParts.get(pending.toolCallId)
+                if (tracked?.terminalResource) {
+                  const termState = session.terminals.get(tracked.terminalResource)
+                  this.applyChatAction(session, {
+                    type: 'chat/toolCallContentChanged' as ChatAction['type'],
+                    turnId: pending.turnId,
+                    toolCallId: pending.toolCallId,
+                    content: [{
+                      type: CONTENT_TERMINAL,
+                      resource: tracked.terminalResource,
+                      title: termState?.title ?? 'shell command',
+                    }],
+                  } as ChatAction)
+                }
+              }
               pending.reject(new CodexRequestExternallyResolvedError())
             }
           }
@@ -2709,6 +2698,7 @@ export class CodexAhpHost {
       } as ChatAction)
       this.syncChatStatusToSession(session, STATUS_INPUT_NEEDED, 'Awaiting command approval')
 
+      const isSubApproval = approvalKey !== itemId
       const decision = await new Promise<{ approved: boolean; selectedOptionId?: string }>((resolve, reject) => {
         session.pendingApprovals.set(approvalKey, {
           kind: 'command',
@@ -2716,21 +2706,40 @@ export class CodexAhpHost {
           turnId,
           toolCallId: approvalKey,
           resultConfirmation: false,
+          completeOnApprove: isSubApproval,
+          pastTenseMessage: `Approved \`${command}\``,
           resolve,
           reject,
         })
       })
 
-      if (decision.approved && approvalKey !== itemId) {
-        this.applyChatAction(session, {
-          type: 'chat/toolCallComplete' as ChatAction['type'],
-          turnId,
-          toolCallId: approvalKey,
-          result: {
-            success: true,
-            pastTenseMessage: `Approved \`${command}\``,
-          },
-        } as ChatAction)
+      if (decision.approved) {
+        if (isSubApproval) {
+          this.applyChatAction(session, {
+            type: 'chat/toolCallComplete' as ChatAction['type'],
+            turnId,
+            toolCallId: approvalKey,
+            result: {
+              success: true,
+              pastTenseMessage: `Approved \`${command}\``,
+            },
+          } as ChatAction)
+        } else {
+          const tracked = session.itemParts.get(itemId)
+          if (tracked?.terminalResource) {
+            const termState = session.terminals.get(tracked.terminalResource)
+            this.applyChatAction(session, {
+              type: 'chat/toolCallContentChanged' as ChatAction['type'],
+              turnId,
+              toolCallId: itemId,
+              content: [{
+                type: CONTENT_TERMINAL,
+                resource: tracked.terminalResource,
+                title: termState?.title ?? command.slice(0, 120),
+              }],
+            } as ChatAction)
+          }
+        }
       }
 
       if (decision.approved && decision.selectedOptionId === 'acceptForSession') {
@@ -2830,6 +2839,8 @@ export class CodexAhpHost {
           turnId,
           toolCallId: itemId,
           resultConfirmation: false,
+          completeOnApprove: true,
+          pastTenseMessage: 'Granted requested permissions',
           requestedPermissions,
           resolve,
           reject,

@@ -1393,6 +1393,62 @@ describe('Path B native Codex app-server harness', () => {
     const finishedPermPart = finishedTurn.responseParts.find((p) => p.kind === 'toolCall' && p.toolCall.toolCallId === 'perm_req_1')
     expect(finishedPermPart?.kind === 'toolCall' ? finishedPermPart.toolCall.status : undefined).toBe('completed')
 
+    // Also verify item/started BEFORE requestApproval preserves terminalResource across approval, AND serverRequest/resolved completes permissions tool calls!
+    const postStartTurn = randomUUID()
+    await stopBeforeTurnConn.send(postStartTurn, 'Test item/started before approval', undefined, async () => {})
+    await expect.poll(() => daemon.receivedRequests.filter((r) => r.method === 'turn/start').length, { timeout: 5_000 }).toBe(turnStartsBefore + 6)
+    const postStartCodexTurn = daemon.lastCodexTurnId
+    daemon.broadcast({
+      method: 'item/started',
+      params: { threadId: ws2ThreadId, turnId: postStartCodexTurn, item: { type: 'commandExecution', id: 'cmd_poststart_1', command: 'echo after-start', cwd: workspace2 } },
+    })
+    const postStartApproval = daemon.sendServerRequest<{ decision: string }>('item/commandExecution/requestApproval', {
+      kind: 'command',
+      threadId: ws2ThreadId,
+      turnId: postStartCodexTurn,
+      itemId: 'cmd_poststart_1',
+      command: 'echo after-start',
+      cwd: workspace2,
+    })
+    await expect.poll(() => {
+      const part = stopBeforeTurnConn.view.chat?.activeTurn?.responseParts.find(
+        (p) => p.kind === 'toolCall' && p.toolCall.toolCallId === 'cmd_poststart_1',
+      )
+      return part?.kind === 'toolCall' ? part.toolCall.status : undefined
+    }, { timeout: 5_000 }).toBe('pending-confirmation')
+    await stopBeforeTurnConn.confirmToolCall({ turnId: postStartTurn, toolCallId: 'cmd_poststart_1', approved: true, selectedOptionId: 'accept' }, async () => {})
+    expect(await postStartApproval).toEqual({ decision: 'accept' })
+    await expect.poll(() => {
+      const part = stopBeforeTurnConn.view.chat?.activeTurn?.responseParts.find(
+        (p) => p.kind === 'toolCall' && p.toolCall.toolCallId === 'cmd_poststart_1',
+      )
+      const content = part?.kind === 'toolCall' && 'content' in part.toolCall ? part.toolCall.content : undefined
+      return content?.some((c) => c.type === 'terminal') ?? false
+    }, { timeout: 5_000 }).toBe(true)
+
+    const { id: extPermReqId } = daemon.sendServerRequestWithId('item/permissions/requestApproval', {
+      threadId: ws2ThreadId,
+      turnId: postStartCodexTurn,
+      itemId: 'perm_ext_1',
+      reason: 'External permission resolve',
+      permissions: { network: true },
+    })
+    await expect.poll(() => {
+      const part = stopBeforeTurnConn.view.chat?.activeTurn?.responseParts.find(
+        (p) => p.kind === 'toolCall' && p.toolCall.toolCallId === 'perm_ext_1',
+      )
+      return part?.kind === 'toolCall' ? part.toolCall.status : undefined
+    }, { timeout: 5_000 }).toBe('pending-confirmation')
+    daemon.broadcast({ method: 'serverRequest/resolved', params: { threadId: ws2ThreadId, requestId: extPermReqId } })
+    daemon.broadcast({
+      method: 'item/completed',
+      params: { threadId: ws2ThreadId, turnId: postStartCodexTurn, item: { type: 'commandExecution', id: 'cmd_poststart_1', command: 'echo after-start', cwd: workspace2, status: 'completed', exitCode: 0 } },
+    })
+    daemon.broadcast({ method: 'turn/completed', params: { threadId: ws2ThreadId, turn: { id: postStartCodexTurn, status: 'completed', durationMs: 60 } } })
+    await expect.poll(() => stopBeforeTurnConn.view.chat?.activeTurn, { timeout: 5_000 }).toBeUndefined()
+    const extPermFinishedPart = stopBeforeTurnConn.view.chat!.turns.at(-1)!.responseParts.find((p) => p.kind === 'toolCall' && p.toolCall.toolCallId === 'perm_ext_1')
+    expect(extPermFinishedPart?.kind === 'toolCall' ? extPermFinishedPart.toolCall.status : undefined).toBe('completed')
+
     // Mixed-version compatibility: v1 gateway (taskcontinuumInteractiveActions === 1) forwarding origin-stamped owner envelopes still handles remote cancel() via dispatchAction fallback!
     const v1GatewayFixture = await startAgentHostFixture({
       taskcontinuumCanSend: true,
