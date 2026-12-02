@@ -5,7 +5,7 @@ import { z } from 'zod'
 import type { AgentHostTarget } from '../shared/agentHost'
 import { agentHostKey } from '../shared/agentHost'
 import { chatSubmissionSchema } from '../shared/chatAttachments'
-import { agentHostModelSelectionSchema, agentHostTargetSchema, agentHostTerminalIdSchema } from './agentHostProtocol'
+import { agentHostInputSubmissionSchema, agentHostModelSelectionSchema, agentHostTargetSchema, agentHostTerminalIdSchema, agentHostToolConfirmationSchema } from './agentHostProtocol'
 import { logAgentHostDiagnostic } from './agentHostDiagnostics'
 import type { AgentHostManager } from './agentHostManager'
 import type { AgentHostConnection } from './agentHostConnection'
@@ -390,6 +390,43 @@ export function registerAgentHostBridge(
     const release = connection.retain?.() ?? (() => {})
     try {
       return await connection.cancel(turnId, () => current(event, window, root, target))
+    } finally { release() }
+  })
+  handleDesktopOperation(ipcMain, 'agent-host:steer', async (event, value: unknown, id: unknown, text: unknown, images: unknown) => {
+    const window = requireWindow(event)
+    const root = await currentRoot()
+    const target = agentHostTargetSchema.parse(value)
+    const command = chatSubmissionSchema.parse({ id, text, ...(images === undefined ? {} : { images }) })
+    const { connection, release } = await acquire(event, window, root, target)
+    try {
+      const [identity, profile] = await Promise.all([
+        readClientIdentity(app.getPath('userData')),
+        resolveLocalUserProfile(app.getPath('userData'), root).catch(() => undefined),
+      ])
+      const actor = profile?.displayName && profile.displayName !== identity.username
+        ? { ...identity, displayName: profile.displayName }
+        : identity
+      await connection.steer(command.id, command.text, command.images, () => current(event, window, root, target), actor)
+    } finally { release() }
+  })
+  handleDesktopOperation(ipcMain, 'agent-host:confirm-tool', async (event, value: unknown, confirmationValue: unknown) => {
+    const window = requireWindow(event)
+    const root = await currentRoot()
+    const target = agentHostTargetSchema.parse(value)
+    const confirmation = agentHostToolConfirmationSchema.parse(confirmationValue)
+    const { connection, release } = await acquire(event, window, root, target)
+    try {
+      await connection.confirmToolCall(confirmation, () => current(event, window, root, target))
+    } finally { release() }
+  })
+  handleDesktopOperation(ipcMain, 'agent-host:respond-input', async (event, value: unknown, submissionValue: unknown) => {
+    const window = requireWindow(event)
+    const root = await currentRoot()
+    const target = agentHostTargetSchema.parse(value)
+    const submission = agentHostInputSubmissionSchema.parse(submissionValue)
+    const { connection, release } = await acquire(event, window, root, target)
+    try {
+      await connection.respondToInput(submission, () => current(event, window, root, target))
     } finally { release() }
   })
   handleDesktopOperation(ipcMain, 'agent-host:rename', async (event, value: unknown, titleValue: unknown) => {

@@ -565,8 +565,10 @@ export class VSCodeDeviceClient {
     try {
       const result = agentHostCreationResultSchema.parse(await deviceRequest(active.tunnel.port, peer.invitation.port, peer.invitation.token, path, body, active.abort.signal))
       this.currentPeer(peer, active)
+      const expectedProvider = request.provider ?? (request.hostId === 'codex-app-server' ? 'codex' : undefined)
       if (result.operationId !== request.operationId || result.workspaceId !== request.workspaceId || result.taskId !== request.taskId || result.hostId !== request.hostId
-        || result.session && (result.session.provider !== 'copilotcli' || result.session.owner.clientId !== peer.invitation.ownerClientId
+        || result.session && ((expectedProvider ? result.session.provider !== expectedProvider : result.session.provider !== 'copilotcli' && result.session.provider !== 'codex')
+          || result.session.owner.clientId !== peer.invitation.ownerClientId
           || result.session.owner.machineName.toLowerCase() !== peer.invitation.machineName.toLowerCase())) throw new Error('The worker returned a different creation operation or session identity. No replacement was selected.')
       return { ...result, workerId: peer.id }
     } catch (error) {
@@ -580,8 +582,8 @@ export class VSCodeDeviceClient {
 
   agentHostCreate(root: string, value: AgentHostCreateRequest, authorize: () => Promise<void>): Promise<AgentHostCreation> {
     const request = agentHostCreateRequestSchema.parse(value)
-    const { operationId, taskId, workspaceId, hostId, expectedRevision } = request
-    return this.creationRequest(root, request, '/device/agent-host/create', agentHostCreateCommandSchema.parse({ operationId, taskId, workspaceId, hostId, expectedRevision }), authorize)
+    const { operationId, taskId, workspaceId, hostId, provider, expectedRevision } = request
+    return this.creationRequest(root, request, '/device/agent-host/create', agentHostCreateCommandSchema.parse({ operationId, taskId, workspaceId, hostId, ...(provider ? { provider } : {}), expectedRevision }), authorize)
   }
 
   agentHostCreationStatus(root: string, request: AgentHostCreateRequest, authorize: () => Promise<void>): Promise<AgentHostCreation> {

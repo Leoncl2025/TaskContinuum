@@ -4,8 +4,8 @@ import { z } from 'zod'
 import { AhpClient, RpcError } from '@microsoft/agent-host-protocol/client'
 import type { AhpTransport, ServerRequestHandler, Subscription } from '@microsoft/agent-host-protocol/client'
 import { MessageKind, sessionReducer, terminalReducer } from '@microsoft/agent-host-protocol'
-import type { ActionEnvelope, ChatPendingMessageRemovedAction, ChatPendingMessageSetAction, ChatToolCallCompleteAction, ChatTurnStartedAction, ChatTurnCancelledAction, InitializeResult, MessageEmbeddedResourceAttachment, ModelSelection, PendingMessageKind, SessionActiveClientRemovedAction, SessionActiveClientSetAction, SessionModelInfo, SessionState, SessionTitleChangedAction, Snapshot, TerminalState } from '@microsoft/agent-host-protocol'
-import type { AgentHostHistoryTransfer, AgentHostProtocolVersion, AgentHostTarget, AgentHostView } from '../shared/agentHost'
+import type { ActionEnvelope, ChatInputCompletedAction, ChatPendingMessageRemovedAction, ChatPendingMessageSetAction, ChatToolCallCompleteAction, ChatToolCallConfirmedAction, ChatToolCallResultConfirmedAction, ChatTurnStartedAction, ChatTurnCancelledAction, InitializeResult, MessageEmbeddedResourceAttachment, ModelSelection, PendingMessageKind, SessionActiveClientRemovedAction, SessionActiveClientSetAction, SessionModelInfo, SessionState, SessionTitleChangedAction, Snapshot, TerminalState } from '@microsoft/agent-host-protocol'
+import type { AgentHostHistoryTransfer, AgentHostInputSubmission, AgentHostProtocolVersion, AgentHostTarget, AgentHostToolConfirmation, AgentHostView } from '../shared/agentHost'
 import { agentHostProtocolVersions, MAX_QUEUED_CHAT_MESSAGES, MAX_SESSION_TITLE_LENGTH } from '../shared/agentHost'
 import { chatSubmissionSchema } from '../shared/chatAttachments'
 import type { ChatImageAttachment } from '../shared/chatAttachments'
@@ -15,7 +15,7 @@ import { modelConfigErrors, sanitizeInheritedModelSelection } from '../shared/ag
 import { AgentHostChatState, AgentHostHistoryCursorError } from './agentHostState'
 import { agentHostDiagnosticChannel, logAgentHostDiagnostic } from './agentHostDiagnostics'
 import type { AgentHostDiagnosticDetails, AgentHostDiagnosticEvent } from './agentHostDiagnostics'
-import { agentHostKey, agentHostModelInfoSchema, agentHostModelSelectionSchema, agentHostTargetSchema, agentHostTerminalIdSchema, requireAgentHostProtocolVersion } from './agentHostProtocol'
+import { agentHostInputSubmissionSchema, agentHostKey, agentHostModelInfoSchema, agentHostModelSelectionSchema, agentHostTargetSchema, agentHostTerminalIdSchema, agentHostToolConfirmationSchema, requireAgentHostProtocolVersion } from './agentHostProtocol'
 import { JsonFileSizeError, readJsonBounded, writeJsonAtomic, writeTextAtomic } from './shared/storage'
 import { abortable } from './shared/abortable'
 import { AGENT_HOST_LIMITS, AgentHostSizeLimitError, agentHostSizeLimit } from './agentHostLimits'
@@ -319,9 +319,11 @@ export class AgentHostConnection {
   get view(): AgentHostView {
     const chat = this.chat.value
     const sessionState = this.snapshots.get(this.target.sessionId)?.state as SessionState | undefined
+    const provider = sessionState?.provider ?? (this.target.sessionId.startsWith('codex:/') ? 'codex' : undefined)
     const pending = this.unresolvedCommand
     const readOnly = this.readOnly
-    return { target: this.target, state: this.state, protocolVersion: this.initialized?.protocolVersion,
+    const draftBlocksSend = provider !== 'codex' && Boolean(chat?.draft?.text || chat?.draft?.attachments?.length)
+    return { target: this.target, state: this.state, ...(provider ? { provider } : {}), protocolVersion: this.initialized?.protocolVersion,
       ...(sessionState?.title ? { sessionTitle: sessionState.title } : {}),
       chat,
       ...(this.historyTransfer ? { historyTransfer: { ...this.historyTransfer } } : {}),
@@ -334,7 +336,7 @@ export class AgentHostConnection {
       } } : {}),
       terminals: Object.fromEntries([...this.snapshots].filter(([resource]) => this.referencedTerminals.has(resource)).map(([resource, snapshot]) => [resource, structuredClone(snapshot.state) as TerminalState])),
       terminalStatus: Object.fromEntries([...this.terminalStatus].filter(([resource]) => this.referencedTerminals.has(resource)).map(([resource, status]) => [resource, { ...status }])),
-      canSend: this.connected && !readOnly && !pending && !this.sending && !chat?.activeTurn && !chat?.draft?.text && !chat?.draft?.attachments?.length && !chat?.queuedMessages?.length,
+      canSend: this.connected && !readOnly && !pending && !this.sending && !chat?.activeTurn && !draftBlocksSend && !chat?.queuedMessages?.length,
       queueSupported: !this.isGateway || this.initialized?._meta?.taskcontinuumQueueDelivery === QUEUE_DELIVERY_CAPABILITY.taskcontinuumQueueDelivery,
       readOnly,
       error: [this.error, this.cacheError].filter(Boolean).join(' ') || undefined, ...(pending ? { pendingTurn: { id: pending.id, state: pending.state as 'pending' | 'uncertain' } } : {}) }
@@ -1270,8 +1272,10 @@ export class AgentHostConnection {
       const hash = createHash('sha256').update(JSON.stringify(command)).digest('hex')
       const prior = this.commands.find((item) => item.id === id) ?? this.queueCommands.find((item) => item.id === id)
       if (prior) { if (prior.hash !== hash) throw new Error('This message ID belongs to different content.'); if (prior.state === 'confirmed') return; throw new Error('This message was already attempted. Inspect the original; it was not replayed.') }
+      const sessionProvider = (this.snapshots.get(this.target.sessionId)?.state as SessionState | undefined)?.provider
+      const ignoreDraft = sessionProvider === 'codex' || this.target.sessionId.startsWith('codex:/')
       const chat = this.chat.sendState
-      if (this.readOnly || this.unresolvedCommand !== undefined || chat.activeTurnId || chat.hasDraft || chat.hasQueuedMessages) throw new Error('The original chat is busy, has a draft, is read-only, or has an uncertain delivery.')
+      if (this.readOnly || this.unresolvedCommand !== undefined || chat.activeTurnId || (!ignoreDraft && chat.hasDraft) || chat.hasQueuedMessages) throw new Error('The original chat is busy, has a draft, is read-only, or has an uncertain delivery.')
       if (this.commands.length >= 1000) throw new Error('Delivery record limit reached. No message was sent.')
       phase('ledger')
       record = { id, hash, state: 'pending' }
@@ -1282,7 +1286,7 @@ export class AgentHostConnection {
       phase('validation')
       if (this.current !== active || !this.connected) throw new Error('The connection changed before sending. Nothing was sent.')
       const latest = this.chat.sendState
-      if (this.readOnly || latest.activeTurnId || latest.hasDraft || latest.hasQueuedMessages) throw new Error('The original chat became busy or has a new draft. Nothing was sent.')
+      if (this.readOnly || latest.activeTurnId || (!ignoreDraft && latest.hasDraft) || latest.hasQueuedMessages) throw new Error('The original chat became busy or has a new draft. Nothing was sent.')
       if (command.model) {
         const catalog = this.modelCatalog
         if (catalog?.active !== active || !catalog.models || catalog.pending || catalog.failed) throw new Error('The model catalog changed before sending. Retry after loading models. Nothing was sent.')
@@ -1411,6 +1415,98 @@ export class AgentHostConnection {
       this.emit({ type: 'state' })
       return 'abandoned'
     } finally { this.reviewing = false }
+  }
+
+  async steer(
+    id: string,
+    text: string,
+    images: ChatImageAttachment[] | undefined,
+    authorize: () => Promise<void>,
+    actor?: { clientId: string; machineName: string; username?: string; displayName?: string },
+  ): Promise<void> {
+    const command = chatSubmissionSchema.parse({ id, text, ...(images?.length ? { images } : {}) })
+    await this.open()
+    await authorize()
+    const active = this.current
+    if (!active || !this.connected || this.readOnly || !this.chat.sendState.activeTurnId) {
+      throw new Error('No active turn is currently running to steer, or control is not permitted.')
+    }
+    const attachments: MessageEmbeddedResourceAttachment[] | undefined = command.images?.map((image) => ({
+      type: 'embeddedResource' as MessageEmbeddedResourceAttachment['type'],
+      label: image.name,
+      displayKind: 'image',
+      contentType: image.mimeType,
+      data: image.data,
+      _meta: { taskcontinuumImageId: image.id },
+    }))
+    const action = {
+      type: 'chat/pendingMessageSet',
+      kind: 'steering',
+      id: command.id,
+      message: {
+        text: command.text,
+        origin: { kind: MessageKind.User },
+        ...(attachments?.length ? { attachments } : {}),
+        ...(actor ? { _meta: { taskcontinuumActor: actor } } : {}),
+      },
+    } as unknown as ChatPendingMessageSetAction
+    active.client.dispatch(this.target.chatId, action)
+  }
+
+  async confirmToolCall(confirmationInput: AgentHostToolConfirmation, authorize: () => Promise<void>): Promise<void> {
+    const confirmation = agentHostToolConfirmationSchema.parse(confirmationInput)
+    await this.open()
+    await authorize()
+    const active = this.current
+    if (!active || !this.connected || this.readOnly) {
+      throw new Error('The original Agent Host is offline or read-only.')
+    }
+    if (confirmation.resultConfirmation) {
+      const resultAction = {
+        type: 'chat/toolCallResultConfirmed',
+        turnId: confirmation.turnId,
+        toolCallId: confirmation.toolCallId,
+        approved: confirmation.approved,
+      } as unknown as ChatToolCallResultConfirmedAction
+      active.client.dispatch(this.target.chatId, resultAction)
+      return
+    }
+    const action = (confirmation.approved
+      ? {
+          type: 'chat/toolCallConfirmed',
+          turnId: confirmation.turnId,
+          toolCallId: confirmation.toolCallId,
+          approved: true,
+          confirmed: 'user-action',
+          ...(confirmation.selectedOptionId ? { selectedOptionId: confirmation.selectedOptionId } : {}),
+        }
+      : {
+          type: 'chat/toolCallConfirmed',
+          turnId: confirmation.turnId,
+          toolCallId: confirmation.toolCallId,
+          approved: false,
+          reason: 'denied',
+          ...(confirmation.reasonMessage ? { reasonMessage: confirmation.reasonMessage } : {}),
+          ...(confirmation.selectedOptionId ? { selectedOptionId: confirmation.selectedOptionId } : {}),
+        }) as unknown as ChatToolCallConfirmedAction
+    active.client.dispatch(this.target.chatId, action)
+  }
+
+  async respondToInput(submissionInput: AgentHostInputSubmission, authorize: () => Promise<void>): Promise<void> {
+    const submission = agentHostInputSubmissionSchema.parse(submissionInput)
+    await this.open()
+    await authorize()
+    const active = this.current
+    if (!active || !this.connected || this.readOnly) {
+      throw new Error('The original Agent Host is offline or read-only.')
+    }
+    const action = {
+      type: 'chat/inputCompleted',
+      requestId: submission.requestId,
+      response: submission.response,
+      ...(submission.answers ? { answers: submission.answers } : {}),
+    } as unknown as ChatInputCompletedAction
+    active.client.dispatch(this.target.chatId, action)
   }
 
   async cancel(turnId: string, authorize: () => Promise<void>): Promise<void> {

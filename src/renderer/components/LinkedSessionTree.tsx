@@ -1,6 +1,6 @@
 import { useEffect, useId, useRef, useState } from 'react'
 import type { DragEvent, KeyboardEvent } from 'react'
-import { agentHostKey, MAX_SESSION_TITLE_LENGTH } from '../../shared/agentHost'
+import { agentHostKey, agentProviderLabel, inferAgentHostProvider, MAX_SESSION_TITLE_LENGTH } from '../../shared/agentHost'
 import type { AgentHostHistoryTransfer, AgentHostSession } from '../../shared/agentHost'
 import { sessionBindingTitle } from '../chat/sessionBindings'
 import type { SessionBinding } from '../chat/sessionBindings'
@@ -340,6 +340,7 @@ export function LinkedSessionTree({ taskId, entries, manualLayout, activeKey, po
     const discovered = discoveredSessions.get(hostKey)
     const cached = cachedTitles?.[hostKey]
     const label = cached || discovered?.title || sessionBindingTitle(binding)
+    const sessionProvider = inferAgentHostProvider(binding.agentHost.sessionId, discovered?.provider)
     const progress = historyTransfers?.[hostKey]
     const transfer = progress && transferProgress(progress)
     const open = expansion.keys.has(key)
@@ -390,6 +391,7 @@ export function LinkedSessionTree({ taskId, entries, manualLayout, activeKey, po
             : transfer ? <span className="session-transfer-status" title={transfer.description}>
               <Icon name="loading" className="codicon-modifier-spin" /><span>{transfer.label}</span><strong>{transfer.percent}%</strong>
             </span> : <span className="session-machine" title={binding.owner.machineName}>
+              {sessionProvider === 'codex' && <span className="session-provider-badge">Codex</span>}
               <span title={binding.owner.machineName}>{machineLabel(binding.owner, aliases)}</span>
             </span>}
         </button>}
@@ -397,6 +399,7 @@ export function LinkedSessionTree({ taskId, entries, manualLayout, activeKey, po
       {open && <div id={detailsId} className="session-details" role="group" aria-label={`Details for ${label}`}>
         <dl>
           <dt>Title</dt><dd>{label}</dd>
+          <dt>Harness</dt><dd>{agentProviderLabel(sessionProvider, binding.agentHost.sessionId)}</dd>
           <dt>Session</dt><dd>{binding.id}</dd>
           <dt>Chat</dt><dd>{binding.agentHost.chatId}</dd>
           {machineLabel(binding.owner, aliases) !== binding.owner.machineName && <><dt>Alias</dt><dd>{machineLabel(binding.owner, aliases)}</dd></>}

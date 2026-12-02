@@ -6,12 +6,13 @@ import { AhpClient, RpcError } from '@microsoft/agent-host-protocol/client'
 import { AhpErrorCodes } from '@microsoft/agent-host-protocol'
 import type { CreateSessionParams, SessionState } from '@microsoft/agent-host-protocol'
 import { z } from 'zod'
-import type { AgentHostSession, AgentHostTarget } from '../shared/agentHost'
-import { agentHostProtocolDescription, agentHostProtocolVersions } from '../shared/agentHost'
+import type { AgentHostInputSubmission, AgentHostSession, AgentHostTarget, AgentHostToolConfirmation, SupportedAgentHostProvider } from '../shared/agentHost'
+import { agentHostProtocolDescription, agentHostProtocolVersions, isSupportedAgentHostProvider } from '../shared/agentHost'
 import type { AgentHostCreationHost } from '../shared/agentHostCreation'
 import type { SessionOwner } from '../shared/sessionBindings'
 import { AgentHostConnection } from './agentHostConnection'
-import { agentHostAdvertisedVersionSchema, agentHostChatIdSchema, agentHostIdSchema, agentHostKey, agentHostSessionIdSchema, agentHostSessionSchema, agentHostTargetSchema, requireAgentHostProtocolVersion } from './agentHostProtocol'
+import type { CodexAhpHost } from './codex/codexAhpHost'
+import { agentHostAdvertisedVersionSchema, agentHostChatIdSchema, agentHostIdSchema, agentHostKey, agentHostSessionIdSchema, agentHostSessionSchema, agentHostTargetSchema, requireAgentHostProtocolVersion, supportedAgentHostProviderSchema } from './agentHostProtocol'
 import type { AgentHostEndpoint } from './agentHostProtocol'
 import { connectLocalAgentHost, discoverAgentHosts } from './agentHostTransport'
 import { canonicalPolicyRoot } from './linkedSessionPolicy'
@@ -34,12 +35,14 @@ export interface PreparedAgentHostCreation {
   close(): Promise<void>
 }
 
+void (undefined as unknown as AgentHostToolConfirmation | AgentHostInputSubmission)
+
 const creationChatSchema = z.object({
   resource: agentHostChatIdSchema, title: z.string(), status: z.number().int(), modifiedAt: z.iso.datetime(),
   interactivity: z.enum(['full', 'read-only', 'hidden']).optional(), workingDirectories: z.array(z.string()).max(1).optional(),
 })
 const creationSessionSchema = z.object({
-  provider: z.literal('copilotcli'), title: z.string(), lifecycle: z.enum(['creating', 'failed', 'ready']),
+  provider: supportedAgentHostProviderSchema, title: z.string(), lifecycle: z.enum(['creating', 'failed', 'ready']),
   workingDirectories: z.array(z.string()).max(1).optional(), chats: z.array(creationChatSchema).max(1000),
   defaultChat: agentHostChatIdSchema.optional(), creationError: z.unknown().optional(),
 })
@@ -89,11 +92,45 @@ const sensitiveLocationSchema = z.object({
   isDirectory: z.boolean(),
 }).strict()
 
-function creationConfig(value: unknown): Record<string, unknown> {
+function creationConfig(value: unknown, provider: SupportedAgentHostProvider = 'copilotcli'): Record<string, unknown> {
   const result = resolvedConfigSchema.safeParse(value)
   if (!result.success) throw new AgentHostCreationError('The Host did not provide a supported native session configuration.')
   const { schema, values } = result.data
   if (Object.keys(values).length > 32 || Buffer.byteLength(JSON.stringify(values)) > 32768) throw new AgentHostCreationError('The Host session configuration exceeds the supported limit.')
+  if (provider === 'codex') {
+    if (Object.hasOwn(values, 'isolation') && values.isolation !== 'folder') {
+      throw new AgentHostCreationError('The Host configuration did not honor explicit folder isolation. No native session was created outside the authorized folder.')
+    }
+    const codexSupported = new Set(['isolation', 'target', 'mode', 'codex.permissionsPreset', 'codex.approvalPolicy', 'codex.sandboxMode', 'permissions'])
+    const codexReadOnly = new Set(['availableApprovalModes', 'effectiveApprovalMode', 'sensitiveEditLocations'])
+    const label = (name: string) => /^[a-zA-Z][a-zA-Z0-9._-]{0,63}$/.test(name) ? ` (${name})` : ''
+    for (const name of schema.required ?? []) {
+      if (!codexSupported.has(name) || !Object.hasOwn(values, name)) {
+        throw new AgentHostCreationError(`The Host requires session configuration${label(name)} that this creation flow cannot supply. Configure the Host explicitly before retrying.`)
+      }
+    }
+    const forwarded: Record<string, unknown> = {}
+    for (const [name, entry] of Object.entries(values)) {
+      const property = schema.properties[name]
+      const isMetadata = codexReadOnly.has(name)
+      if (!property || !matchesConfigType(entry, property)
+        || !codexSupported.has(name) && !(isMetadata && property.readOnly === true)
+        || property.enum && !property.enumDynamic && !property.enum.some((option) => JSON.stringify(option) === JSON.stringify(entry))) {
+        throw new AgentHostCreationError(`The Host resolved unsupported native session configuration${label(name)}. No configuration override was applied.`)
+      }
+      if (isMetadata) continue
+      if (name === 'target' && entry !== 'workspace'
+        || name === 'mode' && entry !== 'interactive' && entry !== 'plan' && entry !== 'default'
+        || name === 'codex.permissionsPreset' && entry !== 'default' && entry !== 'auto-review' && entry !== 'read-only'
+        || name === 'codex.approvalPolicy' && entry !== 'on-request' && entry !== 'untrusted'
+        || name === 'codex.sandboxMode' && entry !== 'read-only' && entry !== 'workspace-write'
+        || name === 'permissions' && !emptyPermissionsSchema.safeParse(entry).success) {
+        throw new AgentHostCreationError('The Host resolved configuration with elevated approval settings or a different execution target. No permission override was applied.')
+      }
+      forwarded[name] = entry
+    }
+    return forwarded
+  }
   if (values.isolation !== 'folder') throw new AgentHostCreationError('The Host configuration did not honor explicit folder isolation. No native session was created outside the authorized folder.')
   const supported = new Set(['isolation', 'target', 'branch', 'baseBranch', 'autoApprove', 'mode', 'sandboxEnabled', 'permissions'])
   const readOnlyMetadata = new Set(['availableApprovalModes', 'effectiveApprovalMode', 'sensitiveEditLocations'])
@@ -143,28 +180,55 @@ export class AgentHostRegistry {
   private closed = false
   private readonly knownCreationHosts = new Map<string, AgentHostCreationHost>()
 
-  constructor(private readonly directory: string, private readonly discovery: string[], private readonly owner: () => Promise<SessionOwner>) {}
+  constructor(
+    private readonly directory: string,
+    private readonly discovery: string[],
+    private readonly owner: () => Promise<SessionOwner>,
+    private readonly codexHost?: CodexAhpHost,
+  ) {}
 
-  get hasActiveWork(): boolean { return [...this.connections.values()].some((connection) => connection.hasActiveWork) }
+  get hasActiveWork(): boolean {
+    return Boolean(this.codexHost?.hasActiveWork) || [...this.connections.values()].some((connection) => connection.hasActiveWork)
+  }
 
   async creationOwner(): Promise<SessionOwner> { return sessionOwnerSchema.parse(await this.owner()) }
 
   async creationHosts(signal: AbortSignal): Promise<AgentHostCreationHost[]> {
     const endpoints = (await discoverAgentHosts(this.discovery)).slice(0, 128)
     const current = new Map<string, AgentHostCreationHost>()
-    await Promise.all(endpoints.map(async (endpoint) => {
-      const name = `Agent Host ${endpoint.instanceId.slice(0, 12)}`
-      try {
-        const connection = await this.creationClient(endpoint.instanceId, signal, endpoint)
+    await Promise.all([
+      ...endpoints.map(async (endpoint) => {
+        const name = `Agent Host ${endpoint.instanceId.slice(0, 12)}`
         try {
-          await this.requireCreationProvider(connection.client)
-          current.set(endpoint.instanceId, { hostId: endpoint.instanceId, name, available: true })
-        } finally { await connection.close() }
-      } catch (error) {
-        current.set(endpoint.instanceId, { hostId: endpoint.instanceId, name, available: false,
-          error: error instanceof AgentHostCreationError ? error.message : `This exact local Host is offline or does not support ${agentHostProtocolDescription}.` })
-      }
-    }))
+          const connection = await this.creationClient(endpoint.instanceId, signal, endpoint)
+          try {
+            const providers = await this.probeCreationProviders(connection.client)
+            const hasExtraProvider = providers.some((item) => item !== 'copilotcli')
+            current.set(endpoint.instanceId, {
+              hostId: endpoint.instanceId,
+              name,
+              available: true,
+              ...(hasExtraProvider ? { provider: providers[0], providers } : {}),
+            })
+          } finally { await connection.close() }
+        } catch (error) {
+          current.set(endpoint.instanceId, { hostId: endpoint.instanceId, name, available: false,
+            error: error instanceof AgentHostCreationError ? error.message : `This exact local Host is offline or does not support ${agentHostProtocolDescription}.` })
+        }
+      }),
+      (async () => {
+        if (!this.codexHost) return
+        const check = await this.codexHost.checkAvailability()
+        current.set(this.codexHost.hostId, {
+          hostId: this.codexHost.hostId,
+          name: 'Codex Harness (app-server)',
+          available: check.available,
+          provider: 'codex',
+          providers: ['codex'],
+          ...(check.error ? { error: check.error } : {}),
+        })
+      })(),
+    ])
     for (const host of await this.unavailableCreationHosts()) if (!current.has(host.hostId) && current.size < 128) current.set(host.hostId, host)
     for (const [id, host] of this.knownCreationHosts) if (!current.has(id) && current.size < 128) current.set(id, { ...host, available: false, error: 'This exact original Agent Host is no longer running.' })
     this.knownCreationHosts.clear()
@@ -200,6 +264,19 @@ export class AgentHostRegistry {
     const abort = new AbortController()
     // The WebSocket handshake and individual RPCs have deadlines, not the prepared connection's lifetime.
     const cancellation = AbortSignal.any([signal, abort.signal])
+    if (this.codexHost && hostId === this.codexHost.hostId) {
+      const check = await this.codexHost.checkAvailability()
+      if (!check.available) throw new AgentHostCreationError(check.error ?? 'The local Codex harness is not available.')
+      let client: AhpClient | undefined
+      const close = async () => { abort.abort(); await client?.shutdown() }
+      try {
+        client = new AhpClient(this.codexHost.connectClient(), { requestTimeoutMs: 5000 })
+        client.connect()
+        const initialized = await client.initialize({ clientId: randomUUID(), protocolVersions: [...agentHostProtocolVersions] })
+        requireAgentHostProtocolVersion(initialized.protocolVersion)
+        return { client, signal: cancellation, close }
+      } catch (error) { await close(); throw error }
+    }
     const endpoint = advertised ?? (await discoverAgentHosts(this.discovery)).find((item) => item.instanceId === hostId)
     if (!endpoint) throw new AgentHostCreationError('The exact selected Agent Host is not running. No replacement Host was selected.')
     let client: AhpClient | undefined
@@ -213,18 +290,35 @@ export class AgentHostRegistry {
     } catch (error) { await close(); throw error }
   }
 
-  private async requireCreationProvider(client: AhpClient): Promise<void> {
+  private async probeCreationProviders(client: AhpClient): Promise<SupportedAgentHostProvider[]> {
     const result = await client.request('subscribe', { channel: 'ahp-root://' })
     const root = z.object({ agents: z.array(z.object({ provider: z.string() })).max(128) }).safeParse(result.snapshot?.state)
-    if (result.snapshot?.resource !== 'ahp-root://' || !root.success || !root.data.agents.some((agent) => agent.provider === 'copilotcli')) {
+    const providers = result.snapshot?.resource === 'ahp-root://' && root.success
+      ? root.data.agents.map((agent) => agent.provider).filter(isSupportedAgentHostProvider)
+      : []
+    if (!providers.length) {
       throw new AgentHostCreationError('The selected Host does not advertise the supported copilotcli provider.')
+    }
+    await client.unsubscribe('ahp-root://')
+    return providers
+  }
+
+  private async requireCreationProvider(client: AhpClient, expected: SupportedAgentHostProvider = 'copilotcli'): Promise<void> {
+    const result = await client.request('subscribe', { channel: 'ahp-root://' })
+    const root = z.object({ agents: z.array(z.object({ provider: z.string() })).max(128) }).safeParse(result.snapshot?.state)
+    if (result.snapshot?.resource !== 'ahp-root://' || !root.success || !root.data.agents.some((agent) => agent.provider === expected)) {
+      throw new AgentHostCreationError(`The selected Host does not advertise the supported ${expected} provider.`)
     }
     await client.unsubscribe('ahp-root://')
   }
 
   async prepareCreation(hostId: string, sessionId: string, root: string, signal: AbortSignal, traceId: string = randomUUID()): Promise<PreparedAgentHostCreation> {
     agentHostSessionIdSchema.parse(sessionId)
-    if (!sessionId.startsWith('copilotcli:/')) throw new AgentHostCreationError('Creation requires a native copilotcli session identity.')
+    const provider: SupportedAgentHostProvider = sessionId.startsWith('codex:/')
+      ? 'codex'
+      : sessionId.startsWith('copilotcli:/')
+        ? 'copilotcli'
+        : (() => { throw new AgentHostCreationError('Creation requires a native copilotcli or codex session identity.') })()
     const canonical = await canonicalPolicyRoot(root)
     const owner = await this.creationOwner()
     let connection: Awaited<ReturnType<AgentHostRegistry['creationClient']>> | undefined
@@ -239,13 +333,13 @@ export class AgentHostRegistry {
       connection = await this.creationClient(hostId, signal)
       const preparedConnection = connection
       advance('root')
-      await this.requireCreationProvider(preparedConnection.client)
+      await this.requireCreationProvider(preparedConnection.client, provider)
       advance('configuration')
       const workingDirectory = pathToFileURL(canonical).href
-      const resolved = await preparedConnection.client.request('resolveSessionConfig', { channel: 'ahp-root://', provider: 'copilotcli', workingDirectory, config: { isolation: 'folder' } })
-      const config = creationConfig(resolved)
+      const resolved = await preparedConnection.client.request('resolveSessionConfig', { channel: 'ahp-root://', provider, workingDirectory, config: { isolation: 'folder' } })
+      const config = creationConfig(resolved, provider)
       advance('validation')
-      const command: CreateSessionParams = { channel: sessionId, provider: 'copilotcli', workingDirectories: [workingDirectory], config }
+      const command: CreateSessionParams = { channel: sessionId, provider, workingDirectories: [workingDirectory], config }
       let dispatched = false
       return {
         get dispatched() { return dispatched },
@@ -275,6 +369,11 @@ export class AgentHostRegistry {
   async inspectCreation(hostId: string, sessionId: string, root: string, signal: AbortSignal, chatId?: string, nativeAcknowledged = false): Promise<AgentHostCreationInspection> {
     agentHostSessionIdSchema.parse(sessionId)
     const owner = await this.creationOwner()
+    if (this.codexHost && hostId === this.codexHost.hostId) {
+      const connection = await this.creationClient(hostId, signal)
+      try { return await this.inspectCreatedSession(connection.client, sessionId, root, owner, chatId, nativeAcknowledged) }
+      finally { await connection.close() }
+    }
     const endpoints = await discoverAgentHosts(this.discovery)
     const endpoint = endpoints.find((item) => item.instanceId === hostId)
       ?? (chatId ? await this.resolveEndpoint({ sessionId, chatId, owner }, endpoints, signal) : undefined)
@@ -303,7 +402,8 @@ export class AgentHostRegistry {
       throw new AgentHostCreationError('The created chat snapshot does not match the verified session chat.')
     }
     if (chat.data.workingDirectories) await this.verifyCreationDirectory(chat.data.workingDirectories, root)
-    const session = agentHostSessionSchema.parse({ sessionId, chatId, owner, title: 'New Copilot chat', provider: 'copilotcli', updatedAt: chat.data.modifiedAt, canSend: true })
+    const defaultTitle = state.provider === 'codex' ? 'New Codex chat' : 'New Copilot chat'
+    const session = agentHostSessionSchema.parse({ sessionId, chatId, owner, title: defaultTitle, provider: state.provider, updatedAt: chat.data.modifiedAt, canSend: true })
     // Native empty drafts are GC'd after their last subscriber leaves. Hand off before closing this probe.
     const localConnection = await this.connection({ sessionId, chatId, owner })
     const release = localConnection.retain()
@@ -322,7 +422,10 @@ export class AgentHostRegistry {
     const skipMessage = 'Some local Agent Host sessions could not be read and were skipped.'
     const cleanupMessage = 'Some local Agent Host session subscriptions could not be released.'
     const hostMessage = `A local Agent Host could not be read. Check that it is running and supports ${agentHostProtocolDescription}.`
-    const endpoints = await discoverAgentHosts(this.discovery)
+    const [endpoints, codexResult] = await Promise.all([
+      discoverAgentHosts(this.discovery),
+      this.listCodexSessions(owner),
+    ])
     const hostResults = await Promise.all(endpoints.map(async (endpoint) => {
       const hostSessions: AgentHostSession[] = []
       const hostWarnings = new Set<string>()
@@ -337,11 +440,11 @@ export class AgentHostRegistry {
         let cursor: string | undefined
         do {
           const catalog = await activeClient.request('listSessions', { channel: 'ahp-root://', limit: 100, ...(cursor ? { cursor } : {}) })
-          const copilotItems = catalog.items.filter((item) => item.provider === 'copilotcli')
+          const supportedItems = catalog.items.filter((item) => isSupportedAgentHostProvider(item.provider))
           const batchSize = 16
-          for (let offset = 0; offset < copilotItems.length && hostSessions.length < 1000; offset += batchSize) {
+          for (let offset = 0; offset < supportedItems.length && hostSessions.length < 1000; offset += batchSize) {
             const remainingBudget = 1000 - hostSessions.length
-            const batch = copilotItems.slice(offset, offset + Math.min(batchSize, remainingBudget))
+            const batch = supportedItems.slice(offset, offset + Math.min(batchSize, remainingBudget))
             const inspected = await Promise.all(batch.map(async (item) => {
               const summaryChats = (item as { chats?: unknown; modifiedAt?: unknown; createdAt?: unknown }).chats
               const summaryModifiedAt = (item as { modifiedAt?: unknown }).modifiedAt
@@ -378,7 +481,7 @@ export class AgentHostRegistry {
                 const result = await activeClient.request('subscribe', { channel: item.resource })
                 subscribed = true
                 const state = result.snapshot?.state as SessionState | undefined
-                if (result.snapshot?.resource !== item.resource || state?.provider !== 'copilotcli' || !Array.isArray(state.chats)) {
+                if (result.snapshot?.resource !== item.resource || !isSupportedAgentHostProvider(state?.provider) || !Array.isArray(state.chats)) {
                   throw new Error('The catalog session snapshot could not be verified.')
                 }
                 for (const chat of state.chats) {
@@ -425,11 +528,14 @@ export class AgentHostRegistry {
       return { hostSessions, hostWarnings }
     }))
 
-    const sessions: AgentHostSession[] = []
-    const warnings = new Set<string>()
+    const nativeCodexKeys = new Set(codexResult.sessions.map((session) => agentHostKey(session)))
+    const sessions: AgentHostSession[] = [...codexResult.sessions]
+    const warnings = new Set<string>(codexResult.warnings)
     for (const { hostSessions, hostWarnings } of hostResults) {
       for (const warning of hostWarnings) warnings.add(warning)
       for (const session of hostSessions) {
+        // Native CodexAhpHost owns codex:/ sessions when available; ignore duplicate VS Code scans of ~/.codex.
+        if (nativeCodexKeys.has(agentHostKey(session))) continue
         if (sessions.length < 1000) sessions.push(session)
       }
     }
@@ -437,6 +543,56 @@ export class AgentHostRegistry {
     for (const session of sessions) counts.set(agentHostKey(session), (counts.get(agentHostKey(session)) ?? 0) + 1)
     if ([...counts.values()].some((count) => count > 1)) warnings.add('Some chats are available on multiple local Agent Hosts. Close duplicate Hosts on the owner device before selecting those chats.')
     return { sessions: sessions.filter((session) => counts.get(agentHostKey(session)) === 1), warnings: [...warnings] }
+  }
+
+  private async listCodexSessions(owner: SessionOwner): Promise<{ sessions: AgentHostSession[]; warnings: string[] }> {
+    if (!this.codexHost) return { sessions: [], warnings: [] }
+    const check = await this.codexHost.checkAvailability()
+    if (!check.available) return { sessions: [], warnings: [] }
+    const sessions: AgentHostSession[] = []
+    const warnings: string[] = []
+    let client: AhpClient | undefined
+    try {
+      client = new AhpClient(this.codexHost.connectClient(), { requestTimeoutMs: 10_000 })
+      client.connect()
+      await client.initialize({ clientId: randomUUID(), protocolVersions: [...agentHostProtocolVersions] })
+      let cursor: string | undefined
+      do {
+        const catalog = await client.request('listSessions', { channel: 'ahp-root://', limit: 100, ...(cursor ? { cursor } : {}) })
+        for (const item of catalog.items) {
+          if (item.provider !== 'codex') continue
+          const summaryChats = (item as { chats?: unknown; modifiedAt?: unknown; createdAt?: unknown }).chats
+          const summaryModifiedAt = (item as { modifiedAt?: unknown }).modifiedAt
+          const summaryCreatedAt = (item as { createdAt?: unknown }).createdAt
+          if (!Array.isArray(summaryChats) || typeof summaryModifiedAt !== 'string') continue
+          for (const rawChat of summaryChats) {
+            if (!rawChat || typeof rawChat !== 'object') continue
+            const chat = rawChat as { resource?: unknown; title?: unknown; interactivity?: unknown; modifiedAt?: unknown }
+            if (chat.interactivity === 'hidden' || typeof chat.resource !== 'string') continue
+            const updatedAt = typeof chat.modifiedAt === 'string' && chat.modifiedAt ? chat.modifiedAt : summaryModifiedAt
+            sessions.push(agentHostSessionSchema.parse({
+              sessionId: item.resource,
+              chatId: chat.resource,
+              owner,
+              title: ((typeof chat.title === 'string' && chat.title) || item.title || 'Codex chat').slice(0, 2000),
+              provider: 'codex',
+              updatedAt,
+              ...(typeof summaryCreatedAt === 'string' && summaryCreatedAt ? { createdAt: summaryCreatedAt.slice(0, 100) } : {}),
+              canSend: chat.interactivity !== 'read-only',
+            }))
+            if (sessions.length >= 500) break
+          }
+          if (sessions.length >= 500) break
+        }
+        if (catalog.nextCursor === cursor) break
+        cursor = catalog.nextCursor
+      } while (cursor && sessions.length < 500)
+    } catch {
+      warnings.push('Local Codex app-server sessions could not be read. Check your Codex installation or sign-in status.')
+    } finally {
+      await client?.shutdown()
+    }
+    return { sessions, warnings }
   }
 
   private async resolveEndpoint(target: AgentHostTarget, endpoints: AgentHostEndpoint[], signal: AbortSignal): Promise<AgentHostEndpoint> {
@@ -447,7 +603,7 @@ export class AgentHostRegistry {
         try {
           const { snapshot } = await probe.client.request('subscribe', { channel: target.sessionId })
           const session = snapshot?.state as SessionState | undefined
-          if (snapshot?.resource !== target.sessionId || session?.provider !== 'copilotcli'
+          if (snapshot?.resource !== target.sessionId || !isSupportedAgentHostProvider(session?.provider)
             || !session.chats?.some((chat) => chat.resource === target.chatId && chat.interactivity !== 'hidden')) return undefined
           const chat = await probe.client.request('subscribe', { channel: target.chatId })
           return chat.snapshot?.resource === target.chatId ? endpoint : undefined
@@ -461,6 +617,27 @@ export class AgentHostRegistry {
     if (matches.length !== 1) throw new Error(matches.length ? 'The original chat is available on multiple local Agent Hosts. Close duplicate Hosts on the owner device before reconnecting.'
       : 'The original chat is unavailable on the current local Agent Hosts. No replacement session was selected.')
     return matches[0]
+  }
+
+  private async canConnectViaCodexHost(target: AgentHostTarget, signal: AbortSignal): Promise<boolean> {
+    if (!this.codexHost || !target.sessionId.startsWith('codex:/')) return false
+    const check = await this.codexHost.checkAvailability()
+    if (!check.available) return false
+    const probe = await this.creationClient(this.codexHost.hostId, signal)
+    try {
+      const { snapshot } = await probe.client.request('subscribe', { channel: target.sessionId })
+      const session = snapshot?.state as SessionState | undefined
+      if (snapshot?.resource !== target.sessionId || session?.provider !== 'codex'
+        || !session.chats?.some((chat) => chat.resource === target.chatId && chat.interactivity !== 'hidden')) {
+        return false
+      }
+      const chat = await probe.client.request('subscribe', { channel: target.chatId })
+      return chat.snapshot?.resource === target.chatId
+    } catch {
+      return false
+    } finally {
+      await probe.close()
+    }
   }
 
   async connection(value: AgentHostTarget): Promise<AgentHostConnection> {
@@ -482,6 +659,9 @@ export class AgentHostRegistry {
       throw new Error('Agent Host connection limit reached.')
     }
     connection = new AgentHostConnection(target, this.directory, async (signal) => {
+      if (this.codexHost && await this.canConnectViaCodexHost(target, signal)) {
+        return this.codexHost.connectClient()
+      }
       const endpoints = await discoverAgentHosts(this.discovery)
       const endpoint = await this.resolveEndpoint(target, endpoints, signal)
       return connectLocalAgentHost(endpoint, signal)
@@ -509,7 +689,7 @@ export class AgentHostRegistry {
     try {
       await connection.open()
       const state = connection.snapshot(target.sessionId).state as SessionState
-      if (state.provider !== 'copilotcli') throw new Error('This build supports Copilot Agent Host sessions only.')
+      if (!isSupportedAgentHostProvider(state.provider)) throw new Error('This build supports Copilot and Codex Agent Host sessions only.')
       const chat = connection.view.chat!
       return agentHostSessionSchema.parse({ ...target, title: (chat.title || state.title || 'Untitled chat').slice(0, 2000), provider: state.provider, updatedAt: chat.modifiedAt, canSend: chat.interactivity !== 'read-only' && chat.interactivity !== 'hidden' })
     } finally { release() }
@@ -519,6 +699,6 @@ export class AgentHostRegistry {
     this.closed = true
     const active = [...this.connections.values()]
     this.connections.clear()
-    await Promise.all([...active.map((connection) => connection.close()), ...this.closing.values()])
+    await Promise.all([...active.map((connection) => connection.close()), ...this.closing.values(), this.codexHost?.close()])
   }
 }

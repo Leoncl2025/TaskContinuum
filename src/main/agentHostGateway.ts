@@ -9,7 +9,7 @@ import { chatSubmissionSchema, MAX_CHAT_TEXT_LENGTH } from '../shared/chatAttach
 import type { ChatImageAttachment } from '../shared/chatAttachments'
 import { COLLABORATION_LIMITS, CollaborationError, RELAYED_COLLABORATION_SOURCE_KEY, taskContinuumCollaborationMetaSchema, taskContinuumCollaborationSendMetaSchema } from '../shared/sessionCollaboration'
 import type { RelayedCollaborationSource, TaskContinuumCollaborationMeta } from '../shared/sessionCollaboration'
-import { AgentHostProtocolError, agentHostAdvertisedVersionSchema, agentHostModelSelectionSchema, agentHostTargetSchema, agentHostTerminalIdSchema, requireAgentHostProtocolVersion } from './agentHostProtocol'
+import { AgentHostProtocolError, agentHostAdvertisedVersionSchema, agentHostInputSubmissionSchema, agentHostModelSelectionSchema, agentHostTargetSchema, agentHostTerminalIdSchema, agentHostToolConfirmationSchema, requireAgentHostProtocolVersion } from './agentHostProtocol'
 import { AGENT_HOST_TRACE_HEADER, agentHostDiagnosticChannel, agentHostDiagnosticMethod, logAgentHostDiagnostic, withAgentHostDiagnosticTrace } from './agentHostDiagnostics'
 import type { AgentHostDiagnosticDetails } from './agentHostDiagnostics'
 import type { AgentHostConnection } from './agentHostConnection'
@@ -720,6 +720,52 @@ export function attachAgentHostGateway(server: Server, options: AgentHostGateway
                   } else if (params.action.type === 'chat/turnCancelled') {
                     const action = z.object({ type: z.literal('chat/turnCancelled'), turnId: z.string().min(1).max(200), duration: z.number().nonnegative() }).strict().parse(params.action)
                     await connection.cancel(action.turnId, async () => { await requestAuthorization(true) })
+                  } else if (params.action.type === 'chat/toolCallConfirmed') {
+                    const raw = params.action as Record<string, unknown>
+                    const confirmation = agentHostToolConfirmationSchema.parse({
+                      turnId: raw.turnId,
+                      toolCallId: raw.toolCallId,
+                      approved: raw.approved,
+                      ...(typeof raw.selectedOptionId === 'string' ? { selectedOptionId: raw.selectedOptionId } : {}),
+                      ...(typeof raw.reasonMessage === 'string' ? { reasonMessage: raw.reasonMessage } : {}),
+                    })
+                    step = 'native'
+                    await connection.confirmToolCall(confirmation, async () => { await requestAuthorization(true) })
+                  } else if (params.action.type === 'chat/toolCallResultConfirmed') {
+                    const raw = params.action as Record<string, unknown>
+                    const confirmation = agentHostToolConfirmationSchema.parse({
+                      turnId: raw.turnId,
+                      toolCallId: raw.toolCallId,
+                      approved: raw.approved,
+                      resultConfirmation: true,
+                    })
+                    step = 'native'
+                    await connection.confirmToolCall(confirmation, async () => { await requestAuthorization(true) })
+                  } else if (params.action.type === 'chat/inputCompleted') {
+                    const raw = params.action as Record<string, unknown>
+                    const submission = agentHostInputSubmissionSchema.parse({
+                      requestId: raw.requestId,
+                      response: raw.response,
+                      ...(raw.answers !== undefined ? { answers: raw.answers } : {}),
+                    })
+                    step = 'native'
+                    await connection.respondToInput(submission, async () => { await requestAuthorization(true) })
+                  } else if (params.action.type === 'chat/pendingMessageSet' && params.action.kind === 'steering') {
+                    const action = z.object({
+                      type: z.literal('chat/pendingMessageSet'),
+                      kind: z.literal('steering'),
+                      id: z.uuid(),
+                      message: z.object({
+                        text: z.string().max(MAX_CHAT_TEXT_LENGTH),
+                        origin: z.object({ kind: z.literal('user') }).strict(),
+                        attachments: z.array(z.object({ type: z.literal('embeddedResource'), label: z.string().max(200), displayKind: z.literal('image'), contentType: z.string(), data: z.string(), _meta: z.object({ taskcontinuumImageId: z.uuid() }).strict() }).strict()).max(4).optional(),
+                        _meta: z.unknown().optional(),
+                      }).strict(),
+                    }).strict().parse(params.action)
+                    const images = action.message.attachments?.map((image) => ({ id: image._meta.taskcontinuumImageId, name: image.label, mimeType: image.contentType, data: image.data })) as ChatImageAttachment[] | undefined
+                    const command = chatSubmissionSchema.parse({ id: action.id, text: action.message.text, ...(images?.length ? { images } : {}) })
+                    step = 'native'
+                    await connection.steer(command.id, command.text, command.images, async () => { await requestAuthorization(true) }, access.actor)
                   } else throw new Error('This action is not available through the session gateway.')
                 }
                 result ??= {}
