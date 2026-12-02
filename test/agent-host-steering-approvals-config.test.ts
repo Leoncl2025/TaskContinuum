@@ -40,7 +40,7 @@ async function tempDir(prefix: string): Promise<string> {
   return dir
 }
 
-async function setupGatewayFixture(protocolVersion = '1.1.0', nativeTools?: TaskContinuumAgentHostTools) {
+async function setupGatewayFixture(protocolVersion = '1.1.0', nativeTools?: TaskContinuumAgentHostTools, ownerConfirmationTimeoutMs?: number) {
   const root = await tempDir('ahp11-gateway')
   const host = await startAgentHostFixture(undefined, protocolVersion)
   cleanups.push(() => host.close())
@@ -110,6 +110,8 @@ async function setupGatewayFixture(protocolVersion = '1.1.0', nativeTools?: Task
     join(root, 'owner-cache'),
     (signal) => connectLocalAgentHost(host.endpoint, signal),
     true,
+    undefined,
+    ownerConfirmationTimeoutMs,
   )
   cleanups.push(() => ownerConnection.close())
 
@@ -1679,5 +1681,263 @@ describe('AHP 1.1 steering, queueing, remote approvals/elicitations, and per-cha
       expect(done?.result).toMatchObject({ success: true, structuredContent: { result: { via: 'conn1' } } })
     })
     expect(relayConn1).toHaveBeenCalledTimes(2)
+  })
+
+  it('retains relays across mid-probe subsequent submissions and delayed Phase 2 echoes after confirmation timeout', async () => {
+    const relayCaller = vi.fn(async () => ({ result: { survived: true } }))
+    const ownerTools = new TaskContinuumAgentHostTools(() => {
+      throw new Error('Owner workspace must never execute remote caller tools.')
+    })
+    let delayOwnerNativeEchoForId: string | undefined
+    let wakeOwnerDelayedEcho: (() => void) | undefined
+    const root = await tempDir('ahp11-probe-timeout')
+    const host = await startAgentHostFixture(undefined, '1.1.0')
+    cleanups.push(() => host.close())
+    const owner = { clientId: randomUUID(), machineName: 'Owner-Host', username: 'owner' }
+    const caller = { clientId: randomUUID(), machineName: 'Caller-Studio', username: 'alice' }
+    const target: AgentHostTarget = {
+      sessionId: host.sessionId,
+      chatId: host.chatId,
+      owner: { clientId: owner.clientId, machineName: owner.machineName },
+    }
+    const ownerConnection = new AgentHostConnection(
+      target,
+      join(root, 'owner-cache'),
+      async (signal) => {
+        const inner = await connectLocalAgentHost(host.endpoint, signal)
+        const heldFrames: Awaited<ReturnType<typeof inner.recv>>[] = []
+        let pendingInner: ReturnType<typeof inner.recv> | undefined
+        const nextInner = () => {
+          pendingInner ??= inner.recv().finally(() => { pendingInner = undefined })
+          return pendingInner
+        }
+        return {
+          send: (msg) => inner.send(msg),
+          close: () => inner.close(),
+          async recv() {
+            while (true) {
+              if (!delayOwnerNativeEchoForId && heldFrames.length > 0) return heldFrames.shift()!
+              const raced = await Promise.race([
+                nextInner().then((frame) => ({ kind: 'frame' as const, frame })),
+                new Promise<{ kind: 'wake' }>((resolveWake) => { wakeOwnerDelayedEcho = () => resolveWake({ kind: 'wake' }) }),
+              ])
+              if (raced.kind === 'wake') continue
+              const frame = raced.frame
+              if (!frame) return heldFrames.shift() ?? null
+              if (
+                delayOwnerNativeEchoForId
+                && frame.kind === 'text'
+                && frame.text.includes('"type":"chat/pendingMessageSet"')
+                && frame.text.includes(delayOwnerNativeEchoForId)
+              ) {
+                heldFrames.push(frame)
+                continue
+              }
+              return frame
+            }
+          },
+        }
+      },
+      true,
+      undefined,
+      80,
+    )
+    cleanups.push(() => ownerConnection.close())
+
+    const token = 't'.repeat(43)
+    const server = createServer()
+    const gateway = attachAgentHostGateway(server, {
+      port: () => (server.address() as { port: number } | null)?.port,
+      nativeTools: ownerTools,
+      authorize: async (suppliedToken, requestedTarget) => {
+        if (suppliedToken !== token || requestedTarget.chatId !== target.chatId) throw new Error('Unauthorized.')
+        return { canSend: true, actor: caller, taskIds: ['T-0072'] }
+      },
+      connection: async () => {
+        await ownerConnection.open()
+        return ownerConnection
+      },
+    })
+    server.listen(0, '127.0.0.1')
+    await once(server, 'listening')
+    const port = (server.address() as { port: number }).port
+    cleanups.push(async () => {
+      gateway.close()
+      await new Promise<void>((resolveClose) => server.close(() => resolveClose()))
+    })
+    const gatewayUrl = `ws://127.0.0.1:${port}/device/agent-host?target=${Buffer.from(JSON.stringify(target)).toString('base64url')}`
+
+    let holdAllCallerActionsAfterRemove = false
+    let holdAfterRemoveId: string | undefined
+    let wakeCallerHeld: (() => void) | undefined
+    const callerHeldFrames: Awaited<ReturnType<Awaited<ReturnType<typeof connectAgentHostWebSocket>>['recv']>>[] = []
+    const callerConn = new AgentHostConnection(
+      target,
+      join(root, 'caller-cache'),
+      async (signal) => {
+        const inner = await connectAgentHostWebSocket(
+          gatewayUrl,
+          { headers: { Host: `127.0.0.1:${port}`, Authorization: `Bearer ${token}` } },
+          signal,
+        )
+        let pendingInner: ReturnType<typeof inner.recv> | undefined
+        const nextInner = () => {
+          pendingInner ??= inner.recv().finally(() => { pendingInner = undefined })
+          return pendingInner
+        }
+        return {
+          send: (msg) => inner.send(msg),
+          close: () => inner.close(),
+          async recv() {
+            while (true) {
+              if (!holdAllCallerActionsAfterRemove && callerHeldFrames.length > 0) return callerHeldFrames.shift()!
+              const raced = await Promise.race([
+                nextInner().then((frame) => ({ kind: 'frame' as const, frame })),
+                new Promise<{ kind: 'wake' }>((resolveWake) => { wakeCallerHeld = () => resolveWake({ kind: 'wake' }) }),
+              ])
+              if (raced.kind === 'wake') continue
+              const frame = raced.frame
+              if (!frame) return callerHeldFrames.shift() ?? null
+              if (frame.kind === 'text' && frame.text.includes('"method":"action"')) {
+                if (holdAllCallerActionsAfterRemove) {
+                  callerHeldFrames.push(frame)
+                  continue
+                }
+                if (holdAfterRemoveId && frame.text.includes('"type":"chat/pendingMessageRemoved"') && frame.text.includes(holdAfterRemoveId)) {
+                  holdAllCallerActionsAfterRemove = true
+                  holdAfterRemoveId = undefined
+                }
+              }
+              return frame
+            }
+          },
+        }
+      },
+      false,
+      relayCaller,
+    )
+    cleanups.push(() => callerConn.close())
+    await callerConn.open()
+
+    const registration = () => (host.dispatches as SessionActiveClientSetAction[]).find((a) => a.type === 'session/activeClientSet')
+    await vi.waitFor(() => expect(registration()).toBeDefined())
+    const clientId = registration()!.activeClient.clientId
+
+    const turnInitial = randomUUID()
+    host.action({
+      type: 'chat/turnStarted',
+      turnId: turnInitial,
+      startedAt: '2026-12-02T12:00:00.000Z',
+      message: { text: 'Initial busy turn', origin: { kind: MessageKind.User } },
+    })
+    await vi.waitFor(() => expect(callerConn.view.chat?.activeTurn?.id).toBe(turnInitial))
+
+    // Scenario 1: Edit `idA` succeeds (`accepted`), client receives Phase 1 `chat/pendingMessageRemoved` (with `taskcontinuumEditProbe`),
+    // while Phase 2 `chat/pendingMessageSet(idA)` is still held in flight; submitting `idB` right now MUST NOT prune `idA`'s relay!
+    const idA = randomUUID()
+    const idB = randomUUID()
+    await callerConn.setPendingMessage(idA, 'queued', 'Original A', undefined, async () => {}, caller)
+    await vi.waitFor(() => expect(callerConn.view.chat?.queuedMessages?.map((m) => m.id)).toEqual([idA]))
+
+    holdAfterRemoveId = idA
+    await callerConn.updatePendingMessage(idA, { expectedKind: 'queued', text: 'Edited A' }, async () => {})
+    // Wait until Phase 1 removal has been applied on callerConn while subsequent FIFO stream actions (Phase 2 re-insertion) are held!
+    await vi.waitFor(() => {
+      expect(callerConn.view.chat?.queuedMessages ?? []).toEqual([])
+      expect(callerHeldFrames.length).toBeGreaterThanOrEqual(1)
+    })
+
+    await callerConn.setPendingMessage(idB, 'queued', 'Submitted while A is temporarily invisible', undefined, async () => {}, caller)
+    holdAllCallerActionsAfterRemove = false
+    wakeCallerHeld?.()
+    await vi.waitFor(() => expect(callerConn.view.chat?.queuedMessages?.map((m) => m.id)).toEqual([idA, idB]))
+
+    const turnFromA = randomUUID()
+    host.action({ type: 'chat/turnComplete', turnId: turnInitial, duration: 10 })
+    host.action({
+      type: 'chat/turnStarted',
+      turnId: turnFromA,
+      queuedMessageId: idA,
+      startedAt: '2026-12-02T12:00:01.000Z',
+      message: { text: 'Edited A', origin: { kind: MessageKind.User }, _meta: { taskcontinuumActor: caller } },
+    })
+    const toolCallA = randomUUID()
+    host.sessionAction({
+      type: 'session/inputNeededSet',
+      request: {
+        kind: 'toolClientExecution' as SessionInputRequestKind.ToolClientExecution,
+        id: toolCallA,
+        turnId: turnFromA,
+        clientId,
+        chat: target.chatId,
+        toolCall: {
+          status: 'running' as ToolCallStatus.Running,
+          toolCallId: toolCallA,
+          toolName: 'taskcontinuum_collaboration_list_sessions',
+          displayName: 'List sessions',
+          invocationMessage: 'Listing sessions',
+          confirmed: 'not-needed' as never,
+          contributor: { kind: 'client' as ToolCallContributorKind.Client, clientId },
+          toolInput: '{}',
+        },
+      },
+    })
+    await vi.waitFor(() => {
+      const done = (host.dispatches as ChatToolCallCompleteAction[]).find(
+        (item) => item.type === 'chat/toolCallComplete' && item.toolCallId === toolCallA,
+      )
+      expect(done?.result).toMatchObject({ success: true, structuredContent: { result: { survived: true } } })
+    })
+    expect(relayCaller).toHaveBeenCalledTimes(1)
+
+    // Scenario 2: Phase 2 echo on Owner is delayed past `confirmationTimeoutMs` (80ms) while connection stays online:
+    // `updatePendingMessage` rejects with `unconfirmed`, then the delayed Native echo arrives and `idB` promotes —
+    // Owner MUST still retain `idB`'s relay and execute the tool call on `callerConn`!
+    delayOwnerNativeEchoForId = idB
+    await expect(
+      callerConn.updatePendingMessage(idB, { expectedKind: 'queued', text: 'Edited B with delayed Native echo' }, async () => {}),
+    ).rejects.toMatchObject({ reason: 'unconfirmed' })
+
+    delayOwnerNativeEchoForId = undefined
+    wakeOwnerDelayedEcho?.()
+    await vi.waitFor(() => expect(callerConn.view.chat?.queuedMessages?.map((m) => m.message.text)).toEqual(['Edited B with delayed Native echo']))
+
+    const turnFromB = randomUUID()
+    host.action({ type: 'chat/turnComplete', turnId: turnFromA, duration: 10 })
+    host.action({
+      type: 'chat/turnStarted',
+      turnId: turnFromB,
+      queuedMessageId: idB,
+      startedAt: '2026-12-02T12:00:02.000Z',
+      message: { text: 'Edited B with delayed Native echo', origin: { kind: MessageKind.User }, _meta: { taskcontinuumActor: caller } },
+    })
+    const toolCallB = randomUUID()
+    host.sessionAction({
+      type: 'session/inputNeededSet',
+      request: {
+        kind: 'toolClientExecution' as SessionInputRequestKind.ToolClientExecution,
+        id: toolCallB,
+        turnId: turnFromB,
+        clientId,
+        chat: target.chatId,
+        toolCall: {
+          status: 'running' as ToolCallStatus.Running,
+          toolCallId: toolCallB,
+          toolName: 'taskcontinuum_collaboration_list_sessions',
+          displayName: 'List sessions',
+          invocationMessage: 'Listing sessions',
+          confirmed: 'not-needed' as never,
+          contributor: { kind: 'client' as ToolCallContributorKind.Client, clientId },
+          toolInput: '{}',
+        },
+      },
+    })
+    await vi.waitFor(() => {
+      const done = (host.dispatches as ChatToolCallCompleteAction[]).find(
+        (item) => item.type === 'chat/toolCallComplete' && item.toolCallId === toolCallB,
+      )
+      expect(done?.result).toMatchObject({ success: true, structuredContent: { result: { survived: true } } })
+    })
+    expect(relayCaller).toHaveBeenCalledTimes(2)
   })
 })

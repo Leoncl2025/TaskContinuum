@@ -124,6 +124,8 @@ type ActiveConnection = {
   remotePendingRelays?: Map<string, RelayToolToCaller>
   sentPendingIds?: Set<string>
   seenOnStreamPendingIds?: Set<string>
+  editProbePendingIds?: Set<string>
+  unconfirmedPendingIds?: Set<string>
   recentServerDequeuedIds?: Set<string>
   nativeActionGuards?: Map<number, InternalNativeActionGuard>
 }
@@ -179,7 +181,8 @@ export class AgentHostConnection {
   }
 
   constructor(readonly target: AgentHostTarget, directory: string, private readonly transport: (signal: AbortSignal, traceId: string) => Promise<AhpTransport>,
-    readonly isNative = false, private readonly executeRelayedTool?: ExecuteRelayedTool) {
+    readonly isNative = false, private readonly executeRelayedTool?: ExecuteRelayedTool,
+    private readonly confirmationTimeoutMs = TURN_CONFIRMATION_TIMEOUT_MS) {
     agentHostTargetSchema.parse(target)
     this.chat = new AgentHostChatState(target.chatId)
     this.file = join(directory, 'agent-host', createHash('sha256').update(agentHostKey(target)).digest('hex'))
@@ -402,8 +405,11 @@ export class AgentHostConnection {
     const chatValue = this.chat.value
     const liveIds = new Set<string>((chatValue?.queuedMessages ?? []).map((item) => item.id))
     if (chatValue?.steeringMessage?.id) liveIds.add(chatValue.steeringMessage.id)
+    for (const probeId of active.editProbePendingIds ?? []) liveIds.add(probeId)
+    for (const unconfirmedId of active.unconfirmedPendingIds ?? []) liveIds.add(unconfirmedId)
     for (const dequeuedId of active.recentServerDequeuedIds ?? []) liveIds.add(dequeuedId)
-    // Never prune an accepted pending ID whose `chat/pendingMessageSet` broadcast has not arrived on this connection's stream yet!
+    // Only reclaim IDs that were seen on the stream, are absent from the queue, and are neither temporarily invisible (`editProbePendingIds`)
+    // nor awaiting an unconfirmed delayed echo (`unconfirmedPendingIds`).
     if (active.sentPendingIds) {
       for (const candidateId of [...active.sentPendingIds]) {
         if (active.seenOnStreamPendingIds?.has(candidateId) && !liveIds.has(candidateId)) {
@@ -447,7 +453,7 @@ export class AgentHostConnection {
           ? new AgentHostInteractiveActionRejectedError('unconfirmed')
           : new Error('The Agent Host did not confirm the chat action in time.'),
       })
-    }, TURN_CONFIRMATION_TIMEOUT_MS)
+    }, this.confirmationTimeoutMs)
     timer.unref?.()
     const unlisten = this.listen(() => {
       if (this.current !== active || !this.connected) {
@@ -491,7 +497,7 @@ export class AgentHostConnection {
             action,
             ...(options?.expectedTurnId ? { expectedTurnId: options.expectedTurnId } : {}),
           }),
-          AbortSignal.timeout(TURN_CONFIRMATION_TIMEOUT_MS),
+          AbortSignal.timeout(this.confirmationTimeoutMs),
         )
       } catch (rpcError) {
         throw new AgentHostInteractiveActionRejectedError('unconfirmed', { cause: rpcError })
@@ -1056,15 +1062,28 @@ export class AgentHostConnection {
                 active.recentServerDequeuedIds.delete(active.recentServerDequeuedIds.values().next().value!)
               }
               active.recentServerDequeuedIds.add(removedPendingId)
-            } else if (!isEditProbeRemoval) {
+            } else if (isEditProbeRemoval) {
+              // Mark temporarily invisible between Phase 1 removal and Phase 2 re-insertion so concurrent submissions never prune its relay!
+              active.seenOnStreamPendingIds?.delete(removedPendingId)
+              active.editProbePendingIds ??= new Set()
+              active.editProbePendingIds.delete(removedPendingId)
+              if (active.editProbePendingIds.size >= MAX_PENDING_CHAT_MESSAGES * 2) {
+                active.editProbePendingIds.delete(active.editProbePendingIds.values().next().value!)
+              }
+              active.editProbePendingIds.add(removedPendingId)
+            } else {
               active.sentPendingIds?.delete(removedPendingId)
               active.remotePendingRelays?.delete(removedPendingId)
               active.recentServerDequeuedIds?.delete(removedPendingId)
               active.seenOnStreamPendingIds?.delete(removedPendingId)
+              active.editProbePendingIds?.delete(removedPendingId)
+              active.unconfirmedPendingIds?.delete(removedPendingId)
             }
           }
           if (envelope.action.type === 'chat/pendingMessageSet') {
             const setAction = envelope.action as ChatPendingMessageSetAction
+            active.editProbePendingIds?.delete(setAction.id)
+            active.unconfirmedPendingIds?.delete(setAction.id)
             if (setAction.kind === 'steering') {
               active.sentPendingIds?.delete(setAction.id)
               active.remotePendingRelays?.delete(setAction.id)
@@ -1085,6 +1104,8 @@ export class AgentHostConnection {
             if (consumedId) {
               active.recentServerDequeuedIds?.delete(consumedId)
               active.seenOnStreamPendingIds?.delete(consumedId)
+              active.editProbePendingIds?.delete(consumedId)
+              active.unconfirmedPendingIds?.delete(consumedId)
             }
             if (consumedId && active.sentPendingIds?.delete(consumedId)) {
               active.sentTurn = { id: startedAction.turnId, calls: new Set(), running: 0 }
@@ -1719,7 +1740,7 @@ export class AgentHostConnection {
                   ...(targetSteeringTurnId ? { expectedTurnId: targetSteeringTurnId } : {}),
                 },
               }),
-              AbortSignal.timeout(TURN_CONFIRMATION_TIMEOUT_MS),
+              AbortSignal.timeout(this.confirmationTimeoutMs),
             )
           } catch (rpcError) {
             throw new AgentHostInteractiveActionRejectedError('unconfirmed', { cause: rpcError })
@@ -1730,9 +1751,18 @@ export class AgentHostConnection {
           }
         } catch (error) {
           const unconfirmed = error instanceof AgentHostInteractiveActionRejectedError && error.reason === 'unconfirmed'
-          if (addedSentPending && !unconfirmed) active.sentPendingIds?.delete(id)
-          if (!unconfirmed && active.seenOnStreamPendingIds?.has(id) && !this.chat.findPendingMessage(id) && !this.chat.hasConsumedPendingMessage(id)) {
-            active.sentPendingIds?.delete(id)
+          if (unconfirmed) {
+            active.unconfirmedPendingIds ??= new Set()
+            active.unconfirmedPendingIds.delete(id)
+            if (active.unconfirmedPendingIds.size >= MAX_PENDING_CHAT_MESSAGES * 2) {
+              active.unconfirmedPendingIds.delete(active.unconfirmedPendingIds.values().next().value!)
+            }
+            active.unconfirmedPendingIds.add(id)
+          } else {
+            if (addedSentPending) active.sentPendingIds?.delete(id)
+            if (active.seenOnStreamPendingIds?.has(id) && !this.chat.findPendingMessage(id) && !this.chat.hasConsumedPendingMessage(id)) {
+              active.sentPendingIds?.delete(id)
+            }
           }
           throw error
         }
@@ -1806,21 +1836,31 @@ export class AgentHostConnection {
         }
         throw new AgentHostInteractiveActionRejectedError('unconfirmed')
       }
-      const cleanupAuthoritativeRemovedRelay = () => {
+      const cleanupConfirmedRemovedRelay = () => {
         if (this.current === active && this.connected && !this.chat.findPendingMessage(id) && !this.chat.hasConsumedPendingMessage(id)) {
           active.sentPendingIds?.delete(id)
           active.remotePendingRelays?.delete(id)
           active.seenOnStreamPendingIds?.delete(id)
+          active.editProbePendingIds?.delete(id)
+          active.unconfirmedPendingIds?.delete(id)
         }
+      }
+      const markOutcomeUnknownRelay = () => {
+        active.unconfirmedPendingIds ??= new Set()
+        active.unconfirmedPendingIds.delete(id)
+        if (active.unconfirmedPendingIds.size >= MAX_PENDING_CHAT_MESSAGES * 2) {
+          active.unconfirmedPendingIds.delete(active.unconfirmedPendingIds.values().next().value!)
+        }
+        active.unconfirmedPendingIds.add(id)
       }
       try {
         await authorize()
       } catch (authError) {
-        cleanupAuthoritativeRemovedRelay()
+        cleanupConfirmedRemovedRelay()
         throw new AgentHostInteractiveActionRejectedError('unconfirmed', { cause: authError })
       }
       if (this.current !== active || !this.connected || this.readOnly) {
-        cleanupAuthoritativeRemovedRelay()
+        cleanupConfirmedRemovedRelay()
         throw new AgentHostInteractiveActionRejectedError('unconfirmed')
       }
       if (effectiveKind === 'steering' && this.chat.sendState.activeTurnId !== targetSteeringTurnId) {
@@ -1834,11 +1874,13 @@ export class AgentHostConnection {
             })
             await restoreRelativeOrder()
           } catch (restoreError) {
-            cleanupAuthoritativeRemovedRelay()
+            const restoreUnconfirmed = restoreError instanceof AgentHostInteractiveActionRejectedError && restoreError.reason === 'unconfirmed'
+            if (restoreUnconfirmed) markOutcomeUnknownRelay()
+            else cleanupConfirmedRemovedRelay()
             throw new AgentHostInteractiveActionRejectedError('unconfirmed', { cause: restoreError })
           }
         } else {
-          cleanupAuthoritativeRemovedRelay()
+          cleanupConfirmedRemovedRelay()
         }
         throw new AgentHostInteractiveActionRejectedError('unconfirmed')
       }
@@ -1872,8 +1914,12 @@ export class AgentHostConnection {
         })
       } catch (error) {
         const unconfirmed = error instanceof AgentHostInteractiveActionRejectedError && error.reason === 'unconfirmed'
-        if (addedRemoteRelay && !unconfirmed) active.remotePendingRelays?.delete(id)
-        cleanupAuthoritativeRemovedRelay()
+        if (unconfirmed) {
+          markOutcomeUnknownRelay()
+        } else {
+          if (addedRemoteRelay) active.remotePendingRelays?.delete(id)
+          cleanupConfirmedRemovedRelay()
+        }
         throw new AgentHostInteractiveActionRejectedError('unconfirmed', { cause: error })
       }
       if (!phase2TurnMismatch && this.chat.findPendingMessage(id)) {
