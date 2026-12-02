@@ -46,6 +46,8 @@ async function startMockCodexDaemon(socketPath: string) {
   let nextServerReqId = 9000
   let lastCodexTurnId = ''
   let rejectNextSteer = false
+  let rejectNextInterrupt = false
+  let delayNextThreadStartMs = 0
   let delayNextTurnStartMs = 0
   const pendingServerReplies = new Map<number, (result: unknown) => void>()
 
@@ -126,6 +128,14 @@ async function startMockCodexDaemon(socketPath: string) {
               config: params.config as Record<string, unknown> | undefined,
             }
             threads.set(id, created)
+            const threadDelay = delayNextThreadStartMs
+            delayNextThreadStartMs = 0
+            if (threadDelay > 0) {
+              setTimeout(() => {
+                ws.send(JSON.stringify({ id: msg.id, result: { thread: created } }))
+              }, threadDelay)
+              return
+            }
             result = { thread: created }
           } else if (method === 'thread/resume') {
             const thread = threads.get(String(params.threadId))
@@ -171,6 +181,11 @@ async function startMockCodexDaemon(socketPath: string) {
             }
             result = { turnId: params.expectedTurnId }
           } else if (method === 'turn/interrupt') {
+            if (rejectNextInterrupt) {
+              rejectNextInterrupt = false
+              ws.send(JSON.stringify({ id: msg.id, error: { code: -32000, message: 'Interrupt rejected by upstream Codex runtime.' } }))
+              return
+            }
             result = {}
           }
 
@@ -213,6 +228,8 @@ async function startMockCodexDaemon(socketPath: string) {
     get initializedNotified() { return initializedNotified },
     get lastCodexTurnId() { return lastCodexTurnId },
     setRejectNextSteer(v: boolean) { rejectNextSteer = v },
+    setRejectNextInterrupt(v: boolean) { rejectNextInterrupt = v },
+    setDelayNextThreadStartMs(ms: number) { delayNextThreadStartMs = ms },
     setDelayNextTurnStartMs(ms: number) { delayNextTurnStartMs = ms },
     broadcast,
     sendServerRequest,
@@ -583,6 +600,17 @@ describe('Path B native Codex app-server harness', () => {
             isOther: false,
             isSecret: true,
           },
+          {
+            id: 'secret_preset',
+            header: 'Secret profile',
+            question: 'Select secret profile key',
+            isOther: false,
+            isSecret: true,
+            options: [
+              { label: 'vault-key-alpha', description: 'Primary vault' },
+              { label: 'vault-key-beta', description: 'Backup vault' },
+            ],
+          },
         ],
       },
     )
@@ -604,20 +632,80 @@ describe('Path B native Codex app-server harness', () => {
           state: 'submitted',
           value: { kind: 'text', value: 'super-secret-token-999' },
         },
+        secret_preset: {
+          state: 'submitted',
+          value: { kind: 'selected', value: 'vault-key-alpha' },
+        },
       },
     }, async () => {})
 
-    // Raw secret reaches codex app-server, while ChatState (local & remote) stores only '[REDACTED]'!
+    // Raw secrets (both free text and select options) reach codex app-server, while ChatState omits secret answer entries completely!
     expect(await userInputPromise).toEqual({
       answers: {
         target_env: { answers: ['staging'] },
         deploy_token: { answers: ['super-secret-token-999'] },
+        secret_preset: { answers: ['vault-key-alpha'] },
       },
     })
-    await expect.poll(() => JSON.stringify(remoteConn.view.chat).includes('[REDACTED]'), { timeout: 5_000 }).toBe(true)
+    await expect.poll(() => {
+      const part = remoteConn.view.chat?.activeTurn?.responseParts.find((p) => p.kind === 'inputRequest')
+      return part?.kind === 'inputRequest' ? part.response : undefined
+    }, { timeout: 5_000 }).toBe('accept')
+    const inputPartAfterSubmit = remoteConn.view.chat?.activeTurn?.responseParts.find((p) => p.kind === 'inputRequest')
+    if (inputPartAfterSubmit?.kind === 'inputRequest') {
+      expect(Object.keys(inputPartAfterSubmit.request.answers ?? {})).toEqual(['target_env'])
+    }
     expect(JSON.stringify(localConn.view.chat)).not.toContain('super-secret-token-999')
-    expect(JSON.stringify(localConn.view.chat)).toContain('[REDACTED]')
     expect(JSON.stringify(remoteConn.view.chat)).not.toContain('super-secret-token-999')
+    expect(JSON.stringify(localConn.view.chat?.activeTurn?.responseParts.find((p) => p.kind === 'inputRequest')?.request.answers ?? {})).not.toContain('vault-key-alpha')
+    expect(JSON.stringify(remoteConn.view.chat?.activeTurn?.responseParts.find((p) => p.kind === 'inputRequest')?.request.answers ?? {})).not.toContain('vault-key-alpha')
+
+    // Also verify MCP elicitation writeOnly secret redaction across enum/number/boolean!
+    const mcpElicitPromise = daemon.sendServerRequest<{ action: string; content: Record<string, unknown> }>(
+      'mcpServer/elicitation/request',
+      {
+        threadId: createdThreadId,
+        turnId: liveCodexTurnId,
+        message: 'Provide MCP credentials',
+        requestedSchema: {
+          type: 'object',
+          required: ['pin', 'tier'],
+          properties: {
+            pin: { type: 'integer', title: 'PIN', writeOnly: true },
+            tier: { type: 'string', title: 'Secret Tier', enum: ['gold-secret', 'silver-secret'], writeOnly: true },
+            publicNote: { type: 'string', title: 'Public Note' },
+          },
+        },
+      },
+    )
+    let elicitReqId = ''
+    await expect.poll(() => {
+      const parts = remoteConn.view.chat?.activeTurn?.responseParts ?? []
+      const elicitPart = parts.find((p) => p.kind === 'inputRequest' && p.request.id.startsWith('elicit-'))
+      if (elicitPart?.kind === 'inputRequest') elicitReqId = elicitPart.request.id
+      return elicitReqId
+    }, { timeout: 5_000 }).toMatch(/^elicit-/)
+    await remoteConn.respondToInput({
+      requestId: elicitReqId,
+      response: 'accept',
+      answers: {
+        pin: { state: 'submitted', value: { kind: 'number', value: 842199 } },
+        tier: { state: 'submitted', value: { kind: 'selected', value: 'gold-secret' } },
+        publicNote: { state: 'submitted', value: { kind: 'text', value: 'visible-note' } },
+      },
+    }, async () => {})
+    expect(await mcpElicitPromise).toEqual({
+      action: 'accept',
+      content: { pin: 842199, tier: 'gold-secret', publicNote: 'visible-note' },
+    })
+    await expect.poll(() => {
+      const p = remoteConn.view.chat?.activeTurn?.responseParts.find((x) => x.kind === 'inputRequest' && x.request.id === elicitReqId)
+      return p?.kind === 'inputRequest' ? p.response : undefined
+    }, { timeout: 5_000 }).toBe('accept')
+    expect(JSON.stringify(localConn.view.chat)).not.toContain('842199')
+    expect(JSON.stringify(remoteConn.view.chat)).not.toContain('842199')
+    const elicitSavedAnswers = (remoteConn.view.chat?.activeTurn?.responseParts.find((x) => x.kind === 'inputRequest' && x.request.id === elicitReqId) as { request?: { answers?: Record<string, unknown> } } | undefined)?.request?.answers
+    expect(Object.keys(elicitSavedAnswers ?? {})).toEqual(['publicNote'])
 
     // 7. Test Live Mid-Turn Steering (`steer` -> `turn/steer`) + rejection propagation (locally & over Remote Gateway)!
     daemon.setRejectNextSteer(true)
@@ -806,10 +894,11 @@ describe('Path B native Codex app-server harness', () => {
     await conn.open()
 
     // B. Cancel Turn A while `turn/start` is still in-flight, then start Turn B and verify Turn A's late `turn/completed` does NOT end Turn B!
-    daemon.setDelayNextTurnStartMs(250)
+    daemon.setDelayNextTurnStartMs(300)
     const turnA = randomUUID()
     await conn.send(turnA, 'Slow Turn A', undefined, async () => {})
     expect(conn.view.chat?.activeTurn?.id).toBe(turnA)
+    await expect.poll(() => daemon.receivedRequests.some((r) => r.method === 'turn/start'), { timeout: 5_000 }).toBe(true)
     await conn.cancel(turnA, async () => {})
     await expect.poll(() => conn.view.chat?.activeTurn, { timeout: 5_000 }).toBeUndefined()
 
@@ -949,6 +1038,7 @@ describe('Path B native Codex app-server harness', () => {
       chatId: `ahp-chat:/copilotcli/${randomUUID()}`,
       owner,
     }
+    let legacyStallCodexDescribe = true
     deviceHost.setAgentHostAccess(
       {
         ...registry2,
@@ -957,15 +1047,20 @@ describe('Path B native Codex app-server harness', () => {
           { hostId: randomUUID(), name: 'Agent Host copilot', available: true },
           { hostId: CODEX_LOCAL_HOST_ID, name: 'Codex Harness (app-server)', available: true, provider: 'codex' as const, providers: ['codex' as const] },
         ],
-        describe: async (t: typeof copilotTarget) => ({
-          sessionId: t.sessionId,
-          chatId: t.chatId,
-          owner: t.owner,
-          title: t.sessionId.startsWith('codex:/') ? 'Codex Chat' : 'Copilot Chat',
-          provider: (t.sessionId.startsWith('codex:/') ? 'codex' : 'copilotcli') as 'codex' | 'copilotcli',
-          updatedAt: new Date().toISOString(),
-          canSend: true,
-        }),
+        describe: async (t: typeof copilotTarget) => {
+          if (t.sessionId.startsWith('codex:/')) {
+            await new Promise((r) => setTimeout(r, legacyStallCodexDescribe ? 4000 : 5))
+          }
+          return {
+            sessionId: t.sessionId,
+            chatId: t.chatId,
+            owner: t.owner,
+            title: t.sessionId.startsWith('codex:/') ? 'Codex Chat' : 'Copilot Chat',
+            provider: (t.sessionId.startsWith('codex:/') ? 'codex' : 'copilotcli') as 'codex' | 'copilotcli',
+            updatedAt: new Date().toISOString(),
+            canSend: true,
+          }
+        },
         prepareCreation: (hId: string, sId: string, r: string, sig: AbortSignal, tr?: string) => registry2.prepareCreation(hId, sId, r, sig, tr),
         connection: (t: typeof copilotTarget) => registry2.connection(t),
       } as unknown as AgentHostRegistry,
@@ -1007,9 +1102,12 @@ describe('Path B native Codex app-server harness', () => {
         req.end(JSON.stringify(bodyObj))
       })
 
-    // Old client (no X-TaskContinuum-Agent-Providers header): receives ONLY copilotcli sessions & copilotcli hosts without provider/providers fields!
+    // Old client (no X-TaskContinuum-Agent-Providers header): receives ONLY copilotcli sessions WITHOUT stalling on 4s Codex describe()!
+    const legacyT0 = performance.now()
     const legacySessionsRes = await postDeviceJson('/device/agent-host/sessions', {})
+    expect(performance.now() - legacyT0).toBeLessThan(800)
     expect((legacySessionsRes.sessions as Array<{ provider: string }>).map((s) => s.provider)).toEqual(['copilotcli'])
+    legacyStallCodexDescribe = false
 
     const legacyWorkersRes = await postDeviceJson('/device/agent-host/workers', { taskId: 'T-0001' })
     const legacyHosts = legacyWorkersRes.hosts as Array<Record<string, unknown>>
@@ -1023,5 +1121,151 @@ describe('Path B native Codex app-server harness', () => {
 
     const modernWorkersRes = await postDeviceJson('/device/agent-host/workers', { taskId: 'T-0001' }, { 'X-TaskContinuum-Agent-Providers': 'copilotcli,codex' })
     expect((modernWorkersRes.hosts as Array<Record<string, unknown>>)).toHaveLength(2)
-  }, 30_000)
+
+    // G. Stop during thread/start (never sends turn/start), rejected turn/interrupt propagation, CodexSessionStore 4 MiB byte cap + legacy full-access migration, and plain AHP 1.0 copilotcli gateway steering rejection!
+    const workspace2 = join(root, 'workspace-2')
+    await mkdir(workspace2, { recursive: true })
+    await manager2.allow(workspace2)
+    const createStopBeforeTurnReq = { operationId: randomUUID(), hostId: CODEX_LOCAL_HOST_ID, provider: 'codex' as const }
+    await manager2.localCreations.create(workspace2, createStopBeforeTurnReq, async () => {})
+    await expect.poll(async () => (await manager2.localCreations.status(workspace2, createStopBeforeTurnReq.operationId, async () => {})).state, { timeout: 5_000 }).toBe('ready')
+    const stopBeforeTurnOp = await manager2.localCreations.status(workspace2, createStopBeforeTurnReq.operationId, async () => {})
+    const stopBeforeTurnConn = await manager2.connection(workspace2, {
+      sessionId: stopBeforeTurnOp.session!.sessionId,
+      chatId: stopBeforeTurnOp.session!.chatId,
+      owner,
+    })
+    await stopBeforeTurnConn.open()
+    const turnStartsBefore = daemon.receivedRequests.filter((r) => r.method === 'turn/start').length
+    daemon.setDelayNextThreadStartMs(250)
+    const earlyCancelledTurn = randomUUID()
+    await stopBeforeTurnConn.send(earlyCancelledTurn, 'Stop during thread/start', undefined, async () => {})
+    await stopBeforeTurnConn.cancel(earlyCancelledTurn, async () => {})
+    await new Promise((r) => setTimeout(r, 350))
+    expect(daemon.receivedRequests.filter((r) => r.method === 'turn/start').length).toBe(turnStartsBefore)
+
+    // Rejected turn/interrupt on an already-bound turn rejects cancel() and keeps the turn active!
+    const interruptRejectTurn = randomUUID()
+    await stopBeforeTurnConn.send(interruptRejectTurn, 'Active turn refusing interrupt', undefined, async () => {})
+    await expect.poll(() => daemon.receivedRequests.filter((r) => r.method === 'turn/start').length, { timeout: 5_000 }).toBe(turnStartsBefore + 1)
+    daemon.setRejectNextInterrupt(true)
+    await expect(stopBeforeTurnConn.cancel(interruptRejectTurn, async () => {})).rejects.toThrow(/Interrupt rejected/)
+    expect(stopBeforeTurnConn.view.chat?.activeTurn?.id).toBe(interruptRejectTurn)
+    // Subsequent valid cancel succeeds!
+    await stopBeforeTurnConn.cancel(interruptRejectTurn, async () => {})
+    await expect.poll(() => stopBeforeTurnConn.view.chat?.activeTurn, { timeout: 5_000 }).toBeUndefined()
+
+    // Cross-turn steering guard: steering bound to Turn 1 rejects when Turn 1 finishes and Turn 2 is now active!
+    const steerTurn1 = randomUUID()
+    await stopBeforeTurnConn.send(steerTurn1, 'Steer race Turn 1', undefined, async () => {})
+    await expect.poll(() => daemon.receivedRequests.filter((r) => r.method === 'turn/start').length, { timeout: 5_000 }).toBe(turnStartsBefore + 2)
+    const steerCodexTurn1 = daemon.lastCodexTurnId
+    const ws2ThreadId = String((daemon.receivedRequests.filter((r) => r.method === 'turn/start').at(-1)!.params).threadId)
+    daemon.broadcast({ method: 'turn/completed', params: { threadId: ws2ThreadId, turn: { id: steerCodexTurn1, status: 'completed', durationMs: 50 } } })
+    await expect.poll(() => stopBeforeTurnConn.view.chat?.activeTurn, { timeout: 5_000 }).toBeUndefined()
+
+    const steerTurn2 = randomUUID()
+    await stopBeforeTurnConn.send(steerTurn2, 'Steer race Turn 2', undefined, async () => {})
+    await expect.poll(() => daemon.receivedRequests.filter((r) => r.method === 'turn/start').length, { timeout: 5_000 }).toBe(turnStartsBefore + 3)
+    const steersCountBefore = daemon.receivedRequests.filter((r) => r.method === 'turn/steer').length
+    await expect(
+      stopBeforeTurnConn.steer(randomUUID(), 'Should NOT hit Turn 2', undefined, async () => {}, undefined, steerTurn1),
+    ).rejects.toThrow(/No active turn/)
+    expect(daemon.receivedRequests.filter((r) => r.method === 'turn/steer').length).toBe(steersCountBefore)
+    await stopBeforeTurnConn.cancel(steerTurn2, async () => {})
+    await expect.poll(() => stopBeforeTurnConn.view.chat?.activeTurn, { timeout: 5_000 }).toBeUndefined()
+
+    // CodexSessionStore: legacy full-access migration + 4 MiB byte cap!
+    const { CodexSessionStore } = await import('../src/main/codex/codexSessionStore')
+    const { stat } = await import('node:fs/promises')
+    const storeDir = join(root, 'bounded-store')
+    await mkdir(storeDir, { recursive: true })
+    await writeFile(join(storeDir, 'codex-harness-sessions.json'), JSON.stringify({
+      schemaVersion: 1,
+      sessions: [{
+        sessionId: 'codex:/legacy_1',
+        threadId: 'thr_legacy_1',
+        cwd: workspace,
+        createdAt: new Date().toISOString(),
+        permissionsPreset: 'full-access',
+      }],
+    }))
+    const migratedStore = new CodexSessionStore(storeDir)
+    await migratedStore.load()
+    expect(migratedStore.getBySessionId('codex:/legacy_1')?.permissionsPreset).toBe('default')
+
+    // Push large entries exceeding 4 MiB raw if unbounded and verify file stays <= 4 MiB and reloads cleanly!
+    const bigTurnMap: Record<string, string> = {}
+    for (let i = 0; i < 400; i++) {
+      bigTurnMap[`codex_turn_${'x'.repeat(120)}_${i}`] = `host_turn_${'y'.repeat(120)}_${i}`
+    }
+    for (let s = 0; s < 45; s++) {
+      await migratedStore.upsert({
+        sessionId: `codex:/bulk_${s}`,
+        threadId: `thr_bulk_${s}`,
+        cwd: workspace,
+        createdAt: new Date().toISOString(),
+        title: 'T'.repeat(1500),
+        turnMap: bigTurnMap,
+      })
+    }
+    const storeFileStat = await stat(join(storeDir, 'codex-harness-sessions.json'))
+    expect(storeFileStat.size).toBeLessThanOrEqual(4 * 1024 * 1024)
+    const reloadedStore = new CodexSessionStore(storeDir)
+    await reloadedStore.load()
+    expect(reloadedStore.getBySessionId('codex:/bulk_44')).toBeDefined()
+
+    // Plain AHP 1.0 copilotcli Host rejecting dispatchAction (rejectionReason) through AgentHostGateway rejects remoteConn.steer!
+    const { startAgentHostFixture } = await import('./agent-host-fixture')
+    const ahpFixture = await startAgentHostFixture(undefined, '1.0.0')
+    cleanups.push(async () => { await ahpFixture.close() })
+    const ahpDiscovery = join(root, 'ahp-copilot-discovery')
+    await mkdir(ahpDiscovery, { recursive: true })
+    await writeFile(join(ahpDiscovery, 'host.json'), JSON.stringify(ahpFixture.endpoint))
+    const ahpRegistry = new AgentHostRegistry(join(root, 'ahp-reg-profile'), [ahpDiscovery], async () => owner)
+    cleanups.push(async () => { await ahpRegistry.close() })
+    const ahpTarget = { owner, sessionId: ahpFixture.sessionId, chatId: ahpFixture.chatId }
+    const ahpOwnerConn = await ahpRegistry.connection(ahpTarget)
+    await ahpOwnerConn.open()
+    // Seed an active turn on the plain AHP 1.0 copilotcli host, then configure the host to reject steering!
+    const copilotActiveTurn = randomUUID()
+    ahpFixture.action({
+      type: 'chat/turnStarted',
+      turnId: copilotActiveTurn,
+      startedAt: new Date().toISOString(),
+      message: { text: 'Running copilot turn', origin: { kind: 'user' } },
+    })
+    await expect.poll(() => ahpOwnerConn.view.chat?.activeTurn?.id, { timeout: 5_000 }).toBe(copilotActiveTurn)
+    ahpFixture.setRejectNextChatDispatch('Provider rejected steering')
+
+    const ahpGwHttp = createServer()
+    const ahpGw = attachAgentHostGateway(ahpGwHttp, {
+      port: () => (ahpGwHttp.address() as { port: number }).port,
+      authorize: async () => ({
+        canSend: true,
+        actor: { clientId: randomUUID(), machineName: 'Remote-Caller', username: 'leon' },
+      }),
+      connection: async () => ahpOwnerConn,
+    })
+    await new Promise<void>((r) => ahpGwHttp.listen(0, '127.0.0.1', () => r()))
+    const ahpGwPort = (ahpGwHttp.address() as { port: number }).port
+    const ahpRemoteConn = new AgentHostConnection(
+      ahpTarget,
+      join(root, 'ahp-remote-profile'),
+      (sig) => connectAgentHostWebSocket(
+        `ws://127.0.0.1:${ahpGwPort}/device/agent-host?target=${Buffer.from(JSON.stringify(ahpTarget), 'utf8').toString('base64url')}`,
+        { headers: { Authorization: 'Bearer tok' } },
+        sig,
+      ),
+    )
+    cleanups.push(async () => {
+      await ahpRemoteConn.close()
+      ahpGw.close()
+      await new Promise<void>((r) => ahpGwHttp.close(() => r()))
+    })
+    await ahpRemoteConn.open()
+    await expect(
+      ahpRemoteConn.steer(randomUUID(), 'Steer rejected by copilotcli host', undefined, async () => {}),
+    ).rejects.toThrow(/no longer available/)
+  }, 40_000)
 })

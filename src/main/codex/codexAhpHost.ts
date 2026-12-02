@@ -230,6 +230,8 @@ interface ManagedCodexSession {
   activeHostTurnId?: string
   activeCodexTurnId?: string
   activeTurnStartedMs?: number
+  inFlightStartHostTurnId?: string
+  turnDispatchChain: Promise<void>
   readonly cancelledHostTurns: Set<string>
   readonly hostTurnByCodexTurn: Map<string, string>
   readonly codexTurnByHostTurn: Map<string, string>
@@ -761,7 +763,7 @@ export class CodexAhpHost {
         case 'dispatchAction':
         case SUBMIT_INTERACTION_METHOD: {
           await this.handleDispatchAction(peer, params)
-          result = {}
+          result = method === SUBMIT_INTERACTION_METHOD ? { status: 'confirmed' } : {}
           break
         }
         default: {
@@ -775,6 +777,7 @@ export class CodexAhpHost {
         this.sendPeer(peer, { jsonrpc: '2.0', id, result })
       }
     } catch (error) {
+      const errMessage = error instanceof Error ? error.message : 'Codex AHP request failed.'
       if (id !== undefined) {
         const code = error instanceof Error && (error as Error & { rpcCode?: number }).rpcCode
           ? (error as Error & { rpcCode: number }).rpcCode
@@ -784,9 +787,19 @@ export class CodexAhpHost {
           id,
           error: {
             code,
-            message: error instanceof Error ? error.message : 'Codex AHP request failed.',
+            message: errMessage,
           },
         })
+      } else if (method === 'dispatchAction') {
+        const channel = typeof params.channel === 'string' ? params.channel : ''
+        const clientSeq = typeof params.clientSeq === 'number' ? params.clientSeq : undefined
+        const action = params.action && typeof params.action === 'object' ? params.action : undefined
+        if (channel && action) {
+          const origin = peer.clientId && clientSeq !== undefined
+            ? { clientId: peer.clientId, clientSeq }
+            : undefined
+          this.broadcastAction(channel, action, origin, errMessage)
+        }
       }
     }
   }
@@ -1152,6 +1165,7 @@ export class CodexAhpHost {
       permissionsPreset: init.permissionsPreset,
       sessionState,
       chatState,
+      turnDispatchChain: Promise.resolve(),
       cancelledHostTurns: new Set(),
       hostTurnByCodexTurn,
       codexTurnByHostTurn,
@@ -1658,26 +1672,33 @@ export class CodexAhpHost {
 
     if (actionType === 'chat/turnCancelled') {
       const turnId = typeof action.turnId === 'string' ? action.turnId : ''
-      if (!turnId) return
-      session.cancelledHostTurns.add(turnId)
-      const codexTurnId = session.codexTurnByHostTurn.get(turnId) ?? (session.activeHostTurnId === turnId ? session.activeCodexTurnId : undefined)
+      if (!turnId || session.activeHostTurnId !== turnId) {
+        throw new Error('This turn is no longer active.')
+      }
+      const codexTurnId = session.codexTurnByHostTurn.get(turnId) ?? session.activeCodexTurnId
       if (session.threadId && codexTurnId) {
         const client = await this.ensureClient()
-        await client.request('turn/interrupt', { threadId: session.threadId, turnId: codexTurnId }, 10_000).catch(() => undefined)
+        try {
+          await client.request('turn/interrupt', { threadId: session.threadId, turnId: codexTurnId }, 10_000)
+        } catch (error) {
+          // If the turn completed concurrently while turn/interrupt was in flight, do not treat completion as an error.
+          if (session.activeHostTurnId !== turnId) return
+          throw error
+        }
+        if (session.activeHostTurnId !== turnId) return
       }
-      if (session.activeHostTurnId === turnId) {
-        const duration = session.activeTurnStartedMs ? Math.max(0, Date.now() - session.activeTurnStartedMs) : 0
-        session.activeHostTurnId = undefined
-        session.activeCodexTurnId = undefined
-        session.activeTurnStartedMs = undefined
-        this.cleanupTurnPendingInteractions(session, turnId, new Error('Turn was cancelled.'))
-        this.applyChatAction(session, {
-          type: 'chat/turnCancelled' as ChatAction['type'],
-          turnId,
-          duration,
-        } as ChatAction, origin)
-        this.syncChatStatusToSession(session, STATUS_IDLE)
-      }
+      session.cancelledHostTurns.add(turnId)
+      const duration = session.activeTurnStartedMs ? Math.max(0, Date.now() - session.activeTurnStartedMs) : 0
+      session.activeHostTurnId = undefined
+      session.activeCodexTurnId = undefined
+      session.activeTurnStartedMs = undefined
+      this.cleanupTurnPendingInteractions(session, turnId, new Error('Turn was cancelled.'))
+      this.applyChatAction(session, {
+        type: 'chat/turnCancelled' as ChatAction['type'],
+        turnId,
+        duration,
+      } as ChatAction, origin)
+      this.syncChatStatusToSession(session, STATUS_IDLE)
       return
     }
 
@@ -1687,14 +1708,37 @@ export class CodexAhpHost {
       const pendingId = typeof action.id === 'string' ? action.id : randomUUID()
       if (!message) return
       if (kind === PENDING_STEERING) {
-        if (!session.activeCodexTurnId || !session.threadId) {
+        const rawMeta = message._meta && typeof message._meta === 'object' && !Array.isArray(message._meta)
+          ? message._meta as Record<string, unknown>
+          : undefined
+        const requestedHostTurnId = typeof rawMeta?.taskcontinuumExpectedTurnId === 'string'
+          ? rawMeta.taskcontinuumExpectedTurnId
+          : undefined
+        const boundHostTurnId = session.activeHostTurnId
+        const boundCodexTurnId = session.activeCodexTurnId
+        const boundThreadId = session.threadId
+        if (
+          !boundHostTurnId
+          || !boundCodexTurnId
+          || !boundThreadId
+          || session.cancelledHostTurns.has(boundHostTurnId)
+          || (requestedHostTurnId !== undefined && boundHostTurnId !== requestedHostTurnId)
+        ) {
           throw new Error('No active Codex turn is available to steer.')
         }
         const client = await this.ensureClient()
         const inputs = await this.buildCodexUserInputs(session, message)
+        if (
+          session.activeHostTurnId !== boundHostTurnId
+          || session.activeCodexTurnId !== boundCodexTurnId
+          || session.threadId !== boundThreadId
+          || session.cancelledHostTurns.has(boundHostTurnId)
+        ) {
+          throw new Error('The target Codex turn ended or changed before steering could be sent.')
+        }
         await client.request('turn/steer', {
-          threadId: session.threadId,
-          expectedTurnId: session.activeCodexTurnId,
+          threadId: boundThreadId,
+          expectedTurnId: boundCodexTurnId,
           input: inputs,
         }, 15_000)
         this.applyChatAction(session, action as unknown as ChatAction, origin)
@@ -1732,6 +1776,16 @@ export class CodexAhpHost {
       return
     }
 
+    if (actionType === 'chat/inputAnswerChanged') {
+      const requestId = typeof action.requestId === 'string' ? action.requestId : ''
+      const questionId = typeof action.questionId === 'string' ? action.questionId : ''
+      const pending = session.pendingInputs.get(requestId)
+      // Never broadcast or persist partial secret drafts in ChatState!
+      if (pending?.secretQuestionIds.has(questionId)) return
+      this.applyChatAction(session, action as unknown as ChatAction, origin)
+      return
+    }
+
     if (actionType === 'chat/inputCompleted') {
       const requestId = typeof action.requestId === 'string' ? action.requestId : ''
       const pending = session.pendingInputs.get(requestId)
@@ -1744,21 +1798,20 @@ export class CodexAhpHost {
         : undefined
       session.pendingInputs.delete(requestId)
 
-      // Redact secret/password values before storing in ChatState, broadcasting, or caching on disk!
+      // Strip secret/password/writeOnly answers completely before storing in ChatState, broadcasting, or caching on disk!
       let sanitizedAction: Record<string, unknown> = action
       if (rawAnswers && pending.secretQuestionIds.size > 0) {
-        const redactedAnswers: Record<string, ChatInputAnswer> = {}
+        const publicAnswers: Record<string, ChatInputAnswer> = {}
         for (const [qId, ans] of Object.entries(rawAnswers)) {
-          if (pending.secretQuestionIds.has(qId) && ans && ans.state !== 'skipped') {
-            redactedAnswers[qId] = {
-              state: ans.state,
-              value: { kind: 'text' as ChatInputAnswer[' state' extends never ? never : never], value: '[REDACTED]' } as unknown as Extract<ChatInputAnswer, { state: 'submitted' }>['value'],
-            }
-          } else {
-            redactedAnswers[qId] = ans
+          if (!pending.secretQuestionIds.has(qId)) {
+            publicAnswers[qId] = ans
           }
         }
-        sanitizedAction = { ...action, answers: redactedAnswers }
+        const rest = { ...action }
+        delete rest.answers
+        sanitizedAction = Object.keys(publicAnswers).length > 0
+          ? { ...rest, answers: publicAnswers }
+          : rest
       }
 
       this.applyChatAction(session, sanitizedAction as unknown as ChatAction, origin)
@@ -1847,118 +1900,152 @@ export class CodexAhpHost {
 
     // Acknowledge turn start in AHP state immediately so client delivery confirmation resolves cleanly.
     session.activeHostTurnId = turnId
+    session.activeCodexTurnId = undefined
     session.activeTurnStartedMs = Date.now()
     session.itemParts.clear()
     this.applyChatAction(session, action as unknown as ChatAction, origin)
     this.syncChatStatusToSession(session, STATUS_IN_PROGRESS, 'Thinking...')
 
-    try {
-      const client = await this.ensureClient()
-      const mcpServers = this.buildMcpServersConfig(session)
-      const configPayload = Object.keys(mcpServers).length > 0 ? { mcp_servers: mcpServers } : undefined
+    const isTurnSuperseded = () => session.cancelledHostTurns.has(turnId) || session.activeHostTurnId !== turnId
 
-      if (!session.threadId) {
-        const dynamicTools = this.collectDynamicTools(session)
-        const started = await client.request<{ thread: { id: string } }>('thread/start', {
-          cwd: session.cwd,
-          ...(modelSelection?.id ? { model: modelSelection.id } : {}),
-          approvalPolicy: permissions.approvalPolicy,
-          approvalsReviewer: permissions.approvalsReviewer,
-          sandbox: permissions.sandbox,
-          ...(configPayload ? { config: configPayload } : {}),
-          ...(dynamicTools.length > 0 ? { dynamicTools } : {}),
-        }, 30_000)
-        session.threadId = started.thread.id
-        session.resumedInClient = true
-        this.sessionIdByThreadId.set(session.threadId, session.sessionId)
-        await this.store.upsert({
-          sessionId: session.sessionId,
-          threadId: session.threadId,
-          cwd: session.cwd,
-          createdAt: session.createdAt,
-          createdViaTc: session.createdViaTc,
-          title: session.chatState.title,
-          mode: session.mode,
-          permissionsPreset: session.permissionsPreset,
-        })
-      } else if (!session.resumedInClient) {
-        await client.request('thread/resume', {
-          threadId: session.threadId,
-          cwd: session.cwd,
-          ...(modelSelection?.id ? { model: modelSelection.id } : {}),
-          approvalPolicy: permissions.approvalPolicy,
-          approvalsReviewer: permissions.approvalsReviewer,
-          sandbox: permissions.sandbox,
-          ...(configPayload ? { config: configPayload } : {}),
-          excludeTurns: true,
-        }, 30_000)
-        session.resumedInClient = true
-      }
-
-      const inputs = await this.buildCodexUserInputs(session, message)
-      session.firstTurnSent = true
-
-      // Update title automatically from first user prompt if still generic.
-      if (session.chatState.turns.length === 0 && (session.chatState.title === 'New Codex chat' || session.chatState.title === 'Codex chat')) {
-        const generatedTitle = firstLineTitle(message.text, session.chatState.title)
-        if (generatedTitle !== session.chatState.title) {
-          session.chatState = { ...session.chatState, title: generatedTitle }
-          this.applySessionAction(session, { type: 'session/titleChanged', title: generatedTitle } as Parameters<typeof sessionReducer>[1])
-          this.applySessionAction(session, {
-            type: 'session/chatUpdated',
-            chat: session.chatId,
-            changes: { title: generatedTitle },
-          } as Parameters<typeof sessionReducer>[1])
-        }
-      }
-
-      const turnStartRes = await client.request<{ turn?: { id?: string } }>('turn/start', {
-        threadId: session.threadId,
-        clientUserMessageId: turnId,
-        input: inputs,
-        cwd: session.cwd,
-        approvalPolicy: permissions.approvalPolicy,
-        approvalsReviewer: permissions.approvalsReviewer,
-        sandboxPolicy: buildTurnSandboxPolicy(permissions.sandbox, session.cwd),
-        ...(modelSelection?.id ? { model: modelSelection.id } : {}),
-        ...(effort ? { effort } : {}),
-        ...(serviceTier ? { serviceTierForTurn: serviceTier } : {}),
-      }, 30_000)
-
-      const codexTurnId = turnStartRes?.turn?.id
-      if (codexTurnId) {
-        session.hostTurnByCodexTurn.set(codexTurnId, turnId)
-        session.codexTurnByHostTurn.set(turnId, codexTurnId)
-        await this.store.recordTurnMapping(session.sessionId, session.threadId, session.cwd, codexTurnId, turnId)
-        if (session.cancelledHostTurns.has(turnId) || session.activeHostTurnId !== turnId) {
-          await client.request('turn/interrupt', { threadId: session.threadId, turnId: codexTurnId }, 10_000).catch(() => undefined)
+    const runLaunch = async () => {
+      try {
+        if (isTurnSuperseded()) {
+          await this.cleanupSessionTempAttachments(session)
           return
         }
-        session.activeCodexTurnId = codexTurnId
-      }
-    } catch (error) {
-      if (session.cancelledHostTurns.has(turnId) || session.activeHostTurnId !== turnId) {
+        const client = await this.ensureClient()
+        if (isTurnSuperseded()) {
+          await this.cleanupSessionTempAttachments(session)
+          return
+        }
+        const mcpServers = this.buildMcpServersConfig(session)
+        const configPayload = Object.keys(mcpServers).length > 0 ? { mcp_servers: mcpServers } : undefined
+
+        if (!session.threadId) {
+          const dynamicTools = this.collectDynamicTools(session)
+          const started = await client.request<{ thread: { id: string } }>('thread/start', {
+            cwd: session.cwd,
+            ...(modelSelection?.id ? { model: modelSelection.id } : {}),
+            approvalPolicy: permissions.approvalPolicy,
+            approvalsReviewer: permissions.approvalsReviewer,
+            sandbox: permissions.sandbox,
+            ...(configPayload ? { config: configPayload } : {}),
+            ...(dynamicTools.length > 0 ? { dynamicTools } : {}),
+          }, 30_000)
+          session.threadId = started.thread.id
+          session.resumedInClient = true
+          this.sessionIdByThreadId.set(session.threadId, session.sessionId)
+          await this.store.upsert({
+            sessionId: session.sessionId,
+            threadId: session.threadId,
+            cwd: session.cwd,
+            createdAt: session.createdAt,
+            createdViaTc: session.createdViaTc,
+            title: session.chatState.title,
+            mode: session.mode,
+            permissionsPreset: session.permissionsPreset,
+          })
+        } else if (!session.resumedInClient) {
+          await client.request('thread/resume', {
+            threadId: session.threadId,
+            cwd: session.cwd,
+            ...(modelSelection?.id ? { model: modelSelection.id } : {}),
+            approvalPolicy: permissions.approvalPolicy,
+            approvalsReviewer: permissions.approvalsReviewer,
+            sandbox: permissions.sandbox,
+            ...(configPayload ? { config: configPayload } : {}),
+            excludeTurns: true,
+          }, 30_000)
+          session.resumedInClient = true
+        }
+
+        if (isTurnSuperseded()) {
+          await this.cleanupSessionTempAttachments(session)
+          return
+        }
+
+        const inputs = await this.buildCodexUserInputs(session, message)
+        if (isTurnSuperseded()) {
+          await this.cleanupSessionTempAttachments(session)
+          return
+        }
+        session.firstTurnSent = true
+
+        // Update title automatically from first user prompt if still generic.
+        if (session.chatState.turns.length === 0 && (session.chatState.title === 'New Codex chat' || session.chatState.title === 'Codex chat')) {
+          const generatedTitle = firstLineTitle(message.text, session.chatState.title)
+          if (generatedTitle !== session.chatState.title) {
+            session.chatState = { ...session.chatState, title: generatedTitle }
+            this.applySessionAction(session, { type: 'session/titleChanged', title: generatedTitle } as Parameters<typeof sessionReducer>[1])
+            this.applySessionAction(session, {
+              type: 'session/chatUpdated',
+              chat: session.chatId,
+              changes: { title: generatedTitle },
+            } as Parameters<typeof sessionReducer>[1])
+          }
+        }
+
+        session.inFlightStartHostTurnId = turnId
+        let turnStartRes: { turn?: { id?: string } } | undefined
+        try {
+          turnStartRes = await client.request<{ turn?: { id?: string } }>('turn/start', {
+            threadId: session.threadId,
+            clientUserMessageId: turnId,
+            input: inputs,
+            cwd: session.cwd,
+            approvalPolicy: permissions.approvalPolicy,
+            approvalsReviewer: permissions.approvalsReviewer,
+            sandboxPolicy: buildTurnSandboxPolicy(permissions.sandbox, session.cwd),
+            ...(modelSelection?.id ? { model: modelSelection.id } : {}),
+            ...(effort ? { effort } : {}),
+            ...(serviceTier ? { serviceTierForTurn: serviceTier } : {}),
+          }, 30_000)
+        } finally {
+          if (session.inFlightStartHostTurnId === turnId) {
+            session.inFlightStartHostTurnId = undefined
+          }
+        }
+
+        const codexTurnId = turnStartRes?.turn?.id
+        if (codexTurnId) {
+          session.hostTurnByCodexTurn.set(codexTurnId, turnId)
+          session.codexTurnByHostTurn.set(turnId, codexTurnId)
+          await this.store.recordTurnMapping(session.sessionId, session.threadId, session.cwd, codexTurnId, turnId)
+          if (isTurnSuperseded()) {
+            await client.request('turn/interrupt', { threadId: session.threadId, turnId: codexTurnId }, 10_000).catch(() => undefined)
+            return
+          }
+          session.activeCodexTurnId = codexTurnId
+        }
+      } catch (error) {
+        if (isTurnSuperseded()) {
+          await this.cleanupSessionTempAttachments(session)
+          return
+        }
+        const duration = session.activeTurnStartedMs ? Math.max(0, Date.now() - session.activeTurnStartedMs) : 0
+        session.activeHostTurnId = undefined
+        session.activeCodexTurnId = undefined
+        session.activeTurnStartedMs = undefined
+        this.cleanupTurnPendingInteractions(session, turnId, new Error('Turn failed to start.'))
         await this.cleanupSessionTempAttachments(session)
-        return
+        const errMessage = error instanceof Error ? error.message : 'Codex could not start the turn.'
+        this.applyChatAction(session, {
+          type: 'chat/error' as ChatAction['type'],
+          turnId,
+          duration,
+          part: {
+            kind: PART_ERROR,
+            error: { errorType: 'CodexTurnStartError', message: errMessage },
+          },
+        } as ChatAction)
+        this.syncChatStatusToSession(session, STATUS_ERROR)
       }
-      const duration = session.activeTurnStartedMs ? Math.max(0, Date.now() - session.activeTurnStartedMs) : 0
-      session.activeHostTurnId = undefined
-      session.activeCodexTurnId = undefined
-      session.activeTurnStartedMs = undefined
-      this.cleanupTurnPendingInteractions(session, turnId, new Error('Turn failed to start.'))
-      await this.cleanupSessionTempAttachments(session)
-      const errMessage = error instanceof Error ? error.message : 'Codex could not start the turn.'
-      this.applyChatAction(session, {
-        type: 'chat/error' as ChatAction['type'],
-        turnId,
-        duration,
-        part: {
-          kind: PART_ERROR,
-          error: { errorType: 'CodexTurnStartError', message: errMessage },
-        },
-      } as ChatAction)
-      this.syncChatStatusToSession(session, STATUS_ERROR)
     }
+
+    const chained = session.turnDispatchChain.then(runLaunch, runLaunch)
+    session.turnDispatchChain = chained.catch(() => undefined)
+    await chained
   }
 
   private cleanupTurnPendingInteractions(session: ManagedCodexSession, turnId: string, error: Error): void {
@@ -2012,19 +2099,18 @@ export class CodexAhpHost {
         const turnObj = params.turn && typeof params.turn === 'object' ? params.turn as Record<string, unknown> : undefined
         const codexTurnId = typeof turnObj?.id === 'string' ? turnObj.id : undefined
         if (codexTurnId) {
-          const existingHostTurn = session.hostTurnByCodexTurn.get(codexTurnId)
-          if (existingHostTurn && session.cancelledHostTurns.has(existingHostTurn)) {
+          const ownerHostTurnId = session.hostTurnByCodexTurn.get(codexTurnId) ?? session.inFlightStartHostTurnId
+          if (!ownerHostTurnId) break
+          session.hostTurnByCodexTurn.set(codexTurnId, ownerHostTurnId)
+          session.codexTurnByHostTurn.set(ownerHostTurnId, codexTurnId)
+          void this.store.recordTurnMapping(session.sessionId, session.threadId, session.cwd, codexTurnId, ownerHostTurnId).catch(() => undefined)
+          if (session.cancelledHostTurns.has(ownerHostTurnId) || session.activeHostTurnId !== ownerHostTurnId) {
             if (session.threadId && this.appClient && !this.appClient.isClosed) {
               void this.appClient.request('turn/interrupt', { threadId: session.threadId, turnId: codexTurnId }, 10_000).catch(() => undefined)
             }
             break
           }
-          if (session.activeHostTurnId && (!session.activeCodexTurnId || session.activeCodexTurnId === codexTurnId)) {
-            session.activeCodexTurnId = codexTurnId
-            session.hostTurnByCodexTurn.set(codexTurnId, session.activeHostTurnId)
-            session.codexTurnByHostTurn.set(session.activeHostTurnId, codexTurnId)
-            void this.store.recordTurnMapping(session.sessionId, session.threadId, session.cwd, codexTurnId, session.activeHostTurnId).catch(() => undefined)
-          }
+          session.activeCodexTurnId = codexTurnId
         }
         break
       }
@@ -2685,6 +2771,8 @@ export class CodexAhpHost {
         const id = typeof q.id === 'string' && q.id ? q.id : `q_${index}`
         const title = typeof q.header === 'string' && q.header ? q.header : undefined
         const message = typeof q.question === 'string' && q.question ? q.question : 'Provide input'
+        const isSecret = q.isSecret === true
+        if (isSecret) secretQuestionIds.add(id)
         const rawOptions = Array.isArray(q.options) ? q.options as Array<Record<string, unknown>> : []
         if (rawOptions.length > 0) {
           return {
@@ -2701,14 +2789,13 @@ export class CodexAhpHost {
             })),
           }
         }
-        if (q.isSecret === true) secretQuestionIds.add(id)
         return {
           id,
           ...(title ? { title } : {}),
           message,
           required: true,
           kind: QUESTION_TEXT,
-          ...(q.isSecret === true ? { format: 'password' } : {}),
+          ...(isSecret ? { format: 'password' } : {}),
         }
       })
 
@@ -2773,6 +2860,8 @@ export class CodexAhpHost {
       const questions: ChatInputQuestion[] = Object.entries(propsObj).map(([key, prop]) => {
         const title = typeof prop.title === 'string' ? prop.title : key
         const desc = typeof prop.description === 'string' ? prop.description : title
+        const isSecret = prop.format === 'password' || prop.writeOnly === true
+        if (isSecret) secretQuestionIds.add(key)
         if (prop.type === 'boolean') {
           return { id: key, title, message: desc, required: requiredKeys.has(key), kind: QUESTION_BOOLEAN }
         }
@@ -2789,8 +2878,6 @@ export class CodexAhpHost {
             options: prop.enum.map((v) => ({ id: String(v), label: String(v) })),
           }
         }
-        const isSecret = prop.format === 'password' || prop.writeOnly === true
-        if (isSecret) secretQuestionIds.add(key)
         return {
           id: key,
           title,

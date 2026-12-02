@@ -127,6 +127,7 @@ export class AgentHostConnection {
   private chat: AgentHostChatState
   private readonly snapshots = new Map<string, Snapshot>()
   private readonly listeners = new Set<(event: AgentHostEvent) => void>()
+  private readonly dispatchWaiters = new Set<(envelope: ActionEnvelope, stateChanged: boolean) => void>()
   private retainers = 0
   private readonly subscribing = new Set<string>()
   private readonly terminalSubscriptions = new Map<string, Subscription>()
@@ -1028,7 +1029,11 @@ export class AgentHostConnection {
           }
           const loading = this.historyLoading
           const previousCount = this.chat.completedTurns
-          if (!this.chat.apply(envelope)) continue
+          const beforeState = this.chat.stateIdentity
+          const applied = this.chat.apply(envelope)
+          const stateChanged = applied && this.chat.stateIdentity !== beforeState
+          for (const waiter of [...this.dispatchWaiters]) waiter(envelope, stateChanged)
+          if (!applied) continue
           if (envelope.rejectionReason === undefined) {
             if (envelope.action.type === 'chat/turnStarted') {
               const started = envelope.action as ChatTurnStartedAction
@@ -1421,6 +1426,69 @@ export class AgentHostConnection {
     } finally { this.reviewing = false }
   }
 
+  private matchesDispatchedChatAction(candidate: Record<string, unknown>, sent: Record<string, unknown>): boolean {
+    if (candidate.type !== sent.type) return false
+    switch (sent.type) {
+      case 'chat/pendingMessageSet':
+        return candidate.kind === sent.kind && candidate.id === sent.id
+      case 'chat/toolCallConfirmed':
+      case 'chat/toolCallResultConfirmed':
+        return candidate.turnId === sent.turnId && candidate.toolCallId === sent.toolCallId
+      case 'chat/inputCompleted':
+        return candidate.requestId === sent.requestId
+      case 'chat/turnCancelled':
+        return candidate.turnId === sent.turnId
+      default:
+        return false
+    }
+  }
+
+  private waitForDispatchedChatAction(active: ActiveConnection, action: Record<string, unknown>): Promise<void> {
+    return new Promise<void>((resolve, reject) => {
+      let clientSeq = -1
+      const timer = setTimeout(() => {
+        cleanup()
+        reject(new Error('The Agent Host did not confirm the interactive action in time.'))
+      }, 3_000)
+      const onEnvelope = (envelope: ActionEnvelope, stateChanged: boolean) => {
+        if (envelope.channel !== this.target.chatId) return
+        const matches = envelope.origin !== undefined
+          ? envelope.origin.clientId === active.clientId && envelope.origin.clientSeq === clientSeq
+          : this.matchesDispatchedChatAction(envelope.action as unknown as Record<string, unknown>, action)
+        if (!matches) return
+        cleanup()
+        if (envelope.rejectionReason !== undefined) {
+          reject(new Error(envelope.rejectionReason || 'The Agent Host rejected the interactive action.'))
+          return
+        }
+        if (!stateChanged) {
+          reject(new Error('The Agent Host ignored the interactive action because the turn or prompt state changed.'))
+          return
+        }
+        resolve()
+      }
+      const onState = () => {
+        if (this.current !== active) {
+          cleanup()
+          reject(new Error('Disconnected from Agent Host before action confirmation.'))
+        }
+      }
+      const unlistenState = this.listen(onState)
+      this.dispatchWaiters.add(onEnvelope)
+      const cleanup = () => {
+        clearTimeout(timer)
+        this.dispatchWaiters.delete(onEnvelope)
+        unlistenState()
+      }
+      try {
+        clientSeq = active.client.dispatch(this.target.chatId, action as unknown as ChatAction).clientSeq
+      } catch (error) {
+        cleanup()
+        reject(error)
+      }
+    })
+  }
+
   private async dispatchInteractiveAction(active: ActiveConnection, action: Record<string, unknown>): Promise<void> {
     if (this.isGateway) {
       if (this.initialized?._meta?.taskcontinuumInteractiveActions !== INTERACTIVE_ACTIONS_CAPABILITY.taskcontinuumInteractiveActions) {
@@ -1443,7 +1511,7 @@ export class AgentHostConnection {
       )
       return
     }
-    active.client.dispatch(this.target.chatId, action as unknown as ChatAction)
+    await this.waitForDispatchedChatAction(active, action)
   }
 
   async steer(
@@ -1452,12 +1520,17 @@ export class AgentHostConnection {
     images: ChatImageAttachment[] | undefined,
     authorize: () => Promise<void>,
     actor?: { clientId: string; machineName: string; username?: string; displayName?: string },
+    expectedTurnId?: string,
   ): Promise<void> {
     const command = chatSubmissionSchema.parse({ id, text, ...(images?.length ? { images } : {}) })
     await this.open()
+    const targetTurnId = expectedTurnId ?? this.chat.sendState.activeTurnId
+    if (!targetTurnId) {
+      throw new Error('No active turn is currently running to steer, or control is not permitted.')
+    }
     await authorize()
     const active = this.current
-    if (!active || !this.connected || this.readOnly || !this.chat.sendState.activeTurnId) {
+    if (!active || !this.connected || this.readOnly || this.chat.sendState.activeTurnId !== targetTurnId) {
       throw new Error('No active turn is currently running to steer, or control is not permitted.')
     }
     const attachments: MessageEmbeddedResourceAttachment[] | undefined = command.images?.map((image) => ({
@@ -1468,6 +1541,10 @@ export class AgentHostConnection {
       data: image.data,
       _meta: { taskcontinuumImageId: image.id },
     }))
+    const metaPayload: Record<string, unknown> = {
+      taskcontinuumExpectedTurnId: targetTurnId,
+      ...(actor ? { taskcontinuumActor: actor } : {}),
+    }
     const action = {
       type: 'chat/pendingMessageSet',
       kind: 'steering',
@@ -1476,7 +1553,7 @@ export class AgentHostConnection {
         text: command.text,
         origin: { kind: MessageKind.User },
         ...(attachments?.length ? { attachments } : {}),
-        ...(actor ? { _meta: { taskcontinuumActor: actor } } : {}),
+        _meta: metaPayload,
       },
     } as unknown as ChatPendingMessageSetAction
     await this.dispatchInteractiveAction(active, action as unknown as Record<string, unknown>)
@@ -1542,7 +1619,12 @@ export class AgentHostConnection {
     await authorize()
     const active = this.current
     if (!active || !this.connected || this.readOnly || this.chat.sendState.activeTurnId !== turnId) throw new Error('This exact turn is no longer running or control is not permitted.')
-    active.client.dispatch(this.target.chatId, { type: 'chat/turnCancelled' as ChatTurnCancelledAction['type'], turnId, duration: 0 })
+    const cancelAction = { type: 'chat/turnCancelled' as ChatTurnCancelledAction['type'], turnId, duration: 0 } as unknown as Record<string, unknown>
+    if (this.initialized?._meta?.taskcontinuumInteractiveActions === INTERACTIVE_ACTIONS_CAPABILITY.taskcontinuumInteractiveActions) {
+      await this.dispatchInteractiveAction(active, cancelAction)
+      return
+    }
+    await this.waitForDispatchedChatAction(active, cancelAction)
   }
 
   async queue(

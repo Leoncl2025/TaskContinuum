@@ -4,6 +4,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 import { join } from 'node:path'
 import { z } from 'zod'
 import { readJsonBounded, writeJsonAtomic } from './shared/storage'
+import { abortable } from './shared/abortable'
 import { remoteClientSchema } from './vscodeRemoteProtocol'
 import { sshPublicKeySchema } from './devTunnel/protocol'
 import { DeviceRequestError } from './vscodeDeviceHttp'
@@ -183,16 +184,34 @@ export class VSCodeDeviceHost {
 
   private async agentHostCatalog(pair: Pairing, callerProviders: Set<string> = new Set(['copilotcli', 'codex'])) {
     if (!this.agentHosts) throw new DeviceRequestError(404)
-    const sessions: AgentHostSession[] = []
-    for (const workspace of pair.workspaces) for (const target of await this.agentHosts.linked(workspace.root).catch(() => [])) {
+    const uniqueTargets = new Map<string, AgentHostTarget>()
+    for (const workspace of pair.workspaces) {
+      for (const target of await this.agentHosts.linked(workspace.root).catch(() => [])) {
+        const inferredProvider = target.sessionId.startsWith('codex:/')
+          ? 'codex'
+          : target.sessionId.startsWith('copilotcli:/')
+            ? 'copilotcli'
+            : undefined
+        if (inferredProvider && !callerProviders.has(inferredProvider)) continue
+        const key = agentHostKey(target)
+        if (!uniqueTargets.has(key)) uniqueTargets.set(key, target)
+      }
+    }
+    const described = await Promise.all([...uniqueTargets.values()].map(async (target) => {
       try {
         await this.authorizedAgentHost(pair.token, target, false)
-        const description = await this.agentHosts.registry.describe(target)
-        if (!callerProviders.has(description.provider)) continue
+        const description = await abortable(
+          this.agentHosts!.registry.describe(target),
+          AbortSignal.any([this.abort.signal, AbortSignal.timeout(2500)]),
+        )
+        if (!callerProviders.has(description.provider)) return undefined
         const access = await this.authorizedAgentHost(pair.token, target, false)
-        if (!sessions.some((item) => agentHostKey(item) === agentHostKey(description))) sessions.push({ ...description, canSend: access.canSend && description.canSend })
-      } catch { continue }
-    }
+        return { ...description, canSend: access.canSend && description.canSend }
+      } catch {
+        return undefined
+      }
+    }))
+    const sessions = described.filter((item): item is AgentHostSession => item !== undefined)
     return { ownerId: this.state!.ownerId, deviceId: pair.id, sessions }
   }
 

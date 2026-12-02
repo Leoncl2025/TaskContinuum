@@ -1,9 +1,16 @@
 import { join } from 'node:path'
 import { z } from 'zod'
-import { readJsonBounded, writeJsonAtomic } from '../shared/storage'
+import { readJsonBounded, writeTextAtomic } from '../shared/storage'
+
+const MAX_STORE_FILE_BYTES = 4 * 1024 * 1024
 
 export const codexPermissionsPresetSchema = z.enum(['default', 'auto-review', 'read-only'])
 export type CodexPermissionsPreset = z.infer<typeof codexPermissionsPresetSchema>
+
+const persistedPermissionsPresetSchema = z.preprocess(
+  (value) => (value === 'full-access' ? 'default' : value),
+  codexPermissionsPresetSchema.optional(),
+)
 
 export const codexCollaborationModeSchema = z.enum(['interactive', 'plan'])
 export type CodexCollaborationMode = z.infer<typeof codexCollaborationModeSchema>
@@ -16,7 +23,7 @@ const sessionEntrySchema = z.object({
   createdViaTc: z.boolean().optional(),
   title: z.string().max(2000).optional(),
   mode: codexCollaborationModeSchema.optional(),
-  permissionsPreset: codexPermissionsPresetSchema.optional(),
+  permissionsPreset: persistedPermissionsPresetSchema,
   turnMap: z.record(z.string().min(1).max(256), z.string().min(1).max(256)).optional(),
 }).strict()
 
@@ -41,7 +48,7 @@ export class CodexSessionStore {
   async load(): Promise<void> {
     this.loaded ??= (async () => {
       try {
-        const doc = storeDocumentSchema.parse(await readJsonBounded(this.file, 4 * 1024 * 1024))
+        const doc = storeDocumentSchema.parse(await readJsonBounded(this.file, MAX_STORE_FILE_BYTES))
         for (const entry of doc.sessions) {
           this.bySessionId.set(entry.sessionId, entry)
           if (entry.threadId) this.byThreadId.set(entry.threadId, entry)
@@ -84,9 +91,17 @@ export class CodexSessionStore {
     if (turnEntries.length > 500) {
       merged.turnMap = Object.fromEntries(turnEntries.slice(-500))
     }
+    this.bySessionId.delete(merged.sessionId)
     this.bySessionId.set(merged.sessionId, merged)
     if (merged.threadId) this.byThreadId.set(merged.threadId, merged)
-    await this.flush()
+    while (this.bySessionId.size > 2000) {
+      const oldestKey = this.bySessionId.keys().next().value
+      if (oldestKey === undefined) break
+      const evicted = this.bySessionId.get(oldestKey)
+      this.bySessionId.delete(oldestKey)
+      if (evicted?.threadId) this.byThreadId.delete(evicted.threadId)
+    }
+    await this.flush(merged.sessionId)
   }
 
   async recordTurnMapping(sessionId: string, threadId: string, cwd: string, codexTurnId: string, hostTurnId: string): Promise<void> {
@@ -111,12 +126,57 @@ export class CodexSessionStore {
     return this.byThreadId.get(threadId)?.turnMap?.[codexTurnId]
   }
 
-  private flush(): Promise<void> {
-    const snapshot: z.infer<typeof storeDocumentSchema> = {
-      schemaVersion: 1,
-      sessions: [...this.bySessionId.values()].slice(-2000),
+  private serializeBounded(protectedSessionId?: string): string {
+    const serializeCurrent = () => {
+      const snapshot: z.infer<typeof storeDocumentSchema> = {
+        schemaVersion: 1,
+        sessions: [...this.bySessionId.values()],
+      }
+      return JSON.stringify(snapshot, null, 2) + '\n'
     }
-    const op = this.writing.then(() => writeJsonAtomic(this.file, snapshot))
+
+    let serialized = serializeCurrent()
+    while (Buffer.byteLength(serialized, 'utf8') > MAX_STORE_FILE_BYTES) {
+      // First evict oldest sessions (other than protectedSessionId if more than 1 session exists).
+      let evictedAny = false
+      for (const [key, item] of this.bySessionId) {
+        if (this.bySessionId.size > 1 && key === protectedSessionId) continue
+        if (this.bySessionId.size > 1) {
+          this.bySessionId.delete(key)
+          if (item.threadId) this.byThreadId.delete(item.threadId)
+          evictedAny = true
+          break
+        }
+      }
+      if (!evictedAny) {
+        // Only one session left; trim its oldest turnMap entries or oversized title.
+        const sole = protectedSessionId ? this.bySessionId.get(protectedSessionId) : this.bySessionId.values().next().value
+        if (!sole) break
+        const turns = Object.entries(sole.turnMap ?? {})
+        if (turns.length > 0) {
+          const keepCount = Math.floor(turns.length / 2)
+          const updated: CodexPersistedSession = {
+            ...sole,
+            turnMap: keepCount > 0 ? Object.fromEntries(turns.slice(-keepCount)) : undefined,
+          }
+          this.bySessionId.set(updated.sessionId, updated)
+          if (updated.threadId) this.byThreadId.set(updated.threadId, updated)
+          evictedAny = true
+        }
+      }
+      if (!evictedAny) break
+      serialized = serializeCurrent()
+    }
+
+    if (Buffer.byteLength(serialized, 'utf8') > MAX_STORE_FILE_BYTES) {
+      throw new Error('Codex session record exceeds maximum storage size.')
+    }
+    return serialized
+  }
+
+  private flush(protectedSessionId?: string): Promise<void> {
+    const serialized = this.serializeBounded(protectedSessionId)
+    const op = this.writing.then(() => writeTextAtomic(this.file, serialized))
     this.writing = op.catch(() => undefined)
     return op
   }

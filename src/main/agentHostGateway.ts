@@ -603,7 +603,7 @@ export function attachAgentHostGateway(server: Server, options: AgentHostGateway
                 }
                 if (acknowledgeInteraction && (
                   id === undefined
-                  || !['chat/toolCallConfirmed', 'chat/toolCallResultConfirmed', 'chat/inputCompleted', 'chat/pendingMessageSet'].includes(String(params.action.type))
+                  || !['chat/toolCallConfirmed', 'chat/toolCallResultConfirmed', 'chat/inputCompleted', 'chat/pendingMessageSet', 'chat/turnCancelled'].includes(String(params.action.type))
                 )) {
                   throw new Error('Interactive action submission requires a request ID and a supported interactive action.')
                 }
@@ -730,6 +730,7 @@ export function attachAgentHostGateway(server: Server, options: AgentHostGateway
                     if (acknowledgeRemoveQueue) result = { status: 'removed', id: action.id }
                   } else if (params.action.type === 'chat/turnCancelled') {
                     const action = z.object({ type: z.literal('chat/turnCancelled'), turnId: z.string().min(1).max(200), duration: z.number().nonnegative() }).strict().parse(params.action)
+                    step = 'native'
                     await connection.cancel(action.turnId, async () => { await requestAuthorization(true) })
                   } else if (params.action.type === 'chat/toolCallConfirmed') {
                     const raw = params.action as Record<string, unknown>
@@ -775,8 +776,12 @@ export function attachAgentHostGateway(server: Server, options: AgentHostGateway
                     }).strict().parse(params.action)
                     const images = action.message.attachments?.map((image) => ({ id: image._meta.taskcontinuumImageId, name: image.label, mimeType: image.contentType, data: image.data })) as ChatImageAttachment[] | undefined
                     const command = chatSubmissionSchema.parse({ id: action.id, text: action.message.text, ...(images?.length ? { images } : {}) })
+                    const parsedSteerMeta = z.object({
+                      taskcontinuumExpectedTurnId: z.string().min(1).max(200).optional(),
+                    }).loose().safeParse(action.message._meta)
+                    const expectedTurnId = parsedSteerMeta.success ? parsedSteerMeta.data.taskcontinuumExpectedTurnId : undefined
                     step = 'native'
-                    await connection.steer(command.id, command.text, command.images, async () => { await requestAuthorization(true) }, access.actor)
+                    await connection.steer(command.id, command.text, command.images, async () => { await requestAuthorization(true) }, access.actor, expectedTurnId)
                   } else throw new Error('This action is not available through the session gateway.')
                 }
                 result ??= acknowledgeInteraction ? { status: 'confirmed' } : {}
