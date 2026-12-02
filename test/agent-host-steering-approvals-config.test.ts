@@ -1059,4 +1059,185 @@ describe('AHP 1.1 steering, queueing, remote approvals/elicitations, and per-cha
     })
     expect(relaySpy).toHaveBeenCalledOnce()
   })
+
+  it('preserves caller tool relay and queue order across 2-phase edits, re-authorizes Phase 2, reports unconfirmed on mid-flight disconnect, and gates v2 capability', async () => {
+    const relaySpy = vi.fn(async () => ({ result: { editedRelayOk: true } }))
+    const ownerTools = new TaskContinuumAgentHostTools(() => {
+      throw new Error('Owner workspace must never execute caller tools.')
+    })
+    const f = await setupGatewayFixture('1.1.0', ownerTools)
+    const callerSideConnection = new AgentHostConnection(
+      f.target,
+      join(f.root, 'caller-2phase-cache'),
+      (signal) => connectAgentHostWebSocket(
+        f.gatewayUrl,
+        { headers: { Host: `127.0.0.1:${f.port}`, Authorization: `Bearer ${f.token}` } },
+        signal,
+      ),
+      false,
+      relaySpy,
+    )
+    cleanups.push(() => callerSideConnection.close())
+    await callerSideConnection.open()
+
+    const registration = () => (f.host.dispatches as SessionActiveClientSetAction[]).find((a) => a.type === 'session/activeClientSet')
+    await vi.waitFor(() => expect(registration()).toBeDefined())
+    const clientId = registration()!.activeClient.clientId
+
+    const turn1 = randomUUID()
+    f.host.action({
+      type: 'chat/turnStarted',
+      turnId: turn1,
+      startedAt: '2026-12-02T11:40:00.000Z',
+      message: { text: 'Running turn 1', origin: { kind: MessageKind.User } },
+    })
+    await vi.waitFor(() => expect(callerSideConnection.view.chat?.activeTurn?.id).toBe(turn1))
+
+    // Queue [A, B] from callerSideConnection, then edit head item A's text:
+    // 1. Queue order MUST remain [A', B] (NOT [B, A']).
+    // 2. Caller tool relay on A' MUST still succeed when A' promotes to a turn!
+    const idA = randomUUID()
+    const idB = randomUUID()
+    await callerSideConnection.setPendingMessage(idA, 'queued', 'Original A', undefined, async () => {}, f.caller)
+    await callerSideConnection.setPendingMessage(idB, 'queued', 'Original B', undefined, async () => {}, f.caller)
+    await vi.waitFor(() => expect(callerSideConnection.view.chat?.queuedMessages?.map((m) => m.id)).toEqual([idA, idB]))
+
+    await callerSideConnection.updatePendingMessage(idA, { expectedKind: 'queued', text: 'Edited A' }, async () => {})
+    await vi.waitFor(() => {
+      expect(callerSideConnection.view.chat?.queuedMessages?.map((m) => ({ id: m.id, text: m.message.text }))).toEqual([
+        { id: idA, text: 'Edited A' },
+        { id: idB, text: 'Original B' },
+      ])
+    })
+
+    // Also test toggling head item A to `steering` when `turn1` switches to `turn2` during Phase 1:
+    // Queue order MUST be restored to [A, B] AND caller MUST receive `unconfirmed` (not `staleState`)!
+    const turn2 = randomUUID()
+    f.host.beforeNextChatDispatch((dispatched) => {
+      if (dispatched.type === 'chat/pendingMessageRemoved' && dispatched.id === idA) {
+        f.host.action({ type: 'chat/turnComplete', turnId: turn1, duration: 10 })
+        f.host.action({
+          type: 'chat/turnStarted',
+          turnId: turn2,
+          startedAt: '2026-12-02T11:40:01.000Z',
+          message: { text: 'Turn 2 started mid-toggle', origin: { kind: MessageKind.User } },
+        })
+      }
+    })
+    await expect(
+      callerSideConnection.updatePendingMessage(idA, { expectedKind: 'queued', nextKind: 'steering', expectedTurnId: turn1 }, async () => {}),
+    ).rejects.toMatchObject({ reason: 'unconfirmed' })
+    await vi.waitFor(() => expect(callerSideConnection.view.chat?.queuedMessages?.map((m) => m.id)).toEqual([idA, idB]))
+
+    // Promote edited A into `turnFromEditedA` and verify caller tool relay executes once!
+    const turnFromEditedA = randomUUID()
+    f.host.action({ type: 'chat/turnComplete', turnId: turn2, duration: 10 })
+    f.host.action({
+      type: 'chat/turnStarted',
+      turnId: turnFromEditedA,
+      queuedMessageId: idA,
+      startedAt: '2026-12-02T11:40:02.000Z',
+      message: { text: 'Edited A', origin: { kind: MessageKind.User }, _meta: { taskcontinuumActor: f.caller } },
+    })
+    await vi.waitFor(() => expect(callerSideConnection.view.chat?.activeTurn?.id).toBe(turnFromEditedA))
+
+    const toolCallId = randomUUID()
+    f.host.sessionAction({
+      type: 'session/inputNeededSet',
+      request: {
+        kind: 'toolClientExecution' as SessionInputRequestKind.ToolClientExecution,
+        id: toolCallId,
+        turnId: turnFromEditedA,
+        clientId,
+        chat: f.target.chatId,
+        toolCall: {
+          status: 'running' as ToolCallStatus.Running,
+          toolCallId,
+          toolName: 'taskcontinuum_collaboration_list_sessions',
+          displayName: 'List sessions',
+          invocationMessage: 'Listing sessions',
+          confirmed: 'not-needed' as never,
+          contributor: { kind: 'client' as ToolCallContributorKind.Client, clientId },
+          toolInput: '{}',
+        },
+      },
+    })
+    await vi.waitFor(() => {
+      const done = (f.host.dispatches as ChatToolCallCompleteAction[]).find(
+        (item) => item.type === 'chat/toolCallComplete' && item.toolCallId === toolCallId,
+      )
+      expect(done?.result).toMatchObject({ success: true, structuredContent: { result: { editedRelayOk: true } } })
+    })
+    expect(relaySpy).toHaveBeenCalledOnce()
+
+    // 3. Revoking authorization between Phase 1 (`remove`) and Phase 2 (`set`) on `ownerConnection`:
+    // Phase 2 MUST NOT be dispatched and `updatePendingMessage` MUST reject with `unconfirmed`!
+    let authAllowed = true
+    let phase1Count = 0
+    await expect(
+      f.ownerConnection.updatePendingMessage(idB, { expectedKind: 'queued', text: 'Should not write Phase 2' }, async () => {
+        phase1Count++
+        if (phase1Count >= 3) authAllowed = false
+        if (!authAllowed) throw new Error('Write access revoked after Phase 1.')
+      }),
+    ).rejects.toMatchObject({ reason: 'unconfirmed' })
+    expect((f.host.snapshot(f.target.chatId).state as ChatState).queuedMessages ?? []).toEqual([])
+
+    // 4. Native Host loses echo / disconnects after Phase 1 removal AND after accepting steering:
+    // Both MUST surface `unconfirmed` (`uncertain` in SessionCollaborationService)!
+    const idDisconnectEdit = randomUUID()
+    await f.ownerConnection.setPendingMessage(idDisconnectEdit, 'queued', 'Will lose echo on edit', undefined, async () => {})
+    f.host.loseNextSend()
+    await expect(
+      f.ownerConnection.updatePendingMessage(idDisconnectEdit, { expectedKind: 'queued', text: 'Lost echo' }, async () => {}),
+    ).rejects.toMatchObject({ reason: 'unconfirmed' })
+    await f.ownerConnection.open()
+    await callerSideConnection.open()
+
+    const workspaceRoot = await tempDir('collab-steer-disconnect-ws')
+    const service = new SessionCollaborationService({
+      directory: join(f.root, 'collab-disconnect-data'),
+      identity: async () => f.caller,
+      devices: { list: async () => [] },
+      agentHosts: {
+        hasConsent: async () => true,
+        local: { list: async () => ({ sessions: [], warnings: [] }) },
+        authorize: async () => {},
+        connection: async () => callerSideConnection,
+      },
+      readWorkspace: async () => ({ tasks: [{ id: 'T-0072', title: 'Disconnect task' }] }),
+      readLinks: async () => ({
+        document: { schemaVersion: '2.1', bindings: { 'T-0072': [{ ...f.target, provider: 'agent-host' }] } },
+        revision: 'rev-1',
+      }),
+    })
+    cleanups.push(() => service.close())
+    f.host.loseNextSend()
+    const lostSteerId = randomUUID()
+    const lostSteerReceipt = await service.forWorkspace(workspaceRoot).sendMessage({
+      targetRef: formatCollaborationTargetRef('T-0072', f.target),
+      messageId: lostSteerId,
+      text: 'Steer when Native drops before echo',
+      delivery: 'steer',
+    })
+    expect(lostSteerReceipt).toMatchObject({
+      messageId: lostSteerId,
+      state: 'uncertain',
+      turnStatus: 'unknown',
+    })
+
+    // 5. Preview v1 capability `{ taskcontinuumInteractiveActions: 1 }` is treated as unsupported by v2 client,
+    // and a v1 RPC without `version: 2` receives a JSON-RPC error instead of an unknown `unconfirmed` receipt enum!
+    const v1PreviewHost = await startAgentHostFixture({ taskcontinuumCanSend: true, taskcontinuumInteractiveActions: 1 }, '1.1.0')
+    cleanups.push(() => v1PreviewHost.close())
+    const v1GatewayClient = new AgentHostConnection(
+      { sessionId: v1PreviewHost.sessionId, chatId: v1PreviewHost.chatId, owner: f.target.owner },
+      join(f.root, 'v1-preview-cache'),
+      (sig) => connectLocalAgentHost(v1PreviewHost.endpoint, sig),
+      false,
+    )
+    cleanups.push(() => v1GatewayClient.close())
+    await v1GatewayClient.open()
+    expect(v1GatewayClient.view.supportsInteractiveActions).toBe(false)
+  })
 })

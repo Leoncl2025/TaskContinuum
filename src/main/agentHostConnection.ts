@@ -12,6 +12,7 @@ import type {
   ChatInputResponseKind,
   ChatPendingMessageRemovedAction,
   ChatPendingMessageSetAction,
+  ChatQueuedMessagesReorderedAction,
   ChatToolCallCompleteAction,
   ChatToolCallConfirmedAction,
   ChatToolCallResultConfirmedAction,
@@ -408,12 +409,22 @@ export class AgentHostConnection {
       else settle.reject(outcome.error)
     }
     const timer = setTimeout(() => {
-      finish({ ok: false, error: new Error('The Agent Host did not confirm the chat action in time.') })
+      finish({
+        ok: false,
+        error: clientSeq > 0
+          ? new AgentHostInteractiveActionRejectedError('unconfirmed')
+          : new Error('The Agent Host did not confirm the chat action in time.'),
+      })
     }, TURN_CONFIRMATION_TIMEOUT_MS)
     timer.unref?.()
     const unlisten = this.listen(() => {
       if (this.current !== active || !this.connected) {
-        finish({ ok: false, error: new Error('Disconnected before the Agent Host confirmed the chat action.') })
+        finish({
+          ok: false,
+          error: clientSeq > 0
+            ? new AgentHostInteractiveActionRejectedError('unconfirmed')
+            : new Error('Disconnected before the Agent Host confirmed the chat action.'),
+        })
       }
     })
     try {
@@ -439,16 +450,21 @@ export class AgentHostConnection {
       if (!this.supportsInteractiveActions) {
         throw new AgentHostInteractiveActionRejectedError('unsupported')
       }
-      const receipt = interactiveActionReceiptSchema.parse(
-        await abortable(
+      let rawReceipt: unknown
+      try {
+        rawReceipt = await abortable(
           this.requestExtension(active, DISPATCH_ACTION_RPC_METHOD, {
+            version: 2,
             channel: this.target.chatId,
             action,
             ...(options?.expectedTurnId ? { expectedTurnId: options.expectedTurnId } : {}),
           }),
           AbortSignal.timeout(TURN_CONFIRMATION_TIMEOUT_MS),
-        ),
-      )
+        )
+      } catch (rpcError) {
+        throw new AgentHostInteractiveActionRejectedError('unconfirmed', { cause: rpcError })
+      }
+      const receipt = interactiveActionReceiptSchema.parse(rawReceipt)
       if (receipt.status === 'rejected') {
         throw new AgentHostInteractiveActionRejectedError(receipt.reason)
       }
@@ -971,10 +987,10 @@ export class AgentHostConnection {
           if (envelope.rejectionReason === undefined) {
             actionGuard?.captureBeforeApply?.()
           }
-          // Only treat client-originated (`envelope.origin !== undefined`) non-probe removals as cancellations;
-          // server-initiated dequeues (`origin === undefined`) precede `chat/turnStarted(queuedMessageId)` and must retain relays.
+          // Only treat this connection's own (`envelope.origin?.clientId === active.clientId`) non-probe removals as cancellations;
+          // server-initiated dequeues (`origin === undefined`) and owner-forwarded Phase 1 edit probes must retain caller relays.
           const candidateRemovedId = envelope.rejectionReason === undefined
-            && envelope.origin !== undefined
+            && envelope.origin?.clientId === active.clientId
             && !actionGuard?.preservePendingRelayOnRemove
             && envelope.action.type === 'chat/pendingMessageRemoved'
             ? (envelope.action as ChatPendingMessageRemovedAction).id
@@ -1535,11 +1551,14 @@ export class AgentHostConnection {
       }
       if (!isGateway && (nativeCollisionBeforeApply || nativeTurnMismatchBeforeApply)) {
         if (nativeTurnMismatchBeforeApply && !nativeCollisionBeforeApply && kind === 'steering' && this.chat.findPendingMessage(id)) {
-          await this.dispatchNativeConfirmedChatAction(active, {
-            type: 'chat/pendingMessageRemoved' as ChatPendingMessageRemovedAction['type'],
-            kind: 'steering' as PendingMessageKind,
-            id,
-          }).catch(() => {})
+          const stillAuthorized = await authorize().then(() => true, () => false)
+          if (stillAuthorized && this.current === active && this.connected && !this.readOnly && this.chat.findPendingMessage(id)) {
+            await this.dispatchNativeConfirmedChatAction(active, {
+              type: 'chat/pendingMessageRemoved' as ChatPendingMessageRemovedAction['type'],
+              kind: 'steering' as PendingMessageKind,
+              id,
+            }).catch(() => {})
+          }
         }
         throw new AgentHostInteractiveActionRejectedError('unconfirmed')
       }
@@ -1602,9 +1621,11 @@ export class AgentHostConnection {
           addedSentPending = true
         }
         try {
-          const receipt = interactiveActionReceiptSchema.parse(
-            await abortable(
+          let rawReceipt: unknown
+          try {
+            rawReceipt = await abortable(
               this.requestExtension(active, DISPATCH_ACTION_RPC_METHOD, {
+                version: 2,
                 channel: this.target.chatId,
                 updatePending: {
                   id,
@@ -1615,13 +1636,17 @@ export class AgentHostConnection {
                 },
               }),
               AbortSignal.timeout(TURN_CONFIRMATION_TIMEOUT_MS),
-            ),
-          )
+            )
+          } catch (rpcError) {
+            throw new AgentHostInteractiveActionRejectedError('unconfirmed', { cause: rpcError })
+          }
+          const receipt = interactiveActionReceiptSchema.parse(rawReceipt)
           if (receipt.status === 'rejected') {
             throw new AgentHostInteractiveActionRejectedError(receipt.reason)
           }
         } catch (error) {
-          if (addedSentPending) active.sentPendingIds?.delete(id)
+          const unconfirmed = error instanceof AgentHostInteractiveActionRejectedError && error.reason === 'unconfirmed'
+          if (addedSentPending && !unconfirmed) active.sentPendingIds?.delete(id)
           throw error
         }
         return
@@ -1631,6 +1656,7 @@ export class AgentHostConnection {
       // `chat/pendingMessageRemoved` is a pure Native no-op and Phase 2 is NEVER sent (zero duplicate turns).
       let removedEntry: ReturnType<AgentHostChatState['findPendingMessage']>
       let alreadyConsumedBeforeRemove = false
+      let orderBeforeRemove: string[] = []
       await this.dispatchNativeConfirmedChatAction(active, {
         type: 'chat/pendingMessageRemoved' as ChatPendingMessageRemovedAction['type'],
         kind: update.expectedKind as PendingMessageKind,
@@ -1640,10 +1666,16 @@ export class AgentHostConnection {
         captureBeforeApply: () => {
           removedEntry = this.chat.findPendingMessage(id)
           alreadyConsumedBeforeRemove = this.chat.hasTurn(id) || this.chat.hasConsumedPendingMessage(id)
+          orderBeforeRemove = (this.chat.value?.queuedMessages ?? []).map((item) => item.id)
         },
       })
       if (!removedEntry || (removedEntry.kind ?? 'queued') !== update.expectedKind || alreadyConsumedBeforeRemove) {
         throw new AgentHostInteractiveActionRejectedError('staleState')
+      }
+      try {
+        await authorize()
+      } catch (authError) {
+        throw new AgentHostInteractiveActionRejectedError('unconfirmed', { cause: authError })
       }
       if (this.current !== active || !this.connected || this.readOnly) {
         throw new AgentHostInteractiveActionRejectedError('unconfirmed')
@@ -1657,11 +1689,16 @@ export class AgentHostConnection {
               id,
               message: structuredClone(removedEntry.message),
             })
-            throw new AgentHostInteractiveActionRejectedError('staleState')
-          } catch (restoreError) {
-            if (restoreError instanceof AgentHostInteractiveActionRejectedError && restoreError.reason === 'staleState') {
-              throw restoreError
+            if (orderBeforeRemove.length > 1 && orderBeforeRemove.at(-1) !== id && this.chat.findPendingMessage(id)) {
+              await authorize()
+              if (this.current === active && this.connected && !this.readOnly && this.chat.findPendingMessage(id)) {
+                await this.dispatchNativeConfirmedChatAction(active, {
+                  type: 'chat/queuedMessagesReordered' as ChatQueuedMessagesReorderedAction['type'],
+                  order: orderBeforeRemove,
+                })
+              }
             }
+          } catch (restoreError) {
             throw new AgentHostInteractiveActionRejectedError('unconfirmed', { cause: restoreError })
           }
         }
@@ -1695,16 +1732,36 @@ export class AgentHostConnection {
           },
         })
       } catch (error) {
-        if (addedRemoteRelay) active.remotePendingRelays?.delete(id)
+        const unconfirmed = error instanceof AgentHostInteractiveActionRejectedError && error.reason === 'unconfirmed'
+        if (addedRemoteRelay && !unconfirmed) active.remotePendingRelays?.delete(id)
         throw new AgentHostInteractiveActionRejectedError('unconfirmed', { cause: error })
+      }
+      if (!phase2TurnMismatch && orderBeforeRemove.length > 1 && orderBeforeRemove.at(-1) !== id && this.chat.findPendingMessage(id)) {
+        try {
+          await authorize()
+          if (this.current !== active || !this.connected || this.readOnly) {
+            throw new AgentHostInteractiveActionRejectedError('unconfirmed')
+          }
+          if (this.chat.findPendingMessage(id)) {
+            await this.dispatchNativeConfirmedChatAction(active, {
+              type: 'chat/queuedMessagesReordered' as ChatQueuedMessagesReorderedAction['type'],
+              order: orderBeforeRemove,
+            })
+          }
+        } catch (reorderError) {
+          throw new AgentHostInteractiveActionRejectedError('unconfirmed', { cause: reorderError })
+        }
       }
       if (phase2TurnMismatch) {
         if (effectiveKind === 'steering' && this.chat.findPendingMessage(id)) {
-          await this.dispatchNativeConfirmedChatAction(active, {
-            type: 'chat/pendingMessageRemoved' as ChatPendingMessageRemovedAction['type'],
-            kind: 'steering' as PendingMessageKind,
-            id,
-          }).catch(() => {})
+          const stillAuthorized = await authorize().then(() => true, () => false)
+          if (stillAuthorized && this.current === active && this.connected && !this.readOnly && this.chat.findPendingMessage(id)) {
+            await this.dispatchNativeConfirmedChatAction(active, {
+              type: 'chat/pendingMessageRemoved' as ChatPendingMessageRemovedAction['type'],
+              kind: 'steering' as PendingMessageKind,
+              id,
+            }).catch(() => {})
+          }
         }
         throw new AgentHostInteractiveActionRejectedError('unconfirmed')
       }
@@ -1725,13 +1782,16 @@ export class AgentHostConnection {
       if (this.current !== active || !this.connected || this.readOnly) {
         throw new Error('The original Agent Host is offline or read-only.')
       }
-      // Keep sentPendingIds/remotePendingRelays until the Host confirms client-originated removal via stream,
+      // Keep sentPendingIds/remotePendingRelays until the Host confirms removal,
       // so an interleaved promotion into chat/turnStarted never loses its tool relay.
       await this.dispatchInteractiveChatAction(active, {
         type: 'chat/pendingMessageRemoved' as ChatPendingMessageRemovedAction['type'],
         kind: kind as PendingMessageKind,
         id,
       })
+      if (this.isGateway && !this.chat.findPendingMessage(id) && !this.chat.hasConsumedPendingMessage(id)) {
+        active.sentPendingIds?.delete(id)
+      }
     })
   }
 

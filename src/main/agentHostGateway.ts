@@ -76,11 +76,13 @@ const reconnectSchema = z.object({ channel: z.literal('ahp-root://'), clientId: 
 const submitTurnSchema = z.object({ channel: z.string().max(512), action: z.record(z.string(), z.unknown()) }).strict()
 const interactiveActionRpcSchema = z.union([
   z.object({
+    version: z.literal(2).optional(),
     channel: z.string().max(512),
     action: z.record(z.string(), z.unknown()),
     expectedTurnId: agentHostTurnIdRefSchema.optional(),
   }).strict(),
   z.object({
+    version: z.literal(2).optional(),
     channel: z.string().max(512),
     updatePending: z.object({
       id: agentHostPendingIdSchema,
@@ -117,6 +119,7 @@ function isUrgentGatewayAction(envelope: ActionEnvelope): boolean {
     || type === 'chat/toolCallResultConfirmed'
     || type === 'chat/pendingMessageSet'
     || type === 'chat/pendingMessageRemoved'
+    || type === 'chat/queuedMessagesReordered'
     || type === 'chat/configChanged'
     || type === 'session/inputNeededSet'
     || type === 'session/inputNeededRemoved'
@@ -733,6 +736,7 @@ export function attachAgentHostGateway(server: Server, options: AgentHostGateway
                   throw new Error('The referenced source chat is no longer linked in the authorized workspace.')
                 }
               }
+              let interactiveRpcVersion: 2 | undefined
               try {
                 if (interactiveRpc && id === undefined) throw new Error('Interactive action RPC requires a request ID.')
                 step = 'authorization'
@@ -740,6 +744,7 @@ export function attachAgentHostGateway(server: Server, options: AgentHostGateway
                 step = 'validation'
                 if (interactiveRpc) {
                   const rpcParams = interactiveActionRpcSchema.parse(request.params)
+                  interactiveRpcVersion = rpcParams.version
                   if (rpcParams.channel !== target.chatId) {
                     throw new Error('Only the selected chat can receive interactive actions.')
                   }
@@ -1013,7 +1018,7 @@ export function attachAgentHostGateway(server: Server, options: AgentHostGateway
                   const message = error instanceof Error ? error.message : ''
                   const reason: InteractiveRejectionReason = error instanceof AgentHostInteractiveActionRejectedError
                     ? error.reason
-                    : step === 'authorization'
+                    : step === 'authorization' || message === 'Access changed.' || message === 'Send access is not authorized.' || message.includes('no longer linked') || message.includes('Send permission denied')
                       ? 'authorization'
                       : step === 'validation' || message.includes('does not allow') || message.includes('not mutable') || message.includes('does not offer') || message.includes('requires a ') || message.includes('Unknown input question')
                         ? 'validation'
@@ -1022,6 +1027,9 @@ export function attachAgentHostGateway(server: Server, options: AgentHostGateway
                           : /model/i.test(message)
                             ? 'models'
                             : 'staleState'
+                  if (reason === 'unconfirmed' && interactiveRpcVersion !== 2) {
+                    throw error
+                  }
                   result = { status: 'rejected', reason }
                 } else if (!acknowledgeDelivery || !candidateTurnId || agentHostSizeLimit(error)) {
                   throw error
