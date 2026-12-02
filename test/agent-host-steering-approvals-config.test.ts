@@ -1890,14 +1890,21 @@ describe('AHP 1.1 steering, queueing, remote approvals/elicitations, and per-cha
     })
     expect(relayCaller).toHaveBeenCalledTimes(1)
 
-    // Scenario 2: Phase 2 echo on Owner is delayed past `confirmationTimeoutMs` (80ms) while connection stays online:
-    // `updatePendingMessage` rejects with `unconfirmed`, then the delayed Native echo arrives and `idB` promotes —
-    // Owner MUST still retain `idB`'s relay and execute the tool call on `callerConn`!
+    // Scenario 2: Phase 2 echo on Owner is delayed past `confirmationTimeoutMs` (80ms) while connection stays online,
+    // AND before `callerConn`'s stream refreshes, `callerConn` issues a second edit on `idB` that Owner rejects with `staleState`:
+    // the rejected second edit MUST NOT wipe the first edit's pending relay!
     delayOwnerNativeEchoForId = idB
+    holdAllCallerActionsAfterRemove = true
     await expect(
       callerConn.updatePendingMessage(idB, { expectedKind: 'queued', text: 'Edited B with delayed Native echo' }, async () => {}),
     ).rejects.toMatchObject({ reason: 'unconfirmed' })
+    // Second edit against not-yet-refreshed local view hits Owner RPC and gets `staleState`:
+    await expect(
+      callerConn.updatePendingMessage(idB, { expectedKind: 'queued', text: 'Second edit rejected with staleState' }, async () => {}),
+    ).rejects.toMatchObject({ reason: 'staleState' })
 
+    holdAllCallerActionsAfterRemove = false
+    wakeCallerHeld?.()
     delayOwnerNativeEchoForId = undefined
     wakeOwnerDelayedEcho?.()
     await vi.waitFor(() => expect(callerConn.view.chat?.queuedMessages?.map((m) => m.message.text)).toEqual(['Edited B with delayed Native echo']))
@@ -1939,5 +1946,31 @@ describe('AHP 1.1 steering, queueing, remote approvals/elicitations, and per-cha
       expect(done?.result).toMatchObject({ success: true, structuredContent: { result: { survived: true } } })
     })
     expect(relayCaller).toHaveBeenCalledTimes(2)
+
+    // Scenario 3 (P3): 72 consecutive Phase 2 explicit rejections (including late rejections after timeout)
+    // MUST reclaim relays on BOTH Owner and Remote via `taskcontinuum/tools/pendingRelayReleased` (`size === 0`)!
+    for (let i = 0; i < 72; i++) {
+      const idRejected = randomUUID()
+      await callerConn.setPendingMessage(idRejected, 'queued', `Item ${i}`, undefined, async () => {}, caller)
+      host.beforeNextChatDispatch((dispatched) => {
+        if (dispatched.type === 'chat/pendingMessageRemoved' && dispatched.id === idRejected) {
+          host.beforeNextChatDispatch((phase2) => {
+            if (phase2.type === 'chat/pendingMessageSet' && phase2.id === idRejected) {
+              host.rejectNextChatDispatch('Phase 2 explicitly rejected by Native policy')
+            }
+          })
+        }
+      })
+      await expect(
+        callerConn.updatePendingMessage(idRejected, { expectedKind: 'queued', text: `Rejected edit ${i}` }, async () => {}),
+      ).rejects.toMatchObject({ reason: 'unconfirmed' })
+    }
+    await vi.waitFor(() => {
+      const ownerActive = (ownerConnection as unknown as { current?: { remotePendingRelays?: Map<string, unknown> } }).current
+      const callerActive = (callerConn as unknown as { current?: { sentPendingIds?: Set<string> } }).current
+      expect((host.snapshot(target.chatId).state as ChatState).queuedMessages ?? []).toEqual([])
+      expect(ownerActive?.remotePendingRelays?.size ?? 0).toBe(0)
+      expect(callerActive?.sentPendingIds?.size ?? 0).toBe(0)
+    })
   })
 })

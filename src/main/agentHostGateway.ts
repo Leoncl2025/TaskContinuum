@@ -49,7 +49,7 @@ import type { SnapshotChunkRequest, SnapshotPrepareRequest, SnapshotTransferLimi
 import type { DesktopOperations } from './desktopOperations'
 import { DesktopOperationUnavailableError } from './desktopOperations'
 import {
-  TOOL_RELAY_CAPABILITY, TOOL_RELAY_LIMITS, TOOL_RELAY_METHOD, toolRelayCapabilitySchema, toolRelayResponseSchema,
+  PENDING_RELAY_RELEASED_METHOD, TOOL_RELAY_CAPABILITY, TOOL_RELAY_LIMITS, TOOL_RELAY_METHOD, toolRelayCapabilitySchema, toolRelayResponseSchema,
 } from './taskContinuumToolRelay'
 import type { RelayToolToCaller, ToolRelayResult } from './taskContinuumToolRelay'
 import type { TaskContinuumAgentHostTools } from './taskContinuumAgentHostTools'
@@ -236,6 +236,7 @@ export function attachAgentHostGateway(server: Server, options: AgentHostGateway
     let rejectInitialization: ((error: Error) => void) | undefined
     let closed = false
     let queue: ActionEnvelope[] = []
+    let pendingRelayReleases: { id: string; serverSeq: number }[] = []
     let queueBytes = 0
     let queuedEvents = 0
     let flushTimer: ReturnType<typeof setTimeout> | undefined
@@ -350,6 +351,7 @@ export function attachAgentHostGateway(server: Server, options: AgentHostGateway
       const obsolete = queue.filter((envelope) => envelope.channel === resource)
       discard(obsolete)
       queue = queue.filter((envelope) => envelope.channel !== resource)
+      if (resource === target.chatId) pendingRelayReleases = []
       snapshotStore.releaseOwner(socket, resource)
       releaseTerminal(resource)
     }
@@ -364,15 +366,32 @@ export function attachAgentHostGateway(server: Server, options: AgentHostGateway
         const batch = queue
         queue = []
         discard(batch)
+        const releases = subscribed.has(target.chatId) ? pendingRelayReleases : []
+        if (subscribed.has(target.chatId)) pendingRelayReleases = []
         for (const envelope of batch) if (subscribed.has(envelope.channel) && connection.allowedChannel(envelope.channel) && isActionKnownToVersion(envelope.action, clientProtocolVersion) && envelope.serverSeq > (delivered.get(envelope.channel) ?? -1)) {
           if (send({ jsonrpc: '2.0', method: 'action', params: envelope })) delivered.set(envelope.channel, envelope.serverSeq)
+        }
+        if (detachTools) {
+          for (const release of releases) {
+            send({
+              jsonrpc: '2.0',
+              id: --nextToolRequestId,
+              method: PENDING_RELAY_RELEASED_METHOD,
+              params: { channel: target.chatId, id: release.id, serverSeq: release.serverSeq },
+            })
+          }
         }
       } catch (error) {
         logAgentHostDiagnostic('gateway.socket', { target, traceId, status: 'error', step: 'authorization', error })
         const limit = agentHostSizeLimit(error)
         fail(limit ? 'backpressure' : 'access-changed', limit)
       }
-      finally { flushing = false; if (queue.length && !closed) flushTimer = setTimeout(() => { void flush() }, urgent ? 0 : 25) }
+      finally {
+        flushing = false
+        if ((queue.length || (subscribed.has(target.chatId) && pendingRelayReleases.length)) && !closed) {
+          flushTimer = setTimeout(() => { void flush() }, urgent ? 0 : 25)
+        }
+      }
     }
     const projectSessionEnvelope = (envelope: ActionEnvelope): ActionEnvelope | undefined => {
       const action = envelope.action
@@ -398,6 +417,15 @@ export function attachAgentHostGateway(server: Server, options: AgentHostGateway
     }
     const unlisten = connection.listen((event) => {
       if (event.type === 'state') { if (connection.state !== 'connected') fail('owner-offline', connection.sizeLimitError); return }
+      if (event.type === 'pending-relay-released') {
+        if (!detachTools || (!pendingSubscriptions.has(target.chatId) && !subscribed.has(target.chatId))) return
+        if (pendingRelayReleases.length < 1024) {
+          pendingRelayReleases.push({ id: event.id, serverSeq: event.serverSeq })
+        }
+        urgent = true
+        if (!flushing) void flush()
+        return
+      }
       if (event.type !== 'action') return
       const baseForwarded = event.envelope.channel === target.sessionId
         ? projectSessionEnvelope(event.envelope)
@@ -452,6 +480,7 @@ export function attachAgentHostGateway(server: Server, options: AgentHostGateway
       clearTimeout(flushTimer)
       discard(queue)
       queue = []
+      pendingRelayReleases = []
       for (const pending of pendingSubscriptions.values()) discard(pending.events)
       pendingSubscriptions.clear()
       for (const resource of [...retained]) releaseTerminal(resource)

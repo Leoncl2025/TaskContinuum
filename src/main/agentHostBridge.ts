@@ -219,7 +219,7 @@ export function registerAgentHostBridge(
     }
     const schedule = (event?: AgentHostEvent) => {
       if (stopped) return
-      if (event?.type === 'history-progress') return
+      if (event?.type === 'history-progress' || event?.type === 'pending-relay-released') return
       dirty = true
       const actionType = event?.type === 'action' ? event.envelope.action.type : undefined
       urgent ||= event !== undefined && (
