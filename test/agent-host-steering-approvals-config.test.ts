@@ -9,8 +9,10 @@ import { AhpClient } from '@microsoft/agent-host-protocol/client'
 import { MessageKind } from '@microsoft/agent-host-protocol'
 import type {
   ChatInputQuestionKind,
+  ChatState,
   ChatToolCallCompleteAction,
   ConfirmationOptionKind,
+  PendingMessageKind,
   SessionActiveClientSetAction,
   SessionInputRequestKind,
   ToolCallContributorKind,
@@ -756,5 +758,185 @@ describe('AHP 1.1 steering, queueing, remote approvals/elicitations, and per-cha
     })
     expect(staleReceipt.state).toBe('failed')
     expect(f.remoteConnection.view.chat?.queuedMessages?.some((m) => m.id === staleSteerId)).toBe(false)
+  })
+
+  it('closes native-boundary races for pending edits after promotion, pending-to-turn ID dedup, and steering expectedTurnId', async () => {
+    const f = await setupGatewayFixture('1.1.0')
+    await f.remoteConnection.open()
+
+    const turnA = randomUUID()
+    f.host.action({
+      type: 'chat/turnStarted',
+      turnId: turnA,
+      startedAt: '2026-12-02T11:30:00.000Z',
+      message: { text: 'Initial running turn A', origin: { kind: MessageKind.User } },
+    })
+    await vi.waitFor(() => expect(f.remoteConnection.view.chat?.activeTurn?.id).toBe(turnA))
+
+    const queuedId = randomUUID()
+    await f.remoteConnection.setPendingMessage(queuedId, 'queued', 'Original queued text', undefined, async () => {}, f.caller)
+    await vi.waitFor(() => expect(f.remoteConnection.view.chat?.queuedMessages).toMatchObject([{ id: queuedId }]))
+
+    // 1. Native-boundary race on updatePendingMessage:
+    // Owner pre-checks pass, then right before Native Host processes the final `chat/pendingMessageSet`,
+    // Native Host promotes `queuedId` into a DIFFERENT `promotedTurnId`!
+    const promotedTurnId = randomUUID()
+    f.host.beforeNextChatDispatch((dispatched) => {
+      if (dispatched.type === 'chat/pendingMessageSet' && dispatched.id === queuedId) {
+        f.host.action({ type: 'chat/turnComplete', turnId: turnA, duration: 20 })
+        f.host.action({
+          type: 'chat/turnStarted',
+          turnId: promotedTurnId,
+          queuedMessageId: queuedId,
+          startedAt: '2026-12-02T11:30:01.000Z',
+          message: { text: 'Original queued text', origin: { kind: MessageKind.User } },
+        })
+      }
+    })
+
+    await expect(
+      f.remoteConnection.updatePendingMessage(queuedId, { expectedKind: 'queued', text: 'Late edit after promotion' }, async () => {}),
+    ).rejects.toMatchObject({ reason: 'staleState' })
+
+    const hostStateAfterEditRace = f.host.snapshot(f.target.chatId).state as ChatState
+    expect(hostStateAfterEditRace.queuedMessages ?? []).toEqual([])
+    expect(f.ownerConnection.view.chat?.queuedMessages ?? []).toEqual([])
+    expect(f.remoteConnection.view.chat?.queuedMessages ?? []).toEqual([])
+
+    // 2. Retrying `setPendingMessage` with the already-promoted `queuedId` (even though `promotedTurnId !== queuedId`)
+    // MUST also reject with `staleState` without dispatching to the Native Host!
+    const dispatchesBeforeRetry = f.host.dispatches.length
+    await expect(
+      f.remoteConnection.setPendingMessage(queuedId, 'queued', 'Duplicate retry with promoted pending ID', undefined, async () => {}, f.caller),
+    ).rejects.toMatchObject({ reason: 'staleState' })
+    await expect(
+      f.ownerConnection.setPendingMessage(queuedId, 'queued', 'Local retry with promoted pending ID', undefined, async () => {}),
+    ).rejects.toMatchObject({ reason: 'staleState' })
+    expect(f.host.dispatches).toHaveLength(dispatchesBeforeRetry)
+
+    // 3. Native-boundary race on steering `expectedTurnId`:
+    // While `promotedTurnId` is active at dispatch time, Native Host switches to `turnC` right before applying the steering action!
+    const turnC = randomUUID()
+    const lateSteerId = randomUUID()
+    f.host.beforeNextChatDispatch((dispatched) => {
+      if (dispatched.type === 'chat/pendingMessageSet' && dispatched.id === lateSteerId) {
+        f.host.action({ type: 'chat/turnComplete', turnId: promotedTurnId, duration: 15 })
+        f.host.action({
+          type: 'chat/turnStarted',
+          turnId: turnC,
+          startedAt: '2026-12-02T11:30:02.000Z',
+          message: { text: 'Unrelated turn C', origin: { kind: MessageKind.User } },
+        })
+      }
+    })
+
+    await expect(
+      f.remoteConnection.setPendingMessage(
+        lateSteerId,
+        'steering',
+        'Aimed strictly at promotedTurnId',
+        undefined,
+        async () => {},
+        f.caller,
+        undefined,
+        undefined,
+        undefined,
+        promotedTurnId,
+      ),
+    ).rejects.toMatchObject({ reason: 'staleState' })
+
+    const hostStateAfterSteerRace = f.host.snapshot(f.target.chatId).state as ChatState
+    expect(hostStateAfterSteerRace.steeringMessage).toBeUndefined()
+    expect(hostStateAfterSteerRace.queuedMessages ?? []).toEqual([])
+    expect(f.ownerConnection.view.chat?.steeringMessage).toBeUndefined()
+    expect(f.ownerConnection.view.chat?.queuedMessages ?? []).toEqual([])
+    expect(f.remoteConnection.view.chat?.steeringMessage).toBeUndefined()
+    expect(f.remoteConnection.view.chat?.queuedMessages ?? []).toEqual([])
+  })
+
+  it('retains caller tool relay when Native Host emits standalone server-side pendingMessageRemoved before turnStarted', async () => {
+    const relaySpy = vi.fn(async () => ({ result: { serverDequeueOk: true } }))
+    const ownerTools = new TaskContinuumAgentHostTools(() => {
+      throw new Error('Owner workspace must never execute caller tools.')
+    })
+    const f = await setupGatewayFixture('1.1.0', ownerTools)
+    const callerSideConnection = new AgentHostConnection(
+      f.target,
+      join(f.root, 'caller-dequeue-cache'),
+      (signal) => connectAgentHostWebSocket(
+        f.gatewayUrl,
+        { headers: { Host: `127.0.0.1:${f.port}`, Authorization: `Bearer ${f.token}` } },
+        signal,
+      ),
+      false,
+      relaySpy,
+    )
+    cleanups.push(() => callerSideConnection.close())
+    await callerSideConnection.open()
+
+    const registration = () => (f.host.dispatches as SessionActiveClientSetAction[]).find((a) => a.type === 'session/activeClientSet')
+    await vi.waitFor(() => expect(registration()).toBeDefined())
+    const clientId = registration()!.activeClient.clientId
+
+    f.host.action({
+      type: 'chat/turnStarted',
+      turnId: 'turn-before-dequeue',
+      startedAt: '2026-12-02T11:35:00.000Z',
+      message: { text: 'Initial busy turn', origin: { kind: MessageKind.User } },
+    })
+    await vi.waitFor(() => expect(callerSideConnection.view.chat?.activeTurn?.id).toBe('turn-before-dequeue'))
+
+    const queuedId = randomUUID()
+    await callerSideConnection.setPendingMessage(queuedId, 'queued', 'Run tool after standalone server dequeue', undefined, async () => {}, f.caller)
+    await vi.waitFor(() => expect(callerSideConnection.view.chat?.queuedMessages).toMatchObject([{ id: queuedId }]))
+
+    // Native Host finishes the active turn, emits a standalone server-originated `chat/pendingMessageRemoved` (`origin === undefined`),
+    // and THEN emits `chat/turnStarted` referencing `queuedMessageId: queuedId`!
+    const promotedTurnId = randomUUID()
+    f.host.action({ type: 'chat/turnComplete', turnId: 'turn-before-dequeue', duration: 10 })
+    f.host.action({
+      type: 'chat/pendingMessageRemoved',
+      kind: 'queued' as PendingMessageKind.Queued,
+      id: queuedId,
+    })
+    await vi.waitFor(() => expect(callerSideConnection.view.chat?.queuedMessages ?? []).toEqual([]))
+    f.host.action({
+      type: 'chat/turnStarted',
+      turnId: promotedTurnId,
+      queuedMessageId: queuedId,
+      startedAt: '2026-12-02T11:35:01.000Z',
+      message: { text: 'Run tool after standalone server dequeue', origin: { kind: MessageKind.User }, _meta: { taskcontinuumActor: f.caller } },
+    })
+    await vi.waitFor(() => expect(callerSideConnection.view.chat?.activeTurn?.id).toBe(promotedTurnId))
+
+    const toolCallId = randomUUID()
+    f.host.sessionAction({
+      type: 'session/inputNeededSet',
+      request: {
+        kind: 'toolClientExecution' as SessionInputRequestKind.ToolClientExecution,
+        id: toolCallId,
+        turnId: promotedTurnId,
+        clientId,
+        chat: f.target.chatId,
+        toolCall: {
+          status: 'running' as ToolCallStatus.Running,
+          toolCallId,
+          toolName: 'taskcontinuum_collaboration_list_sessions',
+          displayName: 'List sessions',
+          invocationMessage: 'Listing sessions',
+          confirmed: 'not-needed' as never,
+          contributor: { kind: 'client' as ToolCallContributorKind.Client, clientId },
+          toolInput: '{}',
+        },
+      },
+    })
+
+    await vi.waitFor(() => {
+      const done = (f.host.dispatches as ChatToolCallCompleteAction[]).find(
+        (item) => item.type === 'chat/toolCallComplete' && item.toolCallId === toolCallId,
+      )
+      expect(done?.result).toMatchObject({ success: true, structuredContent: { result: { serverDequeueOk: true } } })
+    })
+    expect(relaySpy).toHaveBeenCalledOnce()
   })
 })

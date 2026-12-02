@@ -47,6 +47,7 @@ export async function startAgentHostFixture(initializeMeta?: Record<string, unkn
   const initializations: string[][] = []
   let loseNextSend = false
   let nextChatRejection: string | undefined
+  let beforeNextChatHook: ((dispatched: Parameters<typeof chatReducer>[1]) => void) | undefined
   let stallRoot = false
   let modelQueries = 0
   let failModels = false
@@ -159,6 +160,11 @@ export async function startAgentHostFixture(initializeMeta?: Record<string, unkn
         const { channel, clientSeq, action: dispatched } = message.params
         dispatchChannels.push({ channel, type: dispatched.type })
         if (loseNextSend) { loseNextSend = false; socket.terminate(); return }
+        if (channel === chatId && beforeNextChatHook) {
+          const hook = beforeNextChatHook
+          beforeNextChatHook = undefined
+          hook(dispatched)
+        }
         const dispatchOrigin = { clientId: identities.get(socket)!, clientSeq }
         const rejection = channel === chatId ? nextChatRejection : undefined
         if (channel === chatId) nextChatRejection = undefined
@@ -250,5 +256,6 @@ export async function startAgentHostFixture(initializeMeta?: Record<string, unkn
     drop: () => { for (const socket of sockets.clients) socket.terminate() },
     loseNextSend: () => { loseNextSend = true },
     rejectNextChatDispatch: (reason = 'Rejected by native Host') => { nextChatRejection = reason },
+    beforeNextChatDispatch: (hook: (dispatched: Parameters<typeof chatReducer>[1]) => void) => { beforeNextChatHook = hook },
     stallRoot: () => { stallRoot = true }, draft: (text: string, selection: Pick<Message, 'model' | 'agent'> = {}) => { chat = { ...chat, draft: { ...selection, text, origin: { kind: MessageKind.User } } } }, close: async () => { for (const socket of sockets.clients) socket.terminate(); sockets.close(); await new Promise<void>((resolve) => server.close(() => resolve())) } }
 }

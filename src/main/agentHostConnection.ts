@@ -80,6 +80,7 @@ import {
   TURN_DELIVERY_CAPABILITY,
   turnDeliveryReceiptSchema,
 } from './agentHostDelivery'
+import type { InteractiveRejectionReason } from './agentHostDelivery'
 import {
   AgentHostSnapshotSupersededError, SNAPSHOT_TRANSFER_LIMITS, SNAPSHOT_TRANSFER_METHODS, chatSnapshotCacheCapabilitySchema, chunkedSnapshotCapabilitySchema,
   historyContainsTurnResponseSchema, isAgentHostSnapshotSuperseded, pagedChatHistoryCapabilitySchema,
@@ -107,12 +108,25 @@ type Command = z.infer<typeof commandSchema>
 type ModelCatalog = Pick<SessionModelInfo, 'id' | 'name' | 'provider' | 'configSchema'>[]
 const TURN_CONFIRMATION_TIMEOUT_MS = 15_000
 const MAX_PENDING_CHAT_MESSAGES = 32
+type NativeActionValidationVerdict =
+  | { ok: true }
+  | {
+      ok: false
+      reason: InteractiveRejectionReason
+      compensate?: Parameters<AhpClient['dispatch']>[1]
+    }
+type InternalNativeActionGuard = {
+  validateBeforeApply?: () => NativeActionValidationVerdict
+  onEcho(outcome: { ok: true } | { ok: false; error: Error }): void
+}
 type ActiveConnection = {
   client: AhpClient; clientId: string; abort: AbortController; traceId: string; toolCalls?: Set<string>
   remoteTurn?: { id: string; relay?: RelayToolToCaller }
   sentTurn?: { id: string; calls: Set<string>; running: number }
   remotePendingRelays?: Map<string, RelayToolToCaller>
   sentPendingIds?: Set<string>
+  nativeActionGuards?: Map<number, InternalNativeActionGuard>
+  nativeRollbackWaiters?: Map<number, () => void>
 }
 
 function scopedSessionInputNeeded(sessionState: SessionState | undefined, chatId: string): SessionInputRequest[] {
@@ -150,6 +164,7 @@ export class AgentHostConnection {
   private commands: Command[] = []
   private loaded?: Promise<void>
   private writing: Promise<void> = Promise.resolve()
+  private pendingMutationTail: Promise<void> = Promise.resolve()
   private sending = false
   private reviewing = false
   private retry?: ReturnType<typeof setTimeout>
@@ -374,42 +389,49 @@ export class AgentHostConnection {
     return active.client.request(method as Parameters<AhpClient['request']>[0], params as never)
   }
 
+  private runPendingMutation<T>(operation: () => Promise<T>): Promise<T> {
+    const previous = this.pendingMutationTail
+    let release!: () => void
+    this.pendingMutationTail = new Promise<void>((resolve) => { release = resolve })
+    return previous.then(operation).finally(release)
+  }
+
   private async dispatchNativeConfirmedChatAction(
     active: ActiveConnection,
     action: Parameters<AhpClient['dispatch']>[1],
+    options?: { validateBeforeApply?: () => NativeActionValidationVerdict },
   ): Promise<void> {
     let clientSeq = -1
+    let settled = false
     let settle!: { resolve(): void; reject(error: Error): void }
     const confirmed = new Promise<void>((resolve, reject) => { settle = { resolve, reject } })
-    const timer = setTimeout(() => {
+    const finish = (outcome: { ok: true } | { ok: false; error: Error }) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
       unlisten()
-      settle.reject(new Error('The Agent Host did not confirm the chat action in time.'))
+      if (clientSeq > 0) active.nativeActionGuards?.delete(clientSeq)
+      if (outcome.ok) settle.resolve()
+      else settle.reject(outcome.error)
+    }
+    const timer = setTimeout(() => {
+      finish({ ok: false, error: new Error('The Agent Host did not confirm the chat action in time.') })
     }, TURN_CONFIRMATION_TIMEOUT_MS)
     timer.unref?.()
-    const unlisten = this.listen((event) => {
+    const unlisten = this.listen(() => {
       if (this.current !== active || !this.connected) {
-        clearTimeout(timer)
-        unlisten()
-        settle.reject(new Error('Disconnected before the Agent Host confirmed the chat action.'))
-        return
-      }
-      if (event.type !== 'action' || event.envelope.channel !== this.target.chatId) return
-      if (clientSeq > 0 && event.envelope.origin?.clientId === active.clientId && event.envelope.origin.clientSeq === clientSeq) {
-        clearTimeout(timer)
-        unlisten()
-        if (event.envelope.rejectionReason !== undefined) {
-          settle.reject(new AgentHostInteractiveActionRejectedError('validation'))
-        } else {
-          settle.resolve()
-        }
+        finish({ ok: false, error: new Error('Disconnected before the Agent Host confirmed the chat action.') })
       }
     })
     try {
       clientSeq = active.client.dispatch(this.target.chatId, action).clientSeq
+      active.nativeActionGuards ??= new Map()
+      active.nativeActionGuards.set(clientSeq, {
+        validateBeforeApply: options?.validateBeforeApply,
+        onEcho: finish,
+      })
     } catch (error) {
-      clearTimeout(timer)
-      unlisten()
-      throw error
+      finish({ ok: false, error: error instanceof Error ? error : new Error(String(error)) })
     }
     await confirmed
   }
@@ -417,7 +439,7 @@ export class AgentHostConnection {
   private async dispatchInteractiveChatAction(
     active: ActiveConnection,
     action: Parameters<AhpClient['dispatch']>[1],
-    options?: { expectedTurnId?: string },
+    options?: { expectedTurnId?: string; validateBeforeApply?: () => NativeActionValidationVerdict },
   ): Promise<void> {
     if (this.isGateway) {
       if (!this.supportsInteractiveActions) {
@@ -438,7 +460,7 @@ export class AgentHostConnection {
       }
       return
     }
-    await this.dispatchNativeConfirmedChatAction(active, action)
+    await this.dispatchNativeConfirmedChatAction(active, action, { validateBeforeApply: options?.validateBeforeApply })
   }
 
   historySnapshot(beforeTurnId?: string): ReturnType<AgentHostChatState['historySnapshot']> {
@@ -900,6 +922,7 @@ export class AgentHostConnection {
       const wasLoaded = previous.loaded
       const chat = replaceChat ? new AgentHostChatState(this.target.chatId) : this.chat
       chat.snapshot(snapshot)
+      if (replaceChat) chat.retainConsumedPendingMessages(previous)
       this.unverifiedCacheTurns.clear()
       if (replaceChat && history && previousHistory?.epoch === history.epoch) {
         const retained = chat.retainEarlierHistory(previous)
@@ -945,23 +968,72 @@ export class AgentHostConnection {
           }
           const loading = this.historyLoading
           const previousCount = this.chat.completedTurns
-          const candidateRemovedId = envelope.rejectionReason === undefined && envelope.action.type === 'chat/pendingMessageRemoved'
+          const ownClientSeq = envelope.origin?.clientId === active.clientId ? envelope.origin.clientSeq : undefined
+          const rollbackWaiter = ownClientSeq !== undefined ? active.nativeRollbackWaiters?.get(ownClientSeq) : undefined
+          if (rollbackWaiter && ownClientSeq !== undefined) {
+            active.nativeRollbackWaiters?.delete(ownClientSeq)
+          }
+          const actionGuard = !rollbackWaiter && ownClientSeq !== undefined
+            ? active.nativeActionGuards?.get(ownClientSeq)
+            : undefined
+          if (actionGuard && ownClientSeq !== undefined) {
+            active.nativeActionGuards?.delete(ownClientSeq)
+          }
+          if (envelope.rejectionReason === undefined && actionGuard?.validateBeforeApply) {
+            const verdict = actionGuard.validateBeforeApply()
+            if (!verdict.ok) {
+              this.chat.apply(envelope)
+              const finishRejected = () => actionGuard.onEcho({
+                ok: false,
+                error: new AgentHostInteractiveActionRejectedError(verdict.reason),
+              })
+              if (verdict.compensate) {
+                try {
+                  const rollbackSeq = active.client.dispatch(this.target.chatId, verdict.compensate).clientSeq
+                  active.nativeRollbackWaiters ??= new Map()
+                  active.nativeRollbackWaiters.set(rollbackSeq, finishRejected)
+                } catch {
+                  finishRejected()
+                }
+              } else {
+                finishRejected()
+              }
+              continue
+            }
+          }
+          // Only treat client-originated (`envelope.origin !== undefined`) non-rollback removals as cancellations;
+          // server-initiated dequeues (`origin === undefined`) precede `chat/turnStarted(queuedMessageId)` and must retain relays.
+          const candidateRemovedId = envelope.rejectionReason === undefined
+            && envelope.origin !== undefined
+            && !rollbackWaiter
+            && envelope.action.type === 'chat/pendingMessageRemoved'
             ? (envelope.action as ChatPendingMessageRemovedAction).id
             : undefined
           const existedBeforeApply = candidateRemovedId ? Boolean(this.chat.findPendingMessage(candidateRemovedId)) : false
           if (!this.chat.apply(envelope)) {
-            if (envelope.rejectionReason !== undefined) this.emit({ type: 'action', envelope })
+            if (envelope.rejectionReason !== undefined) {
+              if (rollbackWaiter) rollbackWaiter()
+              if (actionGuard) {
+                const reason: InteractiveRejectionReason = /stale|already|not active|no active|no longer|finished|completed|cancelled|not found|missing/i.test(envelope.rejectionReason)
+                  ? 'staleState'
+                  : 'validation'
+                actionGuard.onEcho({ ok: false, error: new AgentHostInteractiveActionRejectedError(reason) })
+              }
+              this.emit({ type: 'action', envelope })
+            }
             continue
           }
-          if (candidateRemovedId && existedBeforeApply && !this.chat.findPendingMessage(candidateRemovedId)) {
-            active.sentPendingIds?.delete(candidateRemovedId)
-            active.remotePendingRelays?.delete(candidateRemovedId)
-          }
-          if (envelope.action.type === 'chat/pendingMessageSet') {
-            const setAction = envelope.action as ChatPendingMessageSetAction
-            if (setAction.kind === 'steering') {
-              active.sentPendingIds?.delete(setAction.id)
-              active.remotePendingRelays?.delete(setAction.id)
+          if (!rollbackWaiter) {
+            if (candidateRemovedId && existedBeforeApply && !this.chat.findPendingMessage(candidateRemovedId)) {
+              active.sentPendingIds?.delete(candidateRemovedId)
+              active.remotePendingRelays?.delete(candidateRemovedId)
+            }
+            if (envelope.action.type === 'chat/pendingMessageSet') {
+              const setAction = envelope.action as ChatPendingMessageSetAction
+              if (setAction.kind === 'steering') {
+                active.sentPendingIds?.delete(setAction.id)
+                active.remotePendingRelays?.delete(setAction.id)
+              }
             }
           }
           if (envelope.action.type === 'chat/turnStarted') {
@@ -988,6 +1060,8 @@ export class AgentHostConnection {
           if (envelope.action.type === 'chat/truncated') this.historyGeneration = randomUUID()
           if (this.historyPage?.totalTurns !== undefined) this.historyPage.totalTurns += this.chat.completedTurns - previousCount
           this.refreshTerminals()
+          if (rollbackWaiter) rollbackWaiter()
+          if (actionGuard) actionGuard.onEcho({ ok: true })
         } else {
           const prior = this.snapshots.get(envelope.channel)
           if (!prior) throw new Error('Agent Host channel needs a snapshot.')
@@ -1382,7 +1456,7 @@ export class AgentHostConnection {
     if (this.commands.some((item) => item.state === 'pending' || item.state === 'uncertain')) {
       throw new Error('Resolve the uncertain delivery before queueing or steering this chat.')
     }
-    if (this.chat.hasTurn(id) || this.chat.findPendingMessage(id)) {
+    if (this.chat.hasTurn(id) || this.chat.hasConsumedPendingMessage(id) || this.chat.findPendingMessage(id)) {
       throw new AgentHostInteractiveActionRejectedError('staleState')
     }
     const currentChat = this.chat.value!
@@ -1399,79 +1473,122 @@ export class AgentHostConnection {
       throw new Error('Too many pending messages are queued in this chat.')
     }
     await authorize()
-    if (this.current !== active || !this.connected || this.readOnly) {
-      throw new Error('The connection changed before queueing the message. Nothing was sent.')
-    }
-    if (this.chat.hasTurn(id) || this.chat.findPendingMessage(id)) {
-      throw new AgentHostInteractiveActionRejectedError('staleState')
-    }
-    if (kind === 'steering') {
-      if (!this.chat.sendState.activeTurnId) {
-        throw new Error('The running turn finished before steering could be sent. Send or queue the message instead.')
+    return this.runPendingMutation(async () => {
+      if (this.current !== active || !this.connected || this.readOnly) {
+        throw new Error('The connection changed before queueing the message. Nothing was sent.')
       }
-      if (this.chat.sendState.activeTurnId !== targetSteeringTurnId) {
+      if (this.chat.hasTurn(id) || this.chat.hasConsumedPendingMessage(id) || this.chat.findPendingMessage(id)) {
         throw new AgentHostInteractiveActionRejectedError('staleState')
       }
-    }
-    if (explicitModel) {
-      const catalog = this.modelCatalog
-      if (catalog?.active !== active || !catalog.models || catalog.pending || catalog.failed) {
-        throw new Error('The model catalog changed before queueing. Retry after loading models.')
+      if (this.chat.pendingCount >= MAX_PENDING_CHAT_MESSAGES) {
+        throw new Error('Too many pending messages are queued in this chat.')
       }
-      this.validateModel(explicitModel, catalog.models)
-    }
-    const isGateway = this.isGateway
-    const selection = isGateway ? undefined : this.chat.selection
-    const selectedModel = explicitModel ?? (isGateway || validatedCollaboration ? undefined : this.inheritedModel(selection?.model, active))
-    const attachments: MessageEmbeddedResourceAttachment[] | undefined = content.images?.map((image) => ({
-      type: 'embeddedResource' as MessageEmbeddedResourceAttachment['type'],
-      label: image.name,
-      displayKind: 'image',
-      contentType: image.mimeType,
-      data: image.data,
-      _meta: { taskcontinuumImageId: image.id },
-    }))
-    const { relayedSourceTarget, ...collaborationMeta } = validatedCollaboration ?? {}
-    const messageMeta = actor || validatedCollaboration ? {
-      ...(actor ? { taskcontinuumActor: actor } : {}),
-      ...(validatedCollaboration ? { taskcontinuumCollaboration: collaborationMeta } : {}),
-      ...(relayedSourceTarget ? { [RELAYED_COLLABORATION_SOURCE_KEY]: relayedSourceTarget } : {}),
-    } : undefined
-    let addedSentPending = false
-    let addedRemoteRelay = false
-    if (kind === 'queued') {
-      if (this.executeRelayedTool && toolRelayCapabilitySchema.safeParse(this.initialized?._meta?.taskcontinuumCollaboration).success) {
-        active.sentPendingIds ??= new Set()
-        if (active.sentPendingIds.size >= MAX_PENDING_CHAT_MESSAGES) active.sentPendingIds.delete(active.sentPendingIds.values().next().value!)
-        active.sentPendingIds.add(id)
-        addedSentPending = true
+      if (kind === 'steering') {
+        if (!this.chat.sendState.activeTurnId) {
+          throw new Error('The running turn finished before steering could be sent. Send or queue the message instead.')
+        }
+        if (this.chat.sendState.activeTurnId !== targetSteeringTurnId) {
+          throw new AgentHostInteractiveActionRejectedError('staleState')
+        }
       }
-      if (remoteOrigin?.relay) {
-        active.remotePendingRelays ??= new Map()
-        if (active.remotePendingRelays.size >= MAX_PENDING_CHAT_MESSAGES) active.remotePendingRelays.delete(active.remotePendingRelays.keys().next().value!)
-        active.remotePendingRelays.set(id, remoteOrigin.relay)
-        addedRemoteRelay = true
+      if (explicitModel) {
+        const catalog = this.modelCatalog
+        if (catalog?.active !== active || !catalog.models || catalog.pending || catalog.failed) {
+          throw new Error('The model catalog changed before queueing. Retry after loading models.')
+        }
+        this.validateModel(explicitModel, catalog.models)
       }
-    }
-    try {
-      await this.dispatchInteractiveChatAction(active, {
-        type: 'chat/pendingMessageSet' as ChatPendingMessageSetAction['type'],
-        kind: kind as PendingMessageKind,
-        id,
-        message: {
-          text: content.text,
-          origin: { kind: MessageKind.User },
-          ...(attachments?.length ? { attachments } : {}),
-          ...(selection?.agent ? { agent: selection.agent } : {}),
-          ...(selectedModel ? { model: selectedModel } : {}),
-          ...(messageMeta ? { _meta: messageMeta } : {}),
-        },
-      }, targetSteeringTurnId ? { expectedTurnId: targetSteeringTurnId } : undefined)
-    } catch (error) {
-      if (addedSentPending) active.sentPendingIds?.delete(id)
-      if (addedRemoteRelay) active.remotePendingRelays?.delete(id)
-      throw error
-    }
+      const isGateway = this.isGateway
+      const selection = isGateway ? undefined : this.chat.selection
+      const selectedModel = explicitModel ?? (isGateway || validatedCollaboration ? undefined : this.inheritedModel(selection?.model, active))
+      const attachments: MessageEmbeddedResourceAttachment[] | undefined = content.images?.map((image) => ({
+        type: 'embeddedResource' as MessageEmbeddedResourceAttachment['type'],
+        label: image.name,
+        displayKind: 'image',
+        contentType: image.mimeType,
+        data: image.data,
+        _meta: { taskcontinuumImageId: image.id },
+      }))
+      const { relayedSourceTarget, ...collaborationMeta } = validatedCollaboration ?? {}
+      const messageMeta = actor || validatedCollaboration ? {
+        ...(actor ? { taskcontinuumActor: actor } : {}),
+        ...(validatedCollaboration ? { taskcontinuumCollaboration: collaborationMeta } : {}),
+        ...(relayedSourceTarget ? { [RELAYED_COLLABORATION_SOURCE_KEY]: relayedSourceTarget } : {}),
+      } : undefined
+      let addedSentPending = false
+      let addedRemoteRelay = false
+      if (kind === 'queued') {
+        if (this.executeRelayedTool && toolRelayCapabilitySchema.safeParse(this.initialized?._meta?.taskcontinuumCollaboration).success) {
+          active.sentPendingIds ??= new Set()
+          if (active.sentPendingIds.size >= MAX_PENDING_CHAT_MESSAGES) active.sentPendingIds.delete(active.sentPendingIds.values().next().value!)
+          active.sentPendingIds.add(id)
+          addedSentPending = true
+        }
+        if (remoteOrigin?.relay) {
+          active.remotePendingRelays ??= new Map()
+          if (active.remotePendingRelays.size >= MAX_PENDING_CHAT_MESSAGES) active.remotePendingRelays.delete(active.remotePendingRelays.keys().next().value!)
+          active.remotePendingRelays.set(id, remoteOrigin.relay)
+          addedRemoteRelay = true
+        }
+      }
+      try {
+        await this.dispatchInteractiveChatAction(active, {
+          type: 'chat/pendingMessageSet' as ChatPendingMessageSetAction['type'],
+          kind: kind as PendingMessageKind,
+          id,
+          message: {
+            text: content.text,
+            origin: { kind: MessageKind.User },
+            ...(attachments?.length ? { attachments } : {}),
+            ...(selection?.agent ? { agent: selection.agent } : {}),
+            ...(selectedModel ? { model: selectedModel } : {}),
+            ...(messageMeta ? { _meta: messageMeta } : {}),
+          },
+        }, {
+          ...(targetSteeringTurnId ? { expectedTurnId: targetSteeringTurnId } : {}),
+          validateBeforeApply: () => {
+            const existing = this.chat.findPendingMessage(id)
+            if (existing || this.chat.hasTurn(id) || this.chat.hasConsumedPendingMessage(id)) {
+              return {
+                ok: false,
+                reason: 'staleState',
+                compensate: existing
+                  ? {
+                      type: 'chat/pendingMessageSet' as ChatPendingMessageSetAction['type'],
+                      kind: (existing.kind ?? 'queued') as PendingMessageKind,
+                      id,
+                      message: structuredClone(existing.message),
+                    }
+                  : {
+                      type: 'chat/pendingMessageRemoved' as ChatPendingMessageRemovedAction['type'],
+                      kind: kind as PendingMessageKind,
+                      id,
+                    },
+              }
+            }
+            if (kind === 'steering') {
+              const currentTurnId = this.chat.sendState.activeTurnId
+              if (!currentTurnId || (targetSteeringTurnId && currentTurnId !== targetSteeringTurnId)) {
+                return {
+                  ok: false,
+                  reason: 'staleState',
+                  compensate: {
+                    type: 'chat/pendingMessageRemoved' as ChatPendingMessageRemovedAction['type'],
+                    kind: 'steering' as PendingMessageKind,
+                    id,
+                  },
+                }
+              }
+            }
+            return { ok: true }
+          },
+        })
+      } catch (error) {
+        if (addedSentPending) active.sentPendingIds?.delete(id)
+        if (addedRemoteRelay) active.remotePendingRelays?.delete(id)
+        throw error
+      }
+    })
   }
 
   async updatePendingMessage(
@@ -1493,7 +1610,7 @@ export class AgentHostConnection {
       throw new AgentHostInteractiveActionRejectedError('unsupported')
     }
     const initial = this.chat.findPendingMessage(id)
-    if (!initial || (initial.kind ?? 'queued') !== update.expectedKind || this.chat.hasTurn(id)) {
+    if (!initial || (initial.kind ?? 'queued') !== update.expectedKind || this.chat.hasTurn(id) || this.chat.hasConsumedPendingMessage(id)) {
       throw new AgentHostInteractiveActionRejectedError('staleState')
     }
     const effectiveKind = update.nextKind ?? update.expectedKind
@@ -1509,71 +1626,111 @@ export class AgentHostConnection {
       }
     }
     await authorize()
-    if (this.current !== active || !this.connected || this.readOnly) {
-      throw new Error('The connection changed before updating the pending message.')
-    }
-    const latest = this.chat.findPendingMessage(id)
-    if (!latest || (latest.kind ?? 'queued') !== update.expectedKind || this.chat.hasTurn(id)) {
-      throw new AgentHostInteractiveActionRejectedError('staleState')
-    }
-    if (effectiveKind === 'steering' && this.chat.sendState.activeTurnId !== targetSteeringTurnId) {
-      throw new AgentHostInteractiveActionRejectedError('staleState')
-    }
-    if (this.isGateway) {
-      let addedSentPending = false
-      if (effectiveKind === 'queued' && update.expectedKind === 'steering'
-        && this.executeRelayedTool && toolRelayCapabilitySchema.safeParse(this.initialized?._meta?.taskcontinuumCollaboration).success) {
-        active.sentPendingIds ??= new Set()
-        if (active.sentPendingIds.size >= MAX_PENDING_CHAT_MESSAGES) active.sentPendingIds.delete(active.sentPendingIds.values().next().value!)
-        active.sentPendingIds.add(id)
-        addedSentPending = true
+    return this.runPendingMutation(async () => {
+      if (this.current !== active || !this.connected || this.readOnly) {
+        throw new Error('The connection changed before updating the pending message.')
+      }
+      const latest = this.chat.findPendingMessage(id)
+      if (!latest || (latest.kind ?? 'queued') !== update.expectedKind || this.chat.hasTurn(id) || this.chat.hasConsumedPendingMessage(id)) {
+        throw new AgentHostInteractiveActionRejectedError('staleState')
+      }
+      if (effectiveKind === 'steering' && this.chat.sendState.activeTurnId !== targetSteeringTurnId) {
+        throw new AgentHostInteractiveActionRejectedError('staleState')
+      }
+      if (this.isGateway) {
+        let addedSentPending = false
+        if (effectiveKind === 'queued' && update.expectedKind === 'steering'
+          && this.executeRelayedTool && toolRelayCapabilitySchema.safeParse(this.initialized?._meta?.taskcontinuumCollaboration).success) {
+          active.sentPendingIds ??= new Set()
+          if (active.sentPendingIds.size >= MAX_PENDING_CHAT_MESSAGES) active.sentPendingIds.delete(active.sentPendingIds.values().next().value!)
+          active.sentPendingIds.add(id)
+          addedSentPending = true
+        }
+        try {
+          const receipt = interactiveActionReceiptSchema.parse(
+            await abortable(
+              this.requestExtension(active, DISPATCH_ACTION_RPC_METHOD, {
+                channel: this.target.chatId,
+                updatePending: {
+                  id,
+                  expectedKind: update.expectedKind,
+                  ...(update.nextKind ? { nextKind: update.nextKind } : {}),
+                  ...(update.text !== undefined ? { text: update.text } : {}),
+                  ...(targetSteeringTurnId ? { expectedTurnId: targetSteeringTurnId } : {}),
+                },
+              }),
+              AbortSignal.timeout(TURN_CONFIRMATION_TIMEOUT_MS),
+            ),
+          )
+          if (receipt.status === 'rejected') {
+            throw new AgentHostInteractiveActionRejectedError(receipt.reason)
+          }
+        } catch (error) {
+          if (addedSentPending) active.sentPendingIds?.delete(id)
+          throw error
+        }
+        return
+      }
+      let addedRemoteRelay = false
+      if (effectiveKind === 'queued' && update.expectedKind === 'steering' && remoteOrigin?.relay) {
+        active.remotePendingRelays ??= new Map()
+        if (active.remotePendingRelays.size >= MAX_PENDING_CHAT_MESSAGES) active.remotePendingRelays.delete(active.remotePendingRelays.keys().next().value!)
+        active.remotePendingRelays.set(id, remoteOrigin.relay)
+        addedRemoteRelay = true
       }
       try {
-        const receipt = interactiveActionReceiptSchema.parse(
-          await abortable(
-            this.requestExtension(active, DISPATCH_ACTION_RPC_METHOD, {
-              channel: this.target.chatId,
-              updatePending: {
-                id,
-                expectedKind: update.expectedKind,
-                ...(update.nextKind ? { nextKind: update.nextKind } : {}),
-                ...(update.text !== undefined ? { text: update.text } : {}),
-                ...(targetSteeringTurnId ? { expectedTurnId: targetSteeringTurnId } : {}),
-              },
-            }),
-            AbortSignal.timeout(TURN_CONFIRMATION_TIMEOUT_MS),
-          ),
-        )
-        if (receipt.status === 'rejected') {
-          throw new AgentHostInteractiveActionRejectedError(receipt.reason)
-        }
+        await this.dispatchNativeConfirmedChatAction(active, {
+          type: 'chat/pendingMessageSet' as ChatPendingMessageSetAction['type'],
+          kind: effectiveKind as PendingMessageKind,
+          id,
+          message: {
+            ...structuredClone(latest.message),
+            ...(update.text !== undefined ? { text: update.text } : {}),
+          },
+        }, {
+          validateBeforeApply: () => {
+            const current = this.chat.findPendingMessage(id)
+            if (!current || (current.kind ?? 'queued') !== update.expectedKind || this.chat.hasTurn(id) || this.chat.hasConsumedPendingMessage(id)) {
+              return {
+                ok: false,
+                reason: 'staleState',
+                compensate: current
+                  ? {
+                      type: 'chat/pendingMessageSet' as ChatPendingMessageSetAction['type'],
+                      kind: (current.kind ?? 'queued') as PendingMessageKind,
+                      id,
+                      message: structuredClone(current.message),
+                    }
+                  : {
+                      type: 'chat/pendingMessageRemoved' as ChatPendingMessageRemovedAction['type'],
+                      kind: effectiveKind as PendingMessageKind,
+                      id,
+                    },
+              }
+            }
+            if (effectiveKind === 'steering') {
+              const currentTurnId = this.chat.sendState.activeTurnId
+              if (!currentTurnId || (targetSteeringTurnId && currentTurnId !== targetSteeringTurnId)) {
+                return {
+                  ok: false,
+                  reason: 'staleState',
+                  compensate: {
+                    type: 'chat/pendingMessageSet' as ChatPendingMessageSetAction['type'],
+                    kind: (current.kind ?? 'queued') as PendingMessageKind,
+                    id,
+                    message: structuredClone(current.message),
+                  },
+                }
+              }
+            }
+            return { ok: true }
+          },
+        })
       } catch (error) {
-        if (addedSentPending) active.sentPendingIds?.delete(id)
+        if (addedRemoteRelay) active.remotePendingRelays?.delete(id)
         throw error
       }
-      return
-    }
-    let addedRemoteRelay = false
-    if (effectiveKind === 'queued' && update.expectedKind === 'steering' && remoteOrigin?.relay) {
-      active.remotePendingRelays ??= new Map()
-      if (active.remotePendingRelays.size >= MAX_PENDING_CHAT_MESSAGES) active.remotePendingRelays.delete(active.remotePendingRelays.keys().next().value!)
-      active.remotePendingRelays.set(id, remoteOrigin.relay)
-      addedRemoteRelay = true
-    }
-    try {
-      await this.dispatchNativeConfirmedChatAction(active, {
-        type: 'chat/pendingMessageSet' as ChatPendingMessageSetAction['type'],
-        kind: effectiveKind as PendingMessageKind,
-        id,
-        message: {
-          ...structuredClone(latest.message),
-          ...(update.text !== undefined ? { text: update.text } : {}),
-        },
-      })
-    } catch (error) {
-      if (addedRemoteRelay) active.remotePendingRelays?.delete(id)
-      throw error
-    }
+    })
   }
 
   async removePendingMessage(rawId: string, rawKind: AgentHostPendingMessageKind, authorize: () => Promise<void>): Promise<void> {
@@ -1585,12 +1742,17 @@ export class AgentHostConnection {
     if (!active || !this.connected || this.readOnly) {
       throw new Error('The original Agent Host is offline or read-only.')
     }
-    // Keep sentPendingIds/remotePendingRelays until the Host confirms removal via stream,
-    // so an interleaved promotion into chat/turnStarted never loses its tool relay.
-    await this.dispatchInteractiveChatAction(active, {
-      type: 'chat/pendingMessageRemoved' as ChatPendingMessageRemovedAction['type'],
-      kind: kind as PendingMessageKind,
-      id,
+    return this.runPendingMutation(async () => {
+      if (this.current !== active || !this.connected || this.readOnly) {
+        throw new Error('The original Agent Host is offline or read-only.')
+      }
+      // Keep sentPendingIds/remotePendingRelays until the Host confirms client-originated removal via stream,
+      // so an interleaved promotion into chat/turnStarted never loses its tool relay.
+      await this.dispatchInteractiveChatAction(active, {
+        type: 'chat/pendingMessageRemoved' as ChatPendingMessageRemovedAction['type'],
+        kind: kind as PendingMessageKind,
+        id,
+      })
     })
   }
 

@@ -1,9 +1,21 @@
 import { chatReducer } from '@microsoft/agent-host-protocol'
-import type { ActionEnvelope, ChatAction, ChatState, ChatTurnsLoadedAction, Message, PendingMessage, ResponsePart, Snapshot } from '@microsoft/agent-host-protocol'
+import type {
+  ActionEnvelope,
+  ChatAction,
+  ChatState,
+  ChatTruncatedAction,
+  ChatTurnStartedAction,
+  ChatTurnsLoadedAction,
+  Message,
+  PendingMessage,
+  ResponsePart,
+  Snapshot,
+} from '@microsoft/agent-host-protocol'
 import { sanitizeInheritedModelSelection } from '../shared/agentHostModelConfig'
 import { agentHostTerminalIdSchema } from './agentHostProtocol'
 
 export const CHAT_HISTORY_PAGE_LIMITS = { turns: 20, bytes: 512 * 1024 } as const
+const MAX_CONSUMED_PENDING_TURNS = 512
 
 export class AgentHostHistoryCursorError extends Error {}
 
@@ -12,6 +24,7 @@ export class AgentHostChatState {
   private sequence = -1
   private readonly turnIds = new Set<string>()
   private readonly historicalTerminals = new Set<string>()
+  private readonly consumedPendingTurns = new Map<string, string>()
 
   constructor(readonly resource: string) {
     if (!/^ahp-chat:\/[^\s?#]+$/.test(resource)) throw new Error('An exact Agent Host chat resource is required.')
@@ -51,6 +64,7 @@ export class AgentHostChatState {
     }
   }
   hasTurn(id: string): boolean { return this.state?.activeTurn?.id === id || this.turnIds.has(id) }
+  hasConsumedPendingMessage(id: string): boolean { return this.consumedPendingTurns.has(id) }
   get selection(): Pick<Message, 'agent' | 'model'> | undefined {
     const message = this.state?.draft ?? this.state?.turns.at(-1)?.message
     if (!message) return undefined
@@ -143,6 +157,23 @@ export class AgentHostChatState {
     }
   }
 
+  retainConsumedPendingMessages(previous: AgentHostChatState): void {
+    for (const [pendingId, turnId] of previous.consumedPendingTurns) {
+      if (!this.hasTurn(turnId)) continue
+      this.consumedPendingTurns.delete(pendingId)
+      if (this.consumedPendingTurns.size >= MAX_CONSUMED_PENDING_TURNS) {
+        this.consumedPendingTurns.delete(this.consumedPendingTurns.keys().next().value!)
+      }
+      this.consumedPendingTurns.set(pendingId, turnId)
+    }
+  }
+
+  private pruneConsumedPendingTurns(): void {
+    for (const [pendingId, turnId] of this.consumedPendingTurns) {
+      if (!this.hasTurn(turnId)) this.consumedPendingTurns.delete(pendingId)
+    }
+  }
+
   snapshot(snapshot: Snapshot): void {
     if (snapshot.resource !== this.resource || !Number.isSafeInteger(snapshot.fromSeq) || snapshot.fromSeq < 0) throw new Error('Agent Host returned a different chat snapshot.')
     const state = snapshot.state as ChatState
@@ -151,6 +182,7 @@ export class AgentHostChatState {
     this.state = structuredClone(state)
     this.sequence = snapshot.fromSeq
     this.indexHistory()
+    this.pruneConsumedPendingTurns()
   }
 
   apply(envelope: ActionEnvelope): boolean {
@@ -166,6 +198,19 @@ export class AgentHostChatState {
     const history = this.state.turns
     this.state = chatReducer(this.state, structuredClone(envelope.action) as ChatAction)
     if (history !== this.state.turns) this.indexHistory()
+    if (envelope.action.type === 'chat/turnStarted') {
+      const started = envelope.action as ChatTurnStartedAction
+      if (started.queuedMessageId && this.hasTurn(started.turnId)) {
+        this.consumedPendingTurns.delete(started.queuedMessageId)
+        if (this.consumedPendingTurns.size >= MAX_CONSUMED_PENDING_TURNS) {
+          this.consumedPendingTurns.delete(this.consumedPendingTurns.keys().next().value!)
+        }
+        this.consumedPendingTurns.set(started.queuedMessageId, started.turnId)
+      }
+    } else if (envelope.action.type === 'chat/truncated') {
+      if ((envelope.action as ChatTruncatedAction).turnId === undefined) this.consumedPendingTurns.clear()
+      else this.pruneConsumedPendingTurns()
+    }
     this.sequence = envelope.serverSeq
     return true
   }
