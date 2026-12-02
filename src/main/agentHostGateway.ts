@@ -399,10 +399,13 @@ export function attachAgentHostGateway(server: Server, options: AgentHostGateway
     const unlisten = connection.listen((event) => {
       if (event.type === 'state') { if (connection.state !== 'connected') fail('owner-offline', connection.sizeLimitError); return }
       if (event.type !== 'action') return
-      const forwarded = event.envelope.channel === target.sessionId
+      const baseForwarded = event.envelope.channel === target.sessionId
         ? projectSessionEnvelope(event.envelope)
         : event.envelope
-      if (!forwarded || forwarded.rejectionReason !== undefined || !isActionKnownToVersion(forwarded.action, clientProtocolVersion)) return
+      if (!baseForwarded || baseForwarded.rejectionReason !== undefined || !isActionKnownToVersion(baseForwarded.action, clientProtocolVersion)) return
+      const forwarded = event.editProbeRemoval && detachTools
+        ? ({ ...baseForwarded, _meta: { taskcontinuumEditProbe: true } } as ActionEnvelope)
+        : baseForwarded
       const resource = forwarded.channel
       if (pagedSubscriptions.has(resource) && forwarded.action.type === 'chat/turnsLoaded') return
       const pending = pendingSubscriptions.get(resource)

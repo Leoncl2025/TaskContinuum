@@ -95,7 +95,10 @@ import {
 import type { ExecuteRelayedTool, RelayToolToCaller, ToolRelayResult } from './taskContinuumToolRelay'
 import { taskContinuumToolFailure } from './taskContinuumTools'
 
-export type AgentHostEvent = { type: 'action'; envelope: ActionEnvelope } | { type: 'snapshot'; snapshot: Snapshot } | { type: 'state' | 'history-progress' }
+export type AgentHostEvent =
+  | { type: 'action'; envelope: ActionEnvelope; editProbeRemoval?: boolean }
+  | { type: 'snapshot'; snapshot: Snapshot }
+  | { type: 'state' | 'history-progress' }
 export function isAgentHostTurnBoundary(event: AgentHostEvent): boolean {
   return event.type === 'action' && ['chat/turnStarted', 'chat/turnComplete', 'chat/turnCancelled', 'chat/error', 'chat/turnResume'].includes(event.envelope.action.type)
 }
@@ -121,7 +124,6 @@ type ActiveConnection = {
   remotePendingRelays?: Map<string, RelayToolToCaller>
   sentPendingIds?: Set<string>
   seenOnStreamPendingIds?: Set<string>
-  editingPendingIds?: Set<string>
   recentServerDequeuedIds?: Set<string>
   nativeActionGuards?: Map<number, InternalNativeActionGuard>
 }
@@ -400,7 +402,6 @@ export class AgentHostConnection {
     const chatValue = this.chat.value
     const liveIds = new Set<string>((chatValue?.queuedMessages ?? []).map((item) => item.id))
     if (chatValue?.steeringMessage?.id) liveIds.add(chatValue.steeringMessage.id)
-    for (const editingId of active.editingPendingIds ?? []) liveIds.add(editingId)
     for (const dequeuedId of active.recentServerDequeuedIds ?? []) liveIds.add(dequeuedId)
     // Never prune an accepted pending ID whose `chat/pendingMessageSet` broadcast has not arrived on this connection's stream yet!
     if (active.sentPendingIds) {
@@ -1003,6 +1004,7 @@ export class AgentHostConnection {
         const envelope = event.params
         if (!this.allowedChannel(envelope.channel) || !Number.isSafeInteger(envelope.serverSeq)) throw new Error('Agent Host event identity changed.')
         let confirmedGuard: InternalNativeActionGuard | undefined
+        let editProbeRemoval = false
         if (envelope.channel === this.target.chatId) {
           if (envelope.action.type === 'chat/truncated' && envelope.rejectionReason === undefined && this.historyPage) {
             this.offline(active, 'stream-error', new AgentHostSnapshotSupersededError('The original history was edited. Reloading its recent window.'))
@@ -1018,17 +1020,21 @@ export class AgentHostConnection {
           if (envelope.rejectionReason === undefined) {
             actionGuard?.captureBeforeApply?.()
           }
-          // Distinguish server-initiated dequeues (`origin === undefined`), in-flight Phase 1 edit probes, and genuine client cancellations:
+          // Distinguish server-initiated dequeues (`origin === undefined`), Owner-tagged Phase 1 edit probes, and genuine client cancellations:
           // - Server dequeues precede `chat/turnStarted(queuedMessageId)` and are retained briefly in `recentServerDequeuedIds`.
-          // - Phase 1 edit probes (`preservePendingRelayOnRemove` on Owner, `editingPendingIds` on Remote) retain relays across the 2-phase update.
-          // - Genuine client cancellations (`origin !== undefined` outside an edit probe) immediately release relay tracking on both Owner and Remote.
+          // - Phase 1 edit probes (`preservePendingRelayOnRemove` on Owner, `_meta.taskcontinuumEditProbe` on forwarded Gateway envelopes)
+          //   retain relays across all connections regardless of whether the edit RPC receipt arrived before the batched stream event.
+          // - Genuine client cancellations immediately release relay tracking on both Owner and Remote.
           const removedPendingId = envelope.rejectionReason === undefined && envelope.action.type === 'chat/pendingMessageRemoved'
             ? (envelope.action as ChatPendingMessageRemovedAction).id
             : undefined
+          const isEditProbeEnvelope = (
+            envelope as ActionEnvelope & { _meta?: { taskcontinuumEditProbe?: unknown } }
+          )._meta?.taskcontinuumEditProbe === true
           const isEditProbeRemoval = Boolean(
-            actionGuard?.preservePendingRelayOnRemove
-            || (removedPendingId && active.editingPendingIds?.has(removedPendingId)),
+            removedPendingId && (actionGuard?.preservePendingRelayOnRemove || isEditProbeEnvelope),
           )
+          editProbeRemoval = isEditProbeRemoval
           const existedBeforeApply = removedPendingId ? Boolean(this.chat.findPendingMessage(removedPendingId)) : false
           if (!this.chat.apply(envelope)) {
             if (envelope.rejectionReason !== undefined) {
@@ -1119,7 +1125,7 @@ export class AgentHostConnection {
           }
           this.snapshots.set(envelope.channel, { resource: envelope.channel, fromSeq: envelope.serverSeq, state })
         }
-        this.emit({ type: 'action', envelope })
+        this.emit({ type: 'action', envelope, ...(editProbeRemoval ? { editProbeRemoval: true } : {}) })
         confirmedGuard?.onEcho({ ok: true })
         void this.reconcile().catch(() => { this.error = 'Delivery confirmation could not be saved. Inspect the owner before retrying.'; this.emit({ type: 'state' }) })
         if (envelope.channel === this.target.chatId) this.discoverActiveTerminals()
@@ -1698,8 +1704,6 @@ export class AgentHostConnection {
           active.sentPendingIds.add(id)
           addedSentPending = true
         }
-        active.editingPendingIds ??= new Set()
-        active.editingPendingIds.add(id)
         try {
           let rawReceipt: unknown
           try {
@@ -1727,12 +1731,10 @@ export class AgentHostConnection {
         } catch (error) {
           const unconfirmed = error instanceof AgentHostInteractiveActionRejectedError && error.reason === 'unconfirmed'
           if (addedSentPending && !unconfirmed) active.sentPendingIds?.delete(id)
-          if (!unconfirmed && !this.chat.findPendingMessage(id) && !this.chat.hasConsumedPendingMessage(id)) {
+          if (!unconfirmed && active.seenOnStreamPendingIds?.has(id) && !this.chat.findPendingMessage(id) && !this.chat.hasConsumedPendingMessage(id)) {
             active.sentPendingIds?.delete(id)
           }
           throw error
-        } finally {
-          active.editingPendingIds.delete(id)
         }
         return
       }
@@ -1804,12 +1806,21 @@ export class AgentHostConnection {
         }
         throw new AgentHostInteractiveActionRejectedError('unconfirmed')
       }
+      const cleanupAuthoritativeRemovedRelay = () => {
+        if (this.current === active && this.connected && !this.chat.findPendingMessage(id) && !this.chat.hasConsumedPendingMessage(id)) {
+          active.sentPendingIds?.delete(id)
+          active.remotePendingRelays?.delete(id)
+          active.seenOnStreamPendingIds?.delete(id)
+        }
+      }
       try {
         await authorize()
       } catch (authError) {
+        cleanupAuthoritativeRemovedRelay()
         throw new AgentHostInteractiveActionRejectedError('unconfirmed', { cause: authError })
       }
       if (this.current !== active || !this.connected || this.readOnly) {
+        cleanupAuthoritativeRemovedRelay()
         throw new AgentHostInteractiveActionRejectedError('unconfirmed')
       }
       if (effectiveKind === 'steering' && this.chat.sendState.activeTurnId !== targetSteeringTurnId) {
@@ -1823,8 +1834,11 @@ export class AgentHostConnection {
             })
             await restoreRelativeOrder()
           } catch (restoreError) {
+            cleanupAuthoritativeRemovedRelay()
             throw new AgentHostInteractiveActionRejectedError('unconfirmed', { cause: restoreError })
           }
+        } else {
+          cleanupAuthoritativeRemovedRelay()
         }
         throw new AgentHostInteractiveActionRejectedError('unconfirmed')
       }
@@ -1859,6 +1873,7 @@ export class AgentHostConnection {
       } catch (error) {
         const unconfirmed = error instanceof AgentHostInteractiveActionRejectedError && error.reason === 'unconfirmed'
         if (addedRemoteRelay && !unconfirmed) active.remotePendingRelays?.delete(id)
+        cleanupAuthoritativeRemovedRelay()
         throw new AgentHostInteractiveActionRejectedError('unconfirmed', { cause: error })
       }
       if (!phase2TurnMismatch && this.chat.findPendingMessage(id)) {

@@ -1422,14 +1422,47 @@ describe('AHP 1.1 steering, queueing, remote approvals/elicitations, and per-cha
       false,
       relayConn1,
     )
+    let holdConn2Actions = false
+    let wakeHeldConn2: (() => void) | undefined
+    const deferredConn2Actions: Awaited<ReturnType<Awaited<ReturnType<typeof connectAgentHostWebSocket>>['recv']>>[] = []
     const conn2 = new AgentHostConnection(
       f.target,
       join(f.root, 'same-device-conn2'),
-      (signal) => connectAgentHostWebSocket(
-        f.gatewayUrl,
-        { headers: { Host: `127.0.0.1:${f.port}`, Authorization: `Bearer ${f.token}` } },
-        signal,
-      ),
+      async (signal) => {
+        const inner = await connectAgentHostWebSocket(
+          f.gatewayUrl,
+          { headers: { Host: `127.0.0.1:${f.port}`, Authorization: `Bearer ${f.token}` } },
+          signal,
+        )
+        let pendingInner: ReturnType<typeof inner.recv> | undefined
+        const nextInner = () => {
+          pendingInner ??= inner.recv().finally(() => { pendingInner = undefined })
+          return pendingInner
+        }
+        return {
+          send: (msg) => inner.send(msg),
+          close: () => inner.close(),
+          async recv() {
+            while (true) {
+              if (!holdConn2Actions && deferredConn2Actions.length > 0) {
+                return deferredConn2Actions.shift()!
+              }
+              const raced = await Promise.race([
+                nextInner().then((frame) => ({ kind: 'frame' as const, frame })),
+                new Promise<{ kind: 'wake' }>((resolveWake) => { wakeHeldConn2 = () => resolveWake({ kind: 'wake' }) }),
+              ])
+              if (raced.kind === 'wake') continue
+              const frame = raced.frame
+              if (!frame) return deferredConn2Actions.shift() ?? null
+              if (holdConn2Actions && frame.kind === 'text' && frame.text.includes('"method":"action"')) {
+                deferredConn2Actions.push(frame)
+                continue
+              }
+              return frame
+            }
+          },
+        }
+      },
       false,
       relayConn2,
     )
@@ -1458,9 +1491,17 @@ describe('AHP 1.1 steering, queueing, remote approvals/elicitations, and per-cha
     await conn1.setPendingMessage(id2, 'queued', 'Second back-to-back', undefined, async () => {}, f.caller)
     await vi.waitFor(() => expect(conn2.view.chat?.queuedMessages?.map((m) => m.id)).toEqual([id1, id2]))
 
-    // `conn2` edits `id2` while `conn1` is still online!
+    // `conn2` edits `id2` while `conn1` is still online — WITH `holdConn2Actions = true` so `accepted` RPC receipt
+    // arrives at `conn2` strictly BEFORE Phase 1's `chat/pendingMessageRemoved` and Phase 2's `chat/pendingMessageSet` notifications!
+    holdConn2Actions = true
     await conn2.updatePendingMessage(id2, { expectedKind: 'queued', text: 'Second edited on conn2' }, async () => {})
-    await vi.waitFor(() => expect(conn1.view.chat?.queuedMessages?.[1]?.message.text).toBe('Second edited on conn2'))
+    await vi.waitFor(() => expect(deferredConn2Actions.length).toBeGreaterThanOrEqual(2))
+    holdConn2Actions = false
+    wakeHeldConn2?.()
+    await vi.waitFor(() => {
+      expect(conn1.view.chat?.queuedMessages?.[1]?.message.text).toBe('Second edited on conn2')
+      expect(conn2.view.chat?.queuedMessages?.[1]?.message.text).toBe('Second edited on conn2')
+    })
 
     // Promote `id1` -> tool call MUST succeed via `conn1`!
     const turnFrom1 = randomUUID()
@@ -1570,5 +1611,73 @@ describe('AHP 1.1 steering, queueing, remote approvals/elicitations, and per-cha
     await expect(
       conn1.updatePendingMessage(qA, { expectedKind: 'queued', text: 'Head A with double reorder collision' }, async () => {}),
     ).rejects.toMatchObject({ reason: 'unconfirmed' })
+
+    // 4. Turn-switch restore when `conn2` tries to toggle `conn1`'s queued message to `steering`:
+    // Owner restores `idRestore` as `queued` (`unconfirmed`), and `conn1` MUST retain its original registration so tool relay succeeds!
+    for (const staleId of [qA, qB, qC]) {
+      if (conn1.view.chat?.queuedMessages?.some((m) => m.id === staleId)) {
+        await conn1.removePendingMessage(staleId, 'queued', async () => {})
+      }
+    }
+    await vi.waitFor(() => expect(conn1.view.chat?.queuedMessages ?? []).toEqual([]))
+
+    const idRestore = randomUUID()
+    await conn1.setPendingMessage(idRestore, 'queued', 'Queued on conn1 before failed conn2 toggle', undefined, async () => {}, f.caller)
+    await vi.waitFor(() => expect(conn2.view.chat?.queuedMessages?.map((m) => m.id)).toEqual([idRestore]))
+
+    const turnMidToggle = randomUUID()
+    f.host.beforeNextChatDispatch((dispatched) => {
+      if (dispatched.type === 'chat/pendingMessageRemoved' && dispatched.id === idRestore) {
+        f.host.action({ type: 'chat/turnComplete', turnId: turnFrom2, duration: 10 })
+        f.host.action({
+          type: 'chat/turnStarted',
+          turnId: turnMidToggle,
+          startedAt: '2026-12-02T11:55:10.000Z',
+          message: { text: 'Turn switched during conn2 toggle', origin: { kind: MessageKind.User } },
+        })
+      }
+    })
+    await expect(
+      conn2.updatePendingMessage(idRestore, { expectedKind: 'queued', nextKind: 'steering', expectedTurnId: turnFrom2 }, async () => {}),
+    ).rejects.toMatchObject({ reason: 'unconfirmed' })
+    await vi.waitFor(() => expect(conn1.view.chat?.queuedMessages?.map((m) => m.id)).toEqual([idRestore]))
+
+    const turnFromRestored = randomUUID()
+    f.host.action({ type: 'chat/turnComplete', turnId: turnMidToggle, duration: 10 })
+    f.host.action({
+      type: 'chat/turnStarted',
+      turnId: turnFromRestored,
+      queuedMessageId: idRestore,
+      startedAt: '2026-12-02T11:55:11.000Z',
+      message: { text: 'Queued on conn1 before failed conn2 toggle', origin: { kind: MessageKind.User }, _meta: { taskcontinuumActor: f.caller } },
+    })
+    const toolCallRestore = randomUUID()
+    f.host.sessionAction({
+      type: 'session/inputNeededSet',
+      request: {
+        kind: 'toolClientExecution' as SessionInputRequestKind.ToolClientExecution,
+        id: toolCallRestore,
+        turnId: turnFromRestored,
+        clientId,
+        chat: f.target.chatId,
+        toolCall: {
+          status: 'running' as ToolCallStatus.Running,
+          toolCallId: toolCallRestore,
+          toolName: 'taskcontinuum_collaboration_list_sessions',
+          displayName: 'List sessions',
+          invocationMessage: 'Listing sessions',
+          confirmed: 'not-needed' as never,
+          contributor: { kind: 'client' as ToolCallContributorKind.Client, clientId },
+          toolInput: '{}',
+        },
+      },
+    })
+    await vi.waitFor(() => {
+      const done = (f.host.dispatches as ChatToolCallCompleteAction[]).find(
+        (item) => item.type === 'chat/toolCallComplete' && item.toolCallId === toolCallRestore,
+      )
+      expect(done?.result).toMatchObject({ success: true, structuredContent: { result: { via: 'conn1' } } })
+    })
+    expect(relayConn1).toHaveBeenCalledTimes(2)
   })
 })
