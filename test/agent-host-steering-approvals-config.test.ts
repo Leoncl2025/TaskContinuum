@@ -758,9 +758,36 @@ describe('AHP 1.1 steering, queueing, remote approvals/elicitations, and per-cha
     })
     expect(staleReceipt.state).toBe('failed')
     expect(f.remoteConnection.view.chat?.queuedMessages?.some((m) => m.id === staleSteerId)).toBe(false)
+
+    // In-flight Native wire switch (after pre-dispatch checks pass): ledger MUST record `uncertain`, NEVER `failed` or `delivered` for Turn B!
+    authorizeHook = undefined
+    const thirdTurnId = randomUUID()
+    const inFlightSteerId = randomUUID()
+    f.host.beforeNextChatDispatch((dispatched) => {
+      if (dispatched.type === 'chat/pendingMessageSet' && dispatched.id === inFlightSteerId) {
+        f.host.action({ type: 'chat/turnComplete', turnId: secondTurnId, duration: 10 })
+        f.host.action({
+          type: 'chat/turnStarted',
+          turnId: thirdTurnId,
+          startedAt: '2026-12-02T11:27:00.000Z',
+          message: { text: 'Turn C started on Native wire', origin: { kind: MessageKind.User } },
+        })
+      }
+    })
+    const inFlightReceipt = await service.forWorkspace(workspaceRoot).sendMessage({
+      targetRef,
+      messageId: inFlightSteerId,
+      text: 'In-flight steering across Native turn switch',
+      delivery: 'steer',
+    })
+    expect(inFlightReceipt).toMatchObject({
+      messageId: inFlightSteerId,
+      state: 'uncertain',
+      turnStatus: 'unknown',
+    })
   })
 
-  it('closes native-boundary races for pending edits after promotion, pending-to-turn ID dedup, and steering expectedTurnId', async () => {
+  it('closes native-boundary races for pending edits on idle Host, unconfirmed in-flight steering, queued auth revocation, and paged reconnect dedup', async () => {
     const f = await setupGatewayFixture('1.1.0')
     await f.remoteConnection.open()
 
@@ -777,12 +804,14 @@ describe('AHP 1.1 steering, queueing, remote approvals/elicitations, and per-cha
     await f.remoteConnection.setPendingMessage(queuedId, 'queued', 'Original queued text', undefined, async () => {}, f.caller)
     await vi.waitFor(() => expect(f.remoteConnection.view.chat?.queuedMessages).toMatchObject([{ id: queuedId }]))
 
-    // 1. Native-boundary race on updatePendingMessage:
-    // Owner pre-checks pass, then right before Native Host processes the final `chat/pendingMessageSet`,
-    // Native Host promotes `queuedId` into a DIFFERENT `promotedTurnId`!
+    // 1. Late edit race against an IDLE Native Host that immediately admits queued turns:
+    // Phase 1 sends `chat/pendingMessageRemoved` FIRST. Even if `queuedId` was already promoted into `promotedTurnId`
+    // AND `promotedTurnId` ALSO finished (leaving Native Host completely idle!), Phase 1 is a pure no-op on Native Host
+    // and Phase 2 (`chat/pendingMessageSet`) is NEVER dispatched — zero second turn started!
     const promotedTurnId = randomUUID()
+    let secondTurnAdmitted = false
     f.host.beforeNextChatDispatch((dispatched) => {
-      if (dispatched.type === 'chat/pendingMessageSet' && dispatched.id === queuedId) {
+      if (dispatched.type === 'chat/pendingMessageRemoved' && dispatched.id === queuedId) {
         f.host.action({ type: 'chat/turnComplete', turnId: turnA, duration: 20 })
         f.host.action({
           type: 'chat/turnStarted',
@@ -791,41 +820,57 @@ describe('AHP 1.1 steering, queueing, remote approvals/elicitations, and per-cha
           startedAt: '2026-12-02T11:30:01.000Z',
           message: { text: 'Original queued text', origin: { kind: MessageKind.User } },
         })
+        f.host.action({ type: 'chat/turnComplete', turnId: promotedTurnId, duration: 15 })
+        // If Phase 2 (`chat/pendingMessageSet`) were ever sent to the now-idle Host, simulate upstream immediate admission:
+        f.host.beforeNextChatDispatch((second) => {
+          if (second.type === 'chat/pendingMessageSet' && second.id === queuedId) {
+            secondTurnAdmitted = true
+          }
+        })
       }
     })
 
     await expect(
       f.remoteConnection.updatePendingMessage(queuedId, { expectedKind: 'queued', text: 'Late edit after promotion' }, async () => {}),
     ).rejects.toMatchObject({ reason: 'staleState' })
+    f.host.beforeNextChatDispatch(() => {})
 
+    expect(secondTurnAdmitted).toBe(false)
     const hostStateAfterEditRace = f.host.snapshot(f.target.chatId).state as ChatState
     expect(hostStateAfterEditRace.queuedMessages ?? []).toEqual([])
+    expect(hostStateAfterEditRace.turns.map((t) => t.id)).toEqual([turnA, promotedTurnId])
     expect(f.ownerConnection.view.chat?.queuedMessages ?? []).toEqual([])
     expect(f.remoteConnection.view.chat?.queuedMessages ?? []).toEqual([])
 
-    // 2. Retrying `setPendingMessage` with the already-promoted `queuedId` (even though `promotedTurnId !== queuedId`)
-    // MUST also reject with `staleState` without dispatching to the Native Host!
-    const dispatchesBeforeRetry = f.host.dispatches.length
-    await expect(
-      f.remoteConnection.setPendingMessage(queuedId, 'queued', 'Duplicate retry with promoted pending ID', undefined, async () => {}, f.caller),
-    ).rejects.toMatchObject({ reason: 'staleState' })
-    await expect(
-      f.ownerConnection.setPendingMessage(queuedId, 'queued', 'Local retry with promoted pending ID', undefined, async () => {}),
-    ).rejects.toMatchObject({ reason: 'staleState' })
-    expect(f.host.dispatches).toHaveLength(dispatchesBeforeRetry)
+    // 2. Steering in-flight turn switch + rejected compensation:
+    // Start `turnB`, then switch to `turnC` right before Native Host processes `chat/pendingMessageSet(kind: 'steering')`,
+    // AND reject the best-effort withdrawal (`chat/pendingMessageRemoved`):
+    // Caller MUST receive `unconfirmed` (NEVER `staleState`), and Remote MUST stay synchronized with Native/Owner!
+    const turnB = randomUUID()
+    f.host.action({
+      type: 'chat/turnStarted',
+      turnId: turnB,
+      startedAt: '2026-12-02T11:30:02.000Z',
+      message: { text: 'Running turn B', origin: { kind: MessageKind.User } },
+    })
+    await vi.waitFor(() => expect(f.remoteConnection.view.chat?.activeTurn?.id).toBe(turnB))
 
-    // 3. Native-boundary race on steering `expectedTurnId`:
-    // While `promotedTurnId` is active at dispatch time, Native Host switches to `turnC` right before applying the steering action!
     const turnC = randomUUID()
     const lateSteerId = randomUUID()
     f.host.beforeNextChatDispatch((dispatched) => {
       if (dispatched.type === 'chat/pendingMessageSet' && dispatched.id === lateSteerId) {
-        f.host.action({ type: 'chat/turnComplete', turnId: promotedTurnId, duration: 15 })
+        f.host.action({ type: 'chat/turnComplete', turnId: turnB, duration: 15 })
         f.host.action({
           type: 'chat/turnStarted',
           turnId: turnC,
-          startedAt: '2026-12-02T11:30:02.000Z',
+          startedAt: '2026-12-02T11:30:03.000Z',
           message: { text: 'Unrelated turn C', origin: { kind: MessageKind.User } },
+        })
+        // Reject the subsequent best-effort withdrawal to prove Owner & Remote never desync!
+        f.host.beforeNextChatDispatch((followup) => {
+          if (followup.type === 'chat/pendingMessageRemoved' && followup.id === lateSteerId) {
+            f.host.rejectNextChatDispatch('Withdrawal denied by native policy')
+          }
         })
       }
     })
@@ -834,24 +879,99 @@ describe('AHP 1.1 steering, queueing, remote approvals/elicitations, and per-cha
       f.remoteConnection.setPendingMessage(
         lateSteerId,
         'steering',
-        'Aimed strictly at promotedTurnId',
+        'Aimed at turn B',
         undefined,
         async () => {},
         f.caller,
         undefined,
         undefined,
         undefined,
-        promotedTurnId,
+        turnB,
       ),
-    ).rejects.toMatchObject({ reason: 'staleState' })
+    ).rejects.toMatchObject({ reason: 'unconfirmed' })
 
-    const hostStateAfterSteerRace = f.host.snapshot(f.target.chatId).state as ChatState
-    expect(hostStateAfterSteerRace.steeringMessage).toBeUndefined()
-    expect(hostStateAfterSteerRace.queuedMessages ?? []).toEqual([])
-    expect(f.ownerConnection.view.chat?.steeringMessage).toBeUndefined()
-    expect(f.ownerConnection.view.chat?.queuedMessages ?? []).toEqual([])
-    expect(f.remoteConnection.view.chat?.steeringMessage).toBeUndefined()
-    expect(f.remoteConnection.view.chat?.queuedMessages ?? []).toEqual([])
+    // Because withdrawal was rejected by Native Host, Native, Owner, and Remote MUST all stay 100% in sync!
+    const hostStateAfterRejectedWithdrawal = f.host.snapshot(f.target.chatId).state as ChatState
+    expect(hostStateAfterRejectedWithdrawal.queuedMessages?.some((m) => m.id === lateSteerId)).toBe(true)
+    expect(f.ownerConnection.view.chat?.queuedMessages?.some((m) => m.id === lateSteerId)).toBe(true)
+    await vi.waitFor(() => expect(f.remoteConnection.view.chat?.queuedMessages?.some((m) => m.id === lateSteerId)).toBe(true))
+    // Clean up lateSteerId cleanly now that no rejection is armed.
+    await f.remoteConnection.removePendingMessage(lateSteerId, 'steering', async () => {})
+    await vi.waitFor(() => expect(f.remoteConnection.view.chat?.queuedMessages ?? []).toEqual([]))
+
+    // 3. Re-authorization AFTER acquiring serial `runPendingMutation` slot:
+    // Hold `ownerConnection.runPendingMutation` with `p1` while `p2` from `remoteConnection` passes initial auth and parks on the queue;
+    // revoke `canSend` before `p1` releases the slot, proving `p2` re-authorizes inside `runPendingMutation` and NEVER dispatches `m2Id`!
+    const m1Id = randomUUID()
+    const m2Id = randomUUID()
+    let releaseM1Echo!: () => void
+    const holdM1 = new Promise<void>((resolve) => { releaseM1Echo = resolve })
+    let p1AuthCalls = 0
+    let p2Parked = false
+    const p1 = f.ownerConnection.setPendingMessage(m1Id, 'queued', 'Owner item holding queue', undefined, async () => {
+      if (++p1AuthCalls === 2) await holdM1
+    })
+    const p2 = f.remoteConnection.setPendingMessage(m2Id, 'queued', 'Remote item revoked while queued', undefined, async () => {
+      p2Parked = true
+    }, f.caller)
+    await vi.waitFor(() => expect(p2Parked).toBe(true))
+    // Give Gateway RPC time to pass initial auth and park on `ownerConnection.runPendingMutation`, then revoke send access!
+    await new Promise((resolve) => setTimeout(resolve, 30))
+    f.setCanSend(false)
+    releaseM1Echo()
+    const [r1, r2] = await Promise.allSettled([p1, p2])
+    expect(r1.status).toBe('fulfilled')
+    expect(r2.status).toBe('rejected')
+    expect((f.host.snapshot(f.target.chatId).state as ChatState).queuedMessages?.map((m) => m.id)).toEqual([m1Id])
+    f.setCanSend(true)
+    await f.remoteConnection.open()
+    await vi.waitFor(() => expect(f.remoteConnection.view.state).toBe('connected'))
+    await f.ownerConnection.removePendingMessage(m1Id, 'queued', async () => {})
+    await vi.waitFor(() => expect(f.ownerConnection.view.chat?.queuedMessages ?? []).toEqual([]))
+
+    // 4. Paged recent-window reconnect preserves `pending ID -> turn ID` dedup for non-truncated older turns:
+    f.host.action({ type: 'chat/turnComplete', turnId: turnC, duration: 10 })
+    for (let i = 0; i < 3; i++) {
+      const extraTurnId = randomUUID()
+      f.host.action({
+        type: 'chat/turnStarted',
+        turnId: extraTurnId,
+        startedAt: `2026-12-02T11:31:0${i}.000Z`,
+        message: { text: `Recent turn ${i}`, origin: { kind: MessageKind.User } },
+      })
+      f.host.action({ type: 'chat/turnComplete', turnId: extraTurnId, duration: 5 })
+    }
+    await vi.waitFor(() => expect(f.ownerConnection.view.chat?.turns.length).toBeGreaterThanOrEqual(6))
+    // Configure Native Host to serve only the most recent 2 turns on reconnect (`promotedTurnId` moves behind `turnsNextCursor`).
+    f.host.historyWindow(2, 2)
+    const activeTurnAfterReconnect = randomUUID()
+    f.host.drop()
+    await vi.waitFor(() => expect(f.ownerConnection.view.state).not.toBe('connected'))
+    await f.ownerConnection.open()
+    await f.remoteConnection.open()
+    await vi.waitFor(() => {
+      expect(f.ownerConnection.view.state).toBe('connected')
+      expect(f.remoteConnection.view.state).toBe('connected')
+      expect(f.ownerConnection.view.chat?.turnsNextCursor).toBeDefined()
+    })
+    expect(f.ownerConnection.view.chat?.turns.some((t) => t.id === promotedTurnId)).toBe(false)
+
+    f.host.action({
+      type: 'chat/turnStarted',
+      turnId: activeTurnAfterReconnect,
+      startedAt: '2026-12-02T11:32:00.000Z',
+      message: { text: 'Active after paged reconnect', origin: { kind: MessageKind.User } },
+    })
+    await vi.waitFor(() => expect(f.remoteConnection.view.chat?.activeTurn?.id).toBe(activeTurnAfterReconnect))
+
+    const dispatchesBeforePagedRetry = f.host.dispatches.length
+    await expect(
+      f.remoteConnection.setPendingMessage(queuedId, 'queued', 'Retry after paged reconnect', undefined, async () => {}, f.caller),
+    ).rejects.toMatchObject({ reason: 'staleState' })
+    await expect(
+      f.ownerConnection.setPendingMessage(queuedId, 'queued', 'Owner retry after paged reconnect', undefined, async () => {}),
+    ).rejects.toMatchObject({ reason: 'staleState' })
+    expect(f.host.dispatches).toHaveLength(dispatchesBeforePagedRetry)
   })
 
   it('retains caller tool relay when Native Host emits standalone server-side pendingMessageRemoved before turnStarted', async () => {

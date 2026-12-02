@@ -25,6 +25,7 @@ const interactiveRejectionMessages = {
   authorization: 'Access to the owner chat changed before the action could be applied.',
   validation: 'The chat action was rejected by the Host.',
   staleState: 'The chat state changed on the owner Host before this action arrived.',
+  unconfirmed: 'The chat state changed while the action was in flight to the Agent Host; inspect the chat before retrying.',
   unsupported: 'Update Task Continuum or the Agent Host on the owner device to use this action.',
 } as const
 
@@ -34,7 +35,7 @@ export const interactiveActionReceiptSchema = z.discriminatedUnion('status', [
   z.object({ status: z.literal('accepted') }).strict(),
   z.object({
     status: z.literal('rejected'),
-    reason: z.enum(['models', 'authorization', 'validation', 'staleState', 'unsupported']),
+    reason: z.enum(['models', 'authorization', 'validation', 'staleState', 'unconfirmed', 'unsupported']),
   }).strict(),
 ])
 

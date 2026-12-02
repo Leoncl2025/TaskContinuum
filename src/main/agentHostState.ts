@@ -159,18 +159,11 @@ export class AgentHostChatState {
 
   retainConsumedPendingMessages(previous: AgentHostChatState): void {
     for (const [pendingId, turnId] of previous.consumedPendingTurns) {
-      if (!this.hasTurn(turnId)) continue
       this.consumedPendingTurns.delete(pendingId)
       if (this.consumedPendingTurns.size >= MAX_CONSUMED_PENDING_TURNS) {
         this.consumedPendingTurns.delete(this.consumedPendingTurns.keys().next().value!)
       }
       this.consumedPendingTurns.set(pendingId, turnId)
-    }
-  }
-
-  private pruneConsumedPendingTurns(): void {
-    for (const [pendingId, turnId] of this.consumedPendingTurns) {
-      if (!this.hasTurn(turnId)) this.consumedPendingTurns.delete(pendingId)
     }
   }
 
@@ -182,7 +175,6 @@ export class AgentHostChatState {
     this.state = structuredClone(state)
     this.sequence = snapshot.fromSeq
     this.indexHistory()
-    this.pruneConsumedPendingTurns()
   }
 
   apply(envelope: ActionEnvelope): boolean {
@@ -195,9 +187,10 @@ export class AgentHostChatState {
       this.sequence = envelope.serverSeq
       return false
     }
-    const history = this.state.turns
+    const previousTurns = this.state.turns
+    const previousActiveTurnId = this.state.activeTurn?.id
     this.state = chatReducer(this.state, structuredClone(envelope.action) as ChatAction)
-    if (history !== this.state.turns) this.indexHistory()
+    if (previousTurns !== this.state.turns) this.indexHistory()
     if (envelope.action.type === 'chat/turnStarted') {
       const started = envelope.action as ChatTurnStartedAction
       if (started.queuedMessageId && this.hasTurn(started.turnId)) {
@@ -208,8 +201,19 @@ export class AgentHostChatState {
         this.consumedPendingTurns.set(started.queuedMessageId, started.turnId)
       }
     } else if (envelope.action.type === 'chat/truncated') {
-      if ((envelope.action as ChatTruncatedAction).turnId === undefined) this.consumedPendingTurns.clear()
-      else this.pruneConsumedPendingTurns()
+      const truncated = envelope.action as ChatTruncatedAction
+      if (truncated.turnId === undefined) {
+        this.consumedPendingTurns.clear()
+      } else {
+        const keepIdx = previousTurns.findIndex((turn) => turn.id === truncated.turnId)
+        if (keepIdx >= 0) {
+          const removedTurnIds = new Set(previousTurns.slice(keepIdx + 1).map((turn) => turn.id))
+          if (previousActiveTurnId) removedTurnIds.add(previousActiveTurnId)
+          for (const [pendingId, turnId] of this.consumedPendingTurns) {
+            if (removedTurnIds.has(turnId)) this.consumedPendingTurns.delete(pendingId)
+          }
+        }
+      }
     }
     this.sequence = envelope.serverSeq
     return true

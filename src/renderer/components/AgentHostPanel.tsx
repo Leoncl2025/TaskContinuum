@@ -1012,7 +1012,14 @@ export const AgentHostPanel = memo(function AgentHostPanel({ task, workspace, ta
       setDraft((current) => current.trim() === snapshotDraft ? '' : current)
       setImages((current) => current.filter((image) => !snapshotImages.some((sent) => sent.id === image.id)))
     } catch (failure) {
-      if (mounted.current) setError(failure instanceof Error ? failure.message : 'The pending message could not be accepted by the Host.')
+      if (mounted.current) {
+        const message = failure instanceof Error ? failure.message : 'The pending message could not be accepted by the Host.'
+        if (message.includes('while the action was in flight')) {
+          setDraft((current) => current.trim() === snapshotDraft ? '' : current)
+          setImages((current) => current.filter((image) => !snapshotImages.some((sent) => sent.id === image.id)))
+        }
+        setError(message)
+      }
     } finally {
       operating.current = false
       setBusy(false)

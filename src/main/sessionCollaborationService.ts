@@ -19,7 +19,7 @@ import type {
   CollaborationTurnStatus, SessionCollaborationApi, TaskContinuumCollaborationMeta,
 } from '../shared/sessionCollaboration'
 import type { AgentHostConnection } from './agentHostConnection'
-import { AgentHostTurnNotDispatchedError } from './agentHostDelivery'
+import { AgentHostInteractiveActionRejectedError, AgentHostTurnNotDispatchedError } from './agentHostDelivery'
 import type { AgentHostManager } from './agentHostManager'
 import { canonicalPolicyRoot } from './linkedSessionPolicy'
 import { readRepositorySessionLinksForAuthorization } from './repositorySessionLinks'
@@ -803,13 +803,23 @@ export class SessionCollaborationService {
       }
     } catch (error) {
       const timestamp = this.isoNow()
-      status = {
-        ...record.status,
-        state: 'failed',
-        updatedAt: timestamp,
-        reason: error instanceof CollaborationError
-          ? error.message.slice(0, 512)
-          : (error instanceof Error ? error.message.slice(0, 512) : 'Target session could not accept the steering message.'),
+      if (error instanceof AgentHostInteractiveActionRejectedError && error.reason === 'unconfirmed') {
+        status = {
+          ...record.status,
+          state: 'uncertain',
+          updatedAt: timestamp,
+          turnStatus: 'unknown',
+          reason: 'Target turn changed while steering was in flight to the Agent Host; inspect the target session before retrying.',
+        }
+      } else {
+        status = {
+          ...record.status,
+          state: 'failed',
+          updatedAt: timestamp,
+          reason: error instanceof CollaborationError
+            ? error.message.slice(0, 512)
+            : (error instanceof Error ? error.message.slice(0, 512) : 'Target session could not accept the steering message.'),
+        }
       }
     }
     const finished = { ...record, text: undefined, status }
