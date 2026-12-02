@@ -255,6 +255,7 @@ export function attachAgentHostGateway(server: Server, options: AgentHostGateway
     let closeReason: AgentHostDiagnosticDetails['reason']
     let detachTools: (() => void) | undefined
     let clientSupportsRelayTokens = false
+    let currentVersionKey: string | undefined
     let nextToolRequestId = 0
     let clientProtocolVersion: AgentHostProtocolVersion = negotiateGatewayProtocolVersion(
       connection.handshake.protocolVersion,
@@ -629,6 +630,7 @@ export function attachAgentHostGateway(server: Server, options: AgentHostGateway
                 relaySupported = toolRelayCapabilitySchema.safeParse(params.clientInfo).success
                 clientSupportsRelayTokens = pendingRelayTokenClientSchema.safeParse(params.clientInfo).success
                 const versionKey = `${initialAccess.actor.clientId}:${params.clientId}`
+                currentVersionKey = versionKey
                 negotiatedClientVersions.delete(versionKey)
                 if (negotiatedClientVersions.size >= 512) {
                   negotiatedClientVersions.delete(negotiatedClientVersions.keys().next().value!)
@@ -642,6 +644,7 @@ export function attachAgentHostGateway(server: Server, options: AgentHostGateway
               } else {
                 const params = reconnectSchema.parse(request.params)
                 const versionKey = `${initialAccess.actor.clientId}:${params.clientId}`
+                currentVersionKey = versionKey
                 const remembered = negotiatedClientVersions.get(versionKey)
                 const upstream = connection.handshake.protocolVersion
                 clientProtocolVersion = remembered?.protocolVersion
@@ -803,6 +806,15 @@ export function attachAgentHostGateway(server: Server, options: AgentHostGateway
                 if (interactiveRpc) {
                   const rpcParams = interactiveActionRpcSchema.parse(request.params)
                   interactiveRpcVersion = rpcParams.version
+                  if (rpcParams.relayToken) {
+                    clientSupportsRelayTokens = true
+                    if (currentVersionKey) {
+                      const remembered = negotiatedClientVersions.get(currentVersionKey)
+                      if (remembered && !remembered.relayTokens) {
+                        negotiatedClientVersions.set(currentVersionKey, { ...remembered, relayTokens: true })
+                      }
+                    }
+                  }
                   if (rpcParams.channel !== target.chatId) {
                     throw new Error('Only the selected chat can receive interactive actions.')
                   }

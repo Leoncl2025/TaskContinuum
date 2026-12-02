@@ -2132,5 +2132,65 @@ describe('AHP 1.1 steering, queueing, remote approvals/elicitations, and per-cha
     await vi.waitFor(() => expect(newClientAgainstOldV2Gateway.view.chat?.queuedMessages?.map((m) => m.id)).toEqual([idOldV2]))
     await newClientAgainstOldV2Gateway.updatePendingMessage(idOldV2, { expectedKind: 'queued', text: 'Edited on 16a3744 Gateway' }, async () => {})
     await vi.waitFor(() => expect(newClientAgainstOldV2Gateway.view.chat?.queuedMessages?.[0]?.message.text).toBe('Edited on 16a3744 Gateway'))
+    await newClientAgainstOldV2Gateway.removePendingMessage(idOldV2, 'queued', async () => {})
+
+    // Scenario 6 (Mixed-version `730966f` client -> new Gateway):
+    // `730966f` client omits `taskcontinuumPendingRelayTokens` in `initialize.clientInfo` yet DOES send `relayToken` in `dispatchAction`;
+    // Gateway MUST latch `clientSupportsRelayTokens = true` and include `relayToken` in `pendingRelayReleased`!
+    const receivedReleaseFrames: string[] = []
+    const client730966f = new AgentHostConnection(
+      target,
+      join(root, 'client-730966f'),
+      async (signal) => {
+        const inner = await connectAgentHostWebSocket(
+          gatewayUrl,
+          { headers: { Host: `127.0.0.1:${port}`, Authorization: `Bearer ${token}` } },
+          signal,
+        )
+        return {
+          send(msg) {
+            const raw = typeof msg === 'string' ? msg : JSON.stringify(msg)
+            if (raw.includes('"method":"initialize"') && raw.includes('"taskcontinuumPendingRelayTokens"')) {
+              const parsed = JSON.parse(raw) as { params?: { clientInfo?: Record<string, unknown> } }
+              delete parsed.params?.clientInfo?.taskcontinuumPendingRelayTokens
+              inner.send(JSON.stringify(parsed))
+              return
+            }
+            inner.send(msg)
+          },
+          close: () => inner.close(),
+          async recv() {
+            const frame = await inner.recv()
+            if (frame && frame.kind === 'text' && frame.text.includes('"method":"taskcontinuum/tools/pendingRelayReleased"')) {
+              receivedReleaseFrames.push(frame.text)
+            }
+            return frame
+          },
+        }
+      },
+      false,
+      oldV2Relay,
+    )
+    cleanups.push(() => client730966f.close())
+    await client730966f.open()
+
+    const id730966f = randomUUID()
+    await client730966f.setPendingMessage(id730966f, 'queued', 'From 730966f client', undefined, async () => {}, caller)
+    host.beforeNextChatDispatch((dispatched) => {
+      if (dispatched.type === 'chat/pendingMessageRemoved' && dispatched.id === id730966f) {
+        host.beforeNextChatDispatch((phase2) => {
+          if (phase2.type === 'chat/pendingMessageSet' && phase2.id === id730966f) {
+            host.rejectNextChatDispatch('Phase 2 rejected for 730966f client')
+          }
+        })
+      }
+    })
+    await expect(
+      client730966f.updatePendingMessage(id730966f, { expectedKind: 'queued', text: 'Rejected edit' }, async () => {}),
+    ).rejects.toMatchObject({ reason: 'unconfirmed' })
+    await vi.waitFor(() => {
+      expect(receivedReleaseFrames.length).toBeGreaterThanOrEqual(1)
+      expect(receivedReleaseFrames[0]).toContain('"relayToken"')
+    })
   })
 })
