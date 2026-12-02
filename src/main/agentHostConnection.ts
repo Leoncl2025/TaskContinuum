@@ -120,6 +120,8 @@ type ActiveConnection = {
   sentTurn?: { id: string; calls: Set<string>; running: number }
   remotePendingRelays?: Map<string, RelayToolToCaller>
   sentPendingIds?: Set<string>
+  editingPendingIds?: Set<string>
+  recentServerDequeuedIds?: Set<string>
   nativeActionGuards?: Map<number, InternalNativeActionGuard>
 }
 
@@ -388,6 +390,24 @@ export class AgentHostConnection {
     let release!: () => void
     this.pendingMutationTail = new Promise<void>((resolve) => { release = resolve })
     return previous.then(operation).finally(release)
+  }
+
+  private pruneInactivePendingRelays(active: ActiveConnection): void {
+    const chatValue = this.chat.value
+    const liveIds = new Set<string>((chatValue?.queuedMessages ?? []).map((item) => item.id))
+    if (chatValue?.steeringMessage?.id) liveIds.add(chatValue.steeringMessage.id)
+    for (const editingId of active.editingPendingIds ?? []) liveIds.add(editingId)
+    for (const dequeuedId of active.recentServerDequeuedIds ?? []) liveIds.add(dequeuedId)
+    if (active.sentPendingIds) {
+      for (const candidateId of [...active.sentPendingIds]) {
+        if (!liveIds.has(candidateId)) active.sentPendingIds.delete(candidateId)
+      }
+    }
+    if (active.remotePendingRelays) {
+      for (const candidateId of [...active.remotePendingRelays.keys()]) {
+        if (!liveIds.has(candidateId)) active.remotePendingRelays.delete(candidateId)
+      }
+    }
   }
 
   private async dispatchNativeConfirmedChatAction(
@@ -987,15 +1007,18 @@ export class AgentHostConnection {
           if (envelope.rejectionReason === undefined) {
             actionGuard?.captureBeforeApply?.()
           }
-          // Only treat this connection's own (`envelope.origin?.clientId === active.clientId`) non-probe removals as cancellations;
-          // server-initiated dequeues (`origin === undefined`) and owner-forwarded Phase 1 edit probes must retain caller relays.
-          const candidateRemovedId = envelope.rejectionReason === undefined
-            && envelope.origin?.clientId === active.clientId
-            && !actionGuard?.preservePendingRelayOnRemove
-            && envelope.action.type === 'chat/pendingMessageRemoved'
+          // Distinguish server-initiated dequeues (`origin === undefined`), in-flight Phase 1 edit probes, and genuine client cancellations:
+          // - Server dequeues precede `chat/turnStarted(queuedMessageId)` and are retained briefly in `recentServerDequeuedIds`.
+          // - Phase 1 edit probes (`preservePendingRelayOnRemove` on Owner, `editingPendingIds` on Remote) retain relays across the 2-phase update.
+          // - Genuine client cancellations (`origin !== undefined` outside an edit probe) immediately release relay tracking on both Owner and Remote.
+          const removedPendingId = envelope.rejectionReason === undefined && envelope.action.type === 'chat/pendingMessageRemoved'
             ? (envelope.action as ChatPendingMessageRemovedAction).id
             : undefined
-          const existedBeforeApply = candidateRemovedId ? Boolean(this.chat.findPendingMessage(candidateRemovedId)) : false
+          const isEditProbeRemoval = Boolean(
+            actionGuard?.preservePendingRelayOnRemove
+            || (removedPendingId && active.editingPendingIds?.has(removedPendingId)),
+          )
+          const existedBeforeApply = removedPendingId ? Boolean(this.chat.findPendingMessage(removedPendingId)) : false
           if (!this.chat.apply(envelope)) {
             if (envelope.rejectionReason !== undefined) {
               this.emit({ type: 'action', envelope })
@@ -1008,20 +1031,32 @@ export class AgentHostConnection {
             }
             continue
           }
-          if (candidateRemovedId && existedBeforeApply && !this.chat.findPendingMessage(candidateRemovedId)) {
-            active.sentPendingIds?.delete(candidateRemovedId)
-            active.remotePendingRelays?.delete(candidateRemovedId)
+          if (removedPendingId && existedBeforeApply && !this.chat.findPendingMessage(removedPendingId)) {
+            if (envelope.origin === undefined) {
+              active.recentServerDequeuedIds ??= new Set()
+              active.recentServerDequeuedIds.delete(removedPendingId)
+              if (active.recentServerDequeuedIds.size >= 8) {
+                active.recentServerDequeuedIds.delete(active.recentServerDequeuedIds.values().next().value!)
+              }
+              active.recentServerDequeuedIds.add(removedPendingId)
+            } else if (!isEditProbeRemoval) {
+              active.sentPendingIds?.delete(removedPendingId)
+              active.remotePendingRelays?.delete(removedPendingId)
+              active.recentServerDequeuedIds?.delete(removedPendingId)
+            }
           }
           if (envelope.action.type === 'chat/pendingMessageSet') {
             const setAction = envelope.action as ChatPendingMessageSetAction
             if (setAction.kind === 'steering') {
               active.sentPendingIds?.delete(setAction.id)
               active.remotePendingRelays?.delete(setAction.id)
+              active.recentServerDequeuedIds?.delete(setAction.id)
             }
           }
           if (envelope.action.type === 'chat/turnStarted') {
             const startedAction = envelope.action as ChatTurnStartedAction
             const consumedId = startedAction.queuedMessageId
+            if (consumedId) active.recentServerDequeuedIds?.delete(consumedId)
             if (consumedId && active.sentPendingIds?.delete(consumedId)) {
               active.sentTurn = { id: startedAction.turnId, calls: new Set(), running: 0 }
             }
@@ -1501,15 +1536,14 @@ export class AgentHostConnection {
       let addedSentPending = false
       let addedRemoteRelay = false
       if (kind === 'queued') {
+        this.pruneInactivePendingRelays(active)
         if (this.executeRelayedTool && toolRelayCapabilitySchema.safeParse(this.initialized?._meta?.taskcontinuumCollaboration).success) {
           active.sentPendingIds ??= new Set()
-          if (active.sentPendingIds.size >= MAX_PENDING_CHAT_MESSAGES) active.sentPendingIds.delete(active.sentPendingIds.values().next().value!)
           active.sentPendingIds.add(id)
           addedSentPending = true
         }
         if (remoteOrigin?.relay) {
           active.remotePendingRelays ??= new Map()
-          if (active.remotePendingRelays.size >= MAX_PENDING_CHAT_MESSAGES) active.remotePendingRelays.delete(active.remotePendingRelays.keys().next().value!)
           active.remotePendingRelays.set(id, remoteOrigin.relay)
           addedRemoteRelay = true
         }
@@ -1570,6 +1604,7 @@ export class AgentHostConnection {
     rawUpdate: AgentHostPendingMessageUpdate,
     authorize: () => Promise<void>,
     remoteOrigin?: { relay?: RelayToolToCaller },
+    editorActor?: { clientId: string; machineName: string; username?: string; displayName?: string },
   ): Promise<void> {
     const id = agentHostPendingIdSchema.parse(rawId)
     const update = agentHostPendingUpdateSchema.parse(rawUpdate)
@@ -1583,10 +1618,28 @@ export class AgentHostConnection {
     if (this.isGateway && !this.supportsInteractiveActions) {
       throw new AgentHostInteractiveActionRejectedError('unsupported')
     }
+    const assertAuthoritativeEditor = (entry: NonNullable<ReturnType<AgentHostChatState['findPendingMessage']>>) => {
+      if (this.isGateway) return
+      const meta = entry.message._meta as {
+        taskcontinuumActor?: { clientId?: string }
+        taskcontinuumCollaboration?: unknown
+      } | undefined
+      if (meta?.taskcontinuumCollaboration !== undefined) {
+        throw new AgentHostInteractiveActionRejectedError('authorization')
+      }
+      const existingAuthorClientId = meta?.taskcontinuumActor?.clientId
+      if (existingAuthorClientId !== editorActor?.clientId) {
+        throw new AgentHostInteractiveActionRejectedError('authorization')
+      }
+      if (active.remotePendingRelays?.has(id) && !remoteOrigin?.relay) {
+        throw new AgentHostInteractiveActionRejectedError('authorization')
+      }
+    }
     const initial = this.chat.findPendingMessage(id)
     if (!initial || (initial.kind ?? 'queued') !== update.expectedKind || this.chat.hasTurn(id) || this.chat.hasConsumedPendingMessage(id)) {
       throw new AgentHostInteractiveActionRejectedError('staleState')
     }
+    assertAuthoritativeEditor(initial)
     const effectiveKind = update.nextKind ?? update.expectedKind
     const targetSteeringTurnId = effectiveKind === 'steering'
       ? (update.expectedTurnId ?? this.chat.sendState.activeTurnId)
@@ -1608,18 +1661,21 @@ export class AgentHostConnection {
       if (!latest || (latest.kind ?? 'queued') !== update.expectedKind || this.chat.hasTurn(id) || this.chat.hasConsumedPendingMessage(id)) {
         throw new AgentHostInteractiveActionRejectedError('staleState')
       }
+      assertAuthoritativeEditor(latest)
       if (effectiveKind === 'steering' && this.chat.sendState.activeTurnId !== targetSteeringTurnId) {
         throw new AgentHostInteractiveActionRejectedError('staleState')
       }
       if (this.isGateway) {
+        this.pruneInactivePendingRelays(active)
         let addedSentPending = false
         if (effectiveKind === 'queued' && update.expectedKind === 'steering'
           && this.executeRelayedTool && toolRelayCapabilitySchema.safeParse(this.initialized?._meta?.taskcontinuumCollaboration).success) {
           active.sentPendingIds ??= new Set()
-          if (active.sentPendingIds.size >= MAX_PENDING_CHAT_MESSAGES) active.sentPendingIds.delete(active.sentPendingIds.values().next().value!)
           active.sentPendingIds.add(id)
           addedSentPending = true
         }
+        active.editingPendingIds ??= new Set()
+        active.editingPendingIds.add(id)
         try {
           let rawReceipt: unknown
           try {
@@ -1647,7 +1703,12 @@ export class AgentHostConnection {
         } catch (error) {
           const unconfirmed = error instanceof AgentHostInteractiveActionRejectedError && error.reason === 'unconfirmed'
           if (addedSentPending && !unconfirmed) active.sentPendingIds?.delete(id)
+          if (!unconfirmed && !this.chat.findPendingMessage(id) && !this.chat.hasConsumedPendingMessage(id)) {
+            active.sentPendingIds?.delete(id)
+          }
           throw error
+        } finally {
+          active.editingPendingIds.delete(id)
         }
         return
       }
@@ -1672,6 +1733,61 @@ export class AgentHostConnection {
       if (!removedEntry || (removedEntry.kind ?? 'queued') !== update.expectedKind || alreadyConsumedBeforeRemove) {
         throw new AgentHostInteractiveActionRejectedError('staleState')
       }
+      assertAuthoritativeEditor(removedEntry)
+      const originalIndex = orderBeforeRemove.indexOf(id)
+      const predecessorsBeforeRemove = new Set(originalIndex > 0 ? orderBeforeRemove.slice(0, originalIndex) : [])
+      const successorsBeforeRemove = originalIndex >= 0 ? orderBeforeRemove.slice(originalIndex + 1) : []
+      const hasSuccessorPromotedAhead = () => successorsBeforeRemove.some(
+        (succId) => this.chat.hasConsumedPendingMessage(succId) || this.chat.hasTurn(succId),
+      )
+      const computeRelativeOrder = (currentIds: readonly string[]): string[] | undefined => {
+        if (!currentIds.includes(id) || currentIds.length <= 1) return undefined
+        const others = currentIds.filter((itemId) => itemId !== id)
+        let insertAfter = -1
+        for (let i = 0; i < others.length; i++) {
+          if (predecessorsBeforeRemove.has(others[i])) insertAfter = i
+        }
+        const targetIndex = insertAfter + 1
+        if (currentIds.indexOf(id) === targetIndex) return undefined
+        const nextOrder = others.slice()
+        nextOrder.splice(targetIndex, 0, id)
+        return nextOrder
+      }
+      const restoreRelativeOrder = async () => {
+        const currentIds = (this.chat.value?.queuedMessages ?? []).map((item) => item.id)
+        const desiredOrder = computeRelativeOrder(currentIds)
+        if (!desiredOrder) return
+        await authorize()
+        if (this.current !== active || !this.connected || this.readOnly) {
+          throw new AgentHostInteractiveActionRejectedError('unconfirmed')
+        }
+        let idsBeforeReorder: string[] = []
+        await this.dispatchNativeConfirmedChatAction(active, {
+          type: 'chat/queuedMessagesReordered' as ChatQueuedMessagesReorderedAction['type'],
+          order: desiredOrder,
+        }, {
+          captureBeforeApply: () => {
+            idsBeforeReorder = (this.chat.value?.queuedMessages ?? []).map((item) => item.id)
+          },
+        })
+        // If another client/Native concurrently reordered the remaining items while Phase 3 was on the wire,
+        // apply one corrective relative reorder preserving their latest order!
+        const expectedFromLive = computeRelativeOrder(idsBeforeReorder) ?? idsBeforeReorder
+        const actualAfterReorder = (this.chat.value?.queuedMessages ?? []).map((item) => item.id)
+        if (
+          actualAfterReorder.includes(id)
+          && expectedFromLive.length === actualAfterReorder.length
+          && expectedFromLive.some((itemId, idx) => actualAfterReorder[idx] !== itemId)
+        ) {
+          await authorize()
+          if (this.current === active && this.connected && !this.readOnly && this.chat.findPendingMessage(id)) {
+            await this.dispatchNativeConfirmedChatAction(active, {
+              type: 'chat/queuedMessagesReordered' as ChatQueuedMessagesReorderedAction['type'],
+              order: expectedFromLive,
+            })
+          }
+        }
+      }
       try {
         await authorize()
       } catch (authError) {
@@ -1689,27 +1805,20 @@ export class AgentHostConnection {
               id,
               message: structuredClone(removedEntry.message),
             })
-            if (orderBeforeRemove.length > 1 && orderBeforeRemove.at(-1) !== id && this.chat.findPendingMessage(id)) {
-              await authorize()
-              if (this.current === active && this.connected && !this.readOnly && this.chat.findPendingMessage(id)) {
-                await this.dispatchNativeConfirmedChatAction(active, {
-                  type: 'chat/queuedMessagesReordered' as ChatQueuedMessagesReorderedAction['type'],
-                  order: orderBeforeRemove,
-                })
-              }
-            }
+            await restoreRelativeOrder()
           } catch (restoreError) {
             throw new AgentHostInteractiveActionRejectedError('unconfirmed', { cause: restoreError })
           }
         }
         throw new AgentHostInteractiveActionRejectedError('unconfirmed')
       }
+      this.pruneInactivePendingRelays(active)
       let addedRemoteRelay = false
-      if (effectiveKind === 'queued' && update.expectedKind === 'steering' && remoteOrigin?.relay) {
+      const hadExistingRemoteRelay = Boolean(active.remotePendingRelays?.has(id))
+      if (effectiveKind === 'queued' && remoteOrigin?.relay) {
         active.remotePendingRelays ??= new Map()
-        if (active.remotePendingRelays.size >= MAX_PENDING_CHAT_MESSAGES) active.remotePendingRelays.delete(active.remotePendingRelays.keys().next().value!)
         active.remotePendingRelays.set(id, remoteOrigin.relay)
-        addedRemoteRelay = true
+        addedRemoteRelay = !hadExistingRemoteRelay
       }
       let phase2TurnMismatch = false
       try {
@@ -1736,18 +1845,9 @@ export class AgentHostConnection {
         if (addedRemoteRelay && !unconfirmed) active.remotePendingRelays?.delete(id)
         throw new AgentHostInteractiveActionRejectedError('unconfirmed', { cause: error })
       }
-      if (!phase2TurnMismatch && orderBeforeRemove.length > 1 && orderBeforeRemove.at(-1) !== id && this.chat.findPendingMessage(id)) {
+      if (!phase2TurnMismatch && this.chat.findPendingMessage(id)) {
         try {
-          await authorize()
-          if (this.current !== active || !this.connected || this.readOnly) {
-            throw new AgentHostInteractiveActionRejectedError('unconfirmed')
-          }
-          if (this.chat.findPendingMessage(id)) {
-            await this.dispatchNativeConfirmedChatAction(active, {
-              type: 'chat/queuedMessagesReordered' as ChatQueuedMessagesReorderedAction['type'],
-              order: orderBeforeRemove,
-            })
-          }
+          await restoreRelativeOrder()
         } catch (reorderError) {
           throw new AgentHostInteractiveActionRejectedError('unconfirmed', { cause: reorderError })
         }
@@ -1763,6 +1863,9 @@ export class AgentHostConnection {
             }).catch(() => {})
           }
         }
+        throw new AgentHostInteractiveActionRejectedError('unconfirmed')
+      }
+      if (hasSuccessorPromotedAhead()) {
         throw new AgentHostInteractiveActionRejectedError('unconfirmed')
       }
     })

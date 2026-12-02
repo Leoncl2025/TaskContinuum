@@ -98,6 +98,7 @@ async function setupGatewayFixture(protocolVersion = '1.1.0', nativeTools?: Task
 
   const owner = { clientId: randomUUID(), machineName: 'Owner-Host', username: 'owner' }
   const caller = { clientId: randomUUID(), machineName: 'Caller-Studio', username: 'alice' }
+  const callerB = { clientId: randomUUID(), machineName: 'Caller-Laptop', username: 'bob' }
   const target: AgentHostTarget = {
     sessionId: host.sessionId,
     chatId: host.chatId,
@@ -114,14 +115,17 @@ async function setupGatewayFixture(protocolVersion = '1.1.0', nativeTools?: Task
 
   let canSend = true
   const token = 't'.repeat(43)
+  const tokenB = 'b'.repeat(43)
   const server = createServer()
   const gateway = attachAgentHostGateway(server, {
     port: () => (server.address() as { port: number } | null)?.port,
     nativeTools,
     authorize: async (suppliedToken, requestedTarget, requiresSend) => {
-      if (suppliedToken !== token || requestedTarget.chatId !== target.chatId) throw new Error('Unauthorized.')
+      if ((suppliedToken !== token && suppliedToken !== tokenB) || requestedTarget.chatId !== target.chatId) {
+        throw new Error('Unauthorized.')
+      }
       if (requiresSend && !canSend) throw new Error('Send permission denied.')
-      return { canSend, actor: caller, taskIds: ['T-0072'] }
+      return { canSend, actor: suppliedToken === tokenB ? callerB : caller, taskIds: ['T-0072'] }
     },
     connection: async () => {
       await ownerConnection.open()
@@ -150,12 +154,14 @@ async function setupGatewayFixture(protocolVersion = '1.1.0', nativeTools?: Task
     host,
     owner,
     caller,
+    callerB,
     target,
     ownerConnection,
     remoteConnection,
     gatewayUrl,
     port,
     token,
+    tokenB,
     setCanSend: (next: boolean) => { canSend = next },
   }
 }
@@ -1172,10 +1178,13 @@ describe('AHP 1.1 steering, queueing, remote approvals/elicitations, and per-cha
 
     // 3. Revoking authorization between Phase 1 (`remove`) and Phase 2 (`set`) on `ownerConnection`:
     // Phase 2 MUST NOT be dispatched and `updatePendingMessage` MUST reject with `unconfirmed`!
+    await callerSideConnection.removePendingMessage(idB, 'queued', async () => {})
+    const idOwnerAuth = randomUUID()
+    await f.ownerConnection.setPendingMessage(idOwnerAuth, 'queued', 'Owner item for Phase 2 auth test', undefined, async () => {})
     let authAllowed = true
     let phase1Count = 0
     await expect(
-      f.ownerConnection.updatePendingMessage(idB, { expectedKind: 'queued', text: 'Should not write Phase 2' }, async () => {
+      f.ownerConnection.updatePendingMessage(idOwnerAuth, { expectedKind: 'queued', text: 'Should not write Phase 2' }, async () => {
         phase1Count++
         if (phase1Count >= 3) authAllowed = false
         if (!authAllowed) throw new Error('Write access revoked after Phase 1.')
@@ -1239,5 +1248,159 @@ describe('AHP 1.1 steering, queueing, remote approvals/elicitations, and per-cha
     cleanups.push(() => v1GatewayClient.close())
     await v1GatewayClient.open()
     expect(v1GatewayClient.view.supportsInteractiveActions).toBe(false)
+  })
+
+  it('rejects cross-principal pending edits, detects successor promotion or concurrent reorders during 2-phase edits, and preserves live relays across 34 cancellations', async () => {
+    const relayA = vi.fn(async () => ({ result: { fromCallerA: true } }))
+    const relayB = vi.fn(async () => ({ result: { fromCallerB: true } }))
+    const ownerTools = new TaskContinuumAgentHostTools(() => {
+      throw new Error('Owner workspace must never execute remote caller tools.')
+    })
+    const f = await setupGatewayFixture('1.1.0', ownerTools)
+    const connA = new AgentHostConnection(
+      f.target,
+      join(f.root, 'caller-a-cache'),
+      (signal) => connectAgentHostWebSocket(
+        f.gatewayUrl,
+        { headers: { Host: `127.0.0.1:${f.port}`, Authorization: `Bearer ${f.token}` } },
+        signal,
+      ),
+      false,
+      relayA,
+    )
+    const connB = new AgentHostConnection(
+      f.target,
+      join(f.root, 'caller-b-cache'),
+      (signal) => connectAgentHostWebSocket(
+        f.gatewayUrl,
+        { headers: { Host: `127.0.0.1:${f.port}`, Authorization: `Bearer ${f.tokenB}` } },
+        signal,
+      ),
+      false,
+      relayB,
+    )
+    cleanups.push(() => connA.close(), () => connB.close())
+    await Promise.all([connA.open(), connB.open()])
+
+    const registration = () => (f.host.dispatches as SessionActiveClientSetAction[]).find((a) => a.type === 'session/activeClientSet')
+    await vi.waitFor(() => expect(registration()).toBeDefined())
+    const clientId = registration()!.activeClient.clientId
+
+    const turnInitial = randomUUID()
+    f.host.action({
+      type: 'chat/turnStarted',
+      turnId: turnInitial,
+      startedAt: '2026-12-02T11:50:00.000Z',
+      message: { text: 'Initial busy turn', origin: { kind: MessageKind.User } },
+    })
+    await vi.waitFor(() => expect(connA.view.chat?.activeTurn?.id).toBe(turnInitial))
+
+    // 1. P1 Cross-principal edit rejection:
+    // Caller A queues `msgA`; neither Caller B nor Owner may edit `msgA` while preserving Caller A's actor/relay!
+    const msgA = randomUUID()
+    await connA.setPendingMessage(msgA, 'queued', 'Original prompt from Caller A', undefined, async () => {}, f.caller)
+    await vi.waitFor(() => expect(connB.view.chat?.queuedMessages).toMatchObject([{ id: msgA }]))
+
+    await expect(
+      connB.updatePendingMessage(msgA, { expectedKind: 'queued', text: 'Tampered by Caller B' }, async () => {}),
+    ).rejects.toMatchObject({ reason: 'authorization' })
+    await expect(
+      f.ownerConnection.updatePendingMessage(msgA, { expectedKind: 'queued', text: 'Tampered by Owner' }, async () => {}, undefined, f.owner),
+    ).rejects.toMatchObject({ reason: 'authorization' })
+    expect(connA.view.chat?.queuedMessages?.[0]?.message.text).toBe('Original prompt from Caller A')
+
+    // 2A. Concurrent Native reorder of `[B, C] -> [C, B]` while editing `msgA` in `[msgA, msgB, msgC]`:
+    // Phase 3 MUST preserve Native's latest `[msgC, msgB]` ordering -> `[msgA', msgC, msgB]`!
+    const msgB = randomUUID()
+    const msgC = randomUUID()
+    await connA.setPendingMessage(msgB, 'queued', 'Item B', undefined, async () => {}, f.caller)
+    await connA.setPendingMessage(msgC, 'queued', 'Item C', undefined, async () => {}, f.caller)
+    await vi.waitFor(() => expect(connA.view.chat?.queuedMessages?.map((m) => m.id)).toEqual([msgA, msgB, msgC]))
+
+    f.host.beforeNextChatDispatch((dispatched) => {
+      if (dispatched.type === 'chat/pendingMessageRemoved' && dispatched.id === msgA) {
+        // Right after Phase 1 removes msgA, Native Host concurrently reorders [msgB, msgC] -> [msgC, msgB]!
+        queueMicrotask(() => {
+          f.host.action({ type: 'chat/queuedMessagesReordered', order: [msgC, msgB] })
+        })
+      }
+    })
+    await connA.updatePendingMessage(msgA, { expectedKind: 'queued', text: 'Updated A' }, async () => {})
+    await vi.waitFor(() => {
+      expect(connA.view.chat?.queuedMessages?.map((m) => m.id)).toEqual([msgA, msgC, msgB])
+    })
+
+    // 2B. Successor promotion while head `msgA` is temporarily dequeued in Phase 1:
+    // If Native finishes `turnInitial` and starts `msgC` while `msgA` is dequeued, `updatePendingMessage` MUST report `unconfirmed` (never `accepted`)!
+    const turnFromC = randomUUID()
+    f.host.beforeNextChatDispatch((dispatched) => {
+      if (dispatched.type === 'chat/pendingMessageRemoved' && dispatched.id === msgA) {
+        queueMicrotask(() => {
+          f.host.action({ type: 'chat/turnComplete', turnId: turnInitial, duration: 10 })
+          f.host.action({
+            type: 'chat/turnStarted',
+            turnId: turnFromC,
+            queuedMessageId: msgC,
+            startedAt: '2026-12-02T11:50:01.000Z',
+            message: { text: 'Item C', origin: { kind: MessageKind.User }, _meta: { taskcontinuumActor: f.caller } },
+          })
+        })
+      }
+    })
+    await expect(
+      connA.updatePendingMessage(msgA, { expectedKind: 'queued', text: 'Updated A after C jumped ahead' }, async () => {}),
+    ).rejects.toMatchObject({ reason: 'unconfirmed' })
+    await connA.removePendingMessage(msgB, 'queued', async () => {})
+    await vi.waitFor(() => expect(connA.view.chat?.queuedMessages?.map((m) => m.id)).toEqual([msgA]))
+
+    // 3. 34 subsequent queued-and-Owner-cancelled messages MUST NEVER evict `msgA`'s live caller tool relay!
+    for (let i = 0; i < 34; i++) {
+      const transientId = randomUUID()
+      await connA.setPendingMessage(transientId, 'queued', `Transient ${i}`, undefined, async () => {}, f.caller)
+      await f.ownerConnection.removePendingMessage(transientId, 'queued', async () => {})
+    }
+    await vi.waitFor(() => expect(connA.view.chat?.queuedMessages?.map((m) => m.id)).toEqual([msgA]))
+
+    // Now promote `msgA` into its own turn and verify `relayA` executes and `relayB` never runs!
+    const turnFromA = randomUUID()
+    f.host.action({ type: 'chat/turnComplete', turnId: turnFromC, duration: 10 })
+    f.host.action({
+      type: 'chat/turnStarted',
+      turnId: turnFromA,
+      queuedMessageId: msgA,
+      startedAt: '2026-12-02T11:50:05.000Z',
+      message: { text: 'Updated A after C jumped ahead', origin: { kind: MessageKind.User }, _meta: { taskcontinuumActor: f.caller } },
+    })
+    await vi.waitFor(() => expect(connA.view.chat?.activeTurn?.id).toBe(turnFromA))
+
+    const toolCallId = randomUUID()
+    f.host.sessionAction({
+      type: 'session/inputNeededSet',
+      request: {
+        kind: 'toolClientExecution' as SessionInputRequestKind.ToolClientExecution,
+        id: toolCallId,
+        turnId: turnFromA,
+        clientId,
+        chat: f.target.chatId,
+        toolCall: {
+          status: 'running' as ToolCallStatus.Running,
+          toolCallId,
+          toolName: 'taskcontinuum_collaboration_list_sessions',
+          displayName: 'List sessions',
+          invocationMessage: 'Listing sessions',
+          confirmed: 'not-needed' as never,
+          contributor: { kind: 'client' as ToolCallContributorKind.Client, clientId },
+          toolInput: '{}',
+        },
+      },
+    })
+    await vi.waitFor(() => {
+      const done = (f.host.dispatches as ChatToolCallCompleteAction[]).find(
+        (item) => item.type === 'chat/toolCallComplete' && item.toolCallId === toolCallId,
+      )
+      expect(done?.result).toMatchObject({ success: true, structuredContent: { result: { fromCallerA: true } } })
+    })
+    expect(relayA).toHaveBeenCalledOnce()
+    expect(relayB).not.toHaveBeenCalled()
   })
 })

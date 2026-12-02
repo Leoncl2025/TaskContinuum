@@ -231,6 +231,7 @@ export function registerAgentHostBridge(
         || actionType === 'chat/toolCallResultConfirmed'
         || actionType === 'chat/pendingMessageSet'
         || actionType === 'chat/pendingMessageRemoved'
+        || actionType === 'chat/queuedMessagesReordered'
         || actionType === 'chat/configChanged'
         || actionType === 'session/inputNeededSet'
         || actionType === 'session/inputNeededRemoved'
@@ -388,7 +389,8 @@ export function registerAgentHostBridge(
     const update = agentHostPendingUpdateSchema.parse(updateValue)
     const { connection, release } = await acquire(event, window, root, target)
     try {
-      await connection.updatePendingMessage(id, update, () => current(event, window, root, target))
+      const actor = await resolveActor(root)
+      await connection.updatePendingMessage(id, update, () => current(event, window, root, target), undefined, actor)
     } finally { release() }
   })
   handleDesktopOperation(ipcMain, 'agent-host:remove-pending-message', async (event, value: unknown, idValue: unknown, kindValue: unknown) => {

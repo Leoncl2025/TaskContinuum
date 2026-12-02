@@ -757,6 +757,7 @@ export function attachAgentHostGateway(server: Server, options: AgentHostGateway
                       parsedUpdate,
                       async () => { await requestAuthorization(true) },
                       { relay: detachTools ? relayTool : undefined },
+                      access.actor,
                     )
                     result = { status: 'accepted' }
                   } else {
