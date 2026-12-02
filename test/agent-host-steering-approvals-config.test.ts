@@ -1769,6 +1769,8 @@ describe('AHP 1.1 steering, queueing, remote approvals/elicitations, and per-cha
 
     let holdAllCallerActionsAfterRemove = false
     let holdAfterRemoveId: string | undefined
+    let holdCallerRelayReleases = false
+    const heldRelayReleases: Awaited<ReturnType<Awaited<ReturnType<typeof connectAgentHostWebSocket>>['recv']>>[] = []
     let wakeCallerHeld: (() => void) | undefined
     const callerHeldFrames: Awaited<ReturnType<Awaited<ReturnType<typeof connectAgentHostWebSocket>>['recv']>>[] = []
     const callerConn = new AgentHostConnection(
@@ -1790,6 +1792,7 @@ describe('AHP 1.1 steering, queueing, remote approvals/elicitations, and per-cha
           close: () => inner.close(),
           async recv() {
             while (true) {
+              if (!holdCallerRelayReleases && heldRelayReleases.length > 0) return heldRelayReleases.shift()!
               if (!holdAllCallerActionsAfterRemove && callerHeldFrames.length > 0) return callerHeldFrames.shift()!
               const raced = await Promise.race([
                 nextInner().then((frame) => ({ kind: 'frame' as const, frame })),
@@ -1797,7 +1800,11 @@ describe('AHP 1.1 steering, queueing, remote approvals/elicitations, and per-cha
               ])
               if (raced.kind === 'wake') continue
               const frame = raced.frame
-              if (!frame) return callerHeldFrames.shift() ?? null
+              if (!frame) return heldRelayReleases.shift() ?? callerHeldFrames.shift() ?? null
+              if (holdCallerRelayReleases && frame.kind === 'text' && frame.text.includes('"method":"taskcontinuum/tools/pendingRelayReleased"')) {
+                heldRelayReleases.push(frame)
+                continue
+              }
               if (frame.kind === 'text' && frame.text.includes('"method":"action"')) {
                 if (holdAllCallerActionsAfterRemove) {
                   callerHeldFrames.push(frame)
@@ -1965,12 +1972,116 @@ describe('AHP 1.1 steering, queueing, remote approvals/elicitations, and per-cha
         callerConn.updatePendingMessage(idRejected, { expectedKind: 'queued', text: `Rejected edit ${i}` }, async () => {}),
       ).rejects.toMatchObject({ reason: 'unconfirmed' })
     }
+    // Include a LATE explicit rejection (after Phase 2 timeout) and verify ALL Owner & Remote sets (including editProbePendingIds & unconfirmedPendingIds) hit 0!
+    const idLateRejected = randomUUID()
+    await callerConn.setPendingMessage(idLateRejected, 'queued', 'Will reject Phase 2 after timeout', undefined, async () => {}, caller)
+    delayOwnerNativeEchoForId = idLateRejected
+    host.beforeNextChatDispatch((dispatched) => {
+      if (dispatched.type === 'chat/pendingMessageRemoved' && dispatched.id === idLateRejected) {
+        host.beforeNextChatDispatch((phase2) => {
+          if (phase2.type === 'chat/pendingMessageSet' && phase2.id === idLateRejected) {
+            host.rejectNextChatDispatch('Late Phase 2 rejection')
+          }
+        })
+      }
+    })
+    await expect(
+      callerConn.updatePendingMessage(idLateRejected, { expectedKind: 'queued', text: 'Late rejected Phase 2' }, async () => {}),
+    ).rejects.toMatchObject({ reason: 'unconfirmed' })
+    delayOwnerNativeEchoForId = undefined
+    wakeOwnerDelayedEcho?.()
+
     await vi.waitFor(() => {
-      const ownerActive = (ownerConnection as unknown as { current?: { remotePendingRelays?: Map<string, unknown> } }).current
+      const ownerActive = (ownerConnection as unknown as {
+        current?: {
+          remotePendingRelays?: Map<string, unknown>
+          editProbePendingIds?: Set<string>
+          unconfirmedPendingIds?: Set<string>
+        }
+      }).current
       const callerActive = (callerConn as unknown as { current?: { sentPendingIds?: Set<string> } }).current
       expect((host.snapshot(target.chatId).state as ChatState).queuedMessages ?? []).toEqual([])
       expect(ownerActive?.remotePendingRelays?.size ?? 0).toBe(0)
+      expect(ownerActive?.editProbePendingIds?.size ?? 0).toBe(0)
+      expect(ownerActive?.unconfirmedPendingIds?.size ?? 0).toBe(0)
       expect(callerActive?.sentPendingIds?.size ?? 0).toBe(0)
     })
+
+    // Scenario 4 (Generation-bound release token):
+    // Edit on `idRequeue` is explicitly rejected in Phase 2 while `pendingRelayReleased` is still in flight;
+    // client re-queues the SAME `idRequeue` (minting a fresh `relayToken`) BEFORE the old `pendingRelayReleased` arrives,
+    // and the old `pendingRelayReleased` arrives BEFORE the new `chat/pendingMessageSet` echo —
+    // the new registration MUST survive and execute its tool call cleanly!
+    const idRequeue = randomUUID()
+    await callerConn.setPendingMessage(idRequeue, 'queued', 'First generation', undefined, async () => {}, caller)
+    await vi.waitFor(() => expect(callerConn.view.chat?.queuedMessages?.map((m) => m.id)).toEqual([idRequeue]))
+
+    holdCallerRelayReleases = true
+    host.beforeNextChatDispatch((dispatched) => {
+      if (dispatched.type === 'chat/pendingMessageRemoved' && dispatched.id === idRequeue) {
+        host.beforeNextChatDispatch((phase2) => {
+          if (phase2.type === 'chat/pendingMessageSet' && phase2.id === idRequeue) {
+            host.rejectNextChatDispatch('Phase 2 rejected on first generation')
+          }
+        })
+      }
+    })
+    await expect(
+      callerConn.updatePendingMessage(idRequeue, { expectedKind: 'queued', text: 'Rejected edit gen 1' }, async () => {}),
+    ).rejects.toMatchObject({ reason: 'unconfirmed' })
+    await vi.waitFor(() => {
+      expect(callerConn.view.chat?.queuedMessages ?? []).toEqual([])
+      expect(heldRelayReleases.length).toBeGreaterThanOrEqual(1)
+    })
+
+    // Hold new action echoes on callerConn while re-queueing the SAME `idRequeue`!
+    holdAllCallerActionsAfterRemove = true
+    await callerConn.setPendingMessage(idRequeue, 'queued', 'Second generation same ID', undefined, async () => {}, caller)
+    // Deliver the OLD generation's `pendingRelayReleased` BEFORE the new `chat/pendingMessageSet` echo!
+    holdCallerRelayReleases = false
+    wakeCallerHeld?.()
+    await vi.waitFor(() => expect(heldRelayReleases).toHaveLength(0))
+    // Now deliver the new `chat/pendingMessageSet` echo!
+    holdAllCallerActionsAfterRemove = false
+    wakeCallerHeld?.()
+    await vi.waitFor(() => expect(callerConn.view.chat?.queuedMessages?.map((m) => m.id)).toEqual([idRequeue]))
+
+    const turnFromRequeue = randomUUID()
+    host.action({ type: 'chat/turnComplete', turnId: turnFromB, duration: 10 })
+    host.action({
+      type: 'chat/turnStarted',
+      turnId: turnFromRequeue,
+      queuedMessageId: idRequeue,
+      startedAt: '2026-12-02T12:00:10.000Z',
+      message: { text: 'Second generation same ID', origin: { kind: MessageKind.User }, _meta: { taskcontinuumActor: caller } },
+    })
+    const toolCallRequeue = randomUUID()
+    host.sessionAction({
+      type: 'session/inputNeededSet',
+      request: {
+        kind: 'toolClientExecution' as SessionInputRequestKind.ToolClientExecution,
+        id: toolCallRequeue,
+        turnId: turnFromRequeue,
+        clientId,
+        chat: target.chatId,
+        toolCall: {
+          status: 'running' as ToolCallStatus.Running,
+          toolCallId: toolCallRequeue,
+          toolName: 'taskcontinuum_collaboration_list_sessions',
+          displayName: 'List sessions',
+          invocationMessage: 'Listing sessions',
+          confirmed: 'not-needed' as never,
+          contributor: { kind: 'client' as ToolCallContributorKind.Client, clientId },
+          toolInput: '{}',
+        },
+      },
+    })
+    await vi.waitFor(() => {
+      const done = (host.dispatches as ChatToolCallCompleteAction[]).find(
+        (item) => item.type === 'chat/toolCallComplete' && item.toolCallId === toolCallRequeue,
+      )
+      expect(done?.result).toMatchObject({ success: true, structuredContent: { result: { survived: true } } })
+    })
+    expect(relayCaller).toHaveBeenCalledTimes(3)
   })
 })

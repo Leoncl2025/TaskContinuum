@@ -98,7 +98,7 @@ import { taskContinuumToolFailure } from './taskContinuumTools'
 
 export type AgentHostEvent =
   | { type: 'action'; envelope: ActionEnvelope; editProbeRemoval?: boolean }
-  | { type: 'pending-relay-released'; id: string; serverSeq: number }
+  | { type: 'pending-relay-released'; id: string; serverSeq: number; relayToken?: string }
   | { type: 'snapshot'; snapshot: Snapshot }
   | { type: 'state' | 'history-progress' }
 export function isAgentHostTurnBoundary(event: AgentHostEvent): boolean {
@@ -124,14 +124,16 @@ type ActiveConnection = {
   remoteTurn?: { id: string; relay?: RelayToolToCaller }
   sentTurn?: { id: string; calls: Set<string>; running: number }
   remotePendingRelays?: Map<string, RelayToolToCaller>
+  remotePendingRelayTokens?: Map<string, Set<string>>
   sentPendingIds?: Set<string>
+  sentPendingRelayTokens?: Map<string, string>
   seenOnStreamPendingIds?: Set<string>
   editProbePendingIds?: Set<string>
   unconfirmedPendingIds?: Set<string>
   recentServerDequeuedIds?: Set<string>
   inFlightNativePendingSets?: Map<string, Set<number>>
   lastPendingSetSeq?: Map<string, number>
-  deferredRelayReleases?: Map<string, number>
+  deferredRelayReleases?: Map<string, { serverSeq: number; relayToken?: string }[]>
   nativeActionGuards?: Map<number, InternalNativeActionGuard>
 }
 
@@ -420,6 +422,7 @@ export class AgentHostConnection {
       for (const candidateId of [...active.sentPendingIds]) {
         if (active.seenOnStreamPendingIds?.has(candidateId) && !liveIds.has(candidateId)) {
           active.sentPendingIds.delete(candidateId)
+          active.sentPendingRelayTokens?.delete(candidateId)
           active.seenOnStreamPendingIds.delete(candidateId)
         }
       }
@@ -428,6 +431,7 @@ export class AgentHostConnection {
       for (const candidateId of [...active.remotePendingRelays.keys()]) {
         if (active.seenOnStreamPendingIds?.has(candidateId) && !liveIds.has(candidateId)) {
           active.remotePendingRelays.delete(candidateId)
+          active.remotePendingRelayTokens?.delete(candidateId)
           active.seenOnStreamPendingIds.delete(candidateId)
         }
       }
@@ -445,33 +449,52 @@ export class AgentHostConnection {
     ) {
       return
     }
-    const hadTrackedRelay = Boolean(
-      active.sentPendingIds?.delete(id)
-      || active.remotePendingRelays?.delete(id)
-      || active.seenOnStreamPendingIds?.delete(id)
-      || active.editProbePendingIds?.delete(id)
-      || active.unconfirmedPendingIds?.delete(id),
-    )
+    const deletedSent = Boolean(active.sentPendingIds?.delete(id))
+    const deletedRemote = Boolean(active.remotePendingRelays?.delete(id))
+    const deletedSeen = Boolean(active.seenOnStreamPendingIds?.delete(id))
+    const deletedProbe = Boolean(active.editProbePendingIds?.delete(id))
+    const deletedUnconfirmed = Boolean(active.unconfirmedPendingIds?.delete(id))
+    active.sentPendingRelayTokens?.delete(id)
+    const tokens = [...(active.remotePendingRelayTokens?.get(id) ?? [])]
+    active.remotePendingRelayTokens?.delete(id)
     active.lastPendingSetSeq?.delete(id)
+    const hadTrackedRelay = deletedSent || deletedRemote || deletedSeen || deletedProbe || deletedUnconfirmed
     if (hadTrackedRelay && this.isNative) {
-      this.emit({ type: 'pending-relay-released', id, serverSeq: this.lastAcceptedChatSeq })
+      if (tokens.length > 0) {
+        for (const relayToken of tokens) {
+          this.emit({ type: 'pending-relay-released', id, serverSeq: this.lastAcceptedChatSeq, relayToken })
+        }
+      } else {
+        this.emit({ type: 'pending-relay-released', id, serverSeq: this.lastAcceptedChatSeq })
+      }
     }
   }
 
-  private applyPendingRelayRelease(active: ActiveConnection, id: string, serverSeq: number): void {
+  private applyPendingRelayRelease(active: ActiveConnection, id: string, serverSeq: number, relayToken?: string): void {
     if (this.current !== active) return
+    const currentToken = active.sentPendingRelayTokens?.get(id)
+    if (relayToken !== undefined && currentToken !== undefined && currentToken !== relayToken) {
+      return
+    }
     if (this.chat.lastSequence < serverSeq) {
       active.deferredRelayReleases ??= new Map()
       if (!active.deferredRelayReleases.has(id) && active.deferredRelayReleases.size >= MAX_PENDING_CHAT_MESSAGES * 4) {
         active.deferredRelayReleases.delete(active.deferredRelayReleases.keys().next().value!)
       }
-      active.deferredRelayReleases.set(id, Math.max(serverSeq, active.deferredRelayReleases.get(id) ?? -1))
+      const list = active.deferredRelayReleases.get(id) ?? []
+      if (list.length < 8) {
+        list.push({ serverSeq, ...(relayToken ? { relayToken } : {}) })
+        active.deferredRelayReleases.set(id, list)
+      }
       return
     }
-    active.deferredRelayReleases?.delete(id)
     const lastSetSeq = active.lastPendingSetSeq?.get(id) ?? -1
-    if (lastSetSeq <= serverSeq && !this.chat.findPendingMessage(id) && !this.chat.hasConsumedPendingMessage(id)) {
+    const matchesRegistration = relayToken !== undefined
+      ? currentToken === relayToken
+      : lastSetSeq <= serverSeq && !this.chat.findPendingMessage(id) && !this.chat.hasConsumedPendingMessage(id)
+    if (matchesRegistration && !this.chat.hasConsumedPendingMessage(id)) {
       active.sentPendingIds?.delete(id)
+      active.sentPendingRelayTokens?.delete(id)
       active.seenOnStreamPendingIds?.delete(id)
       active.editProbePendingIds?.delete(id)
       active.unconfirmedPendingIds?.delete(id)
@@ -482,7 +505,7 @@ export class AgentHostConnection {
   private receivePendingRelayReleased(active: ActiveConnection, value: unknown): { ok: true } {
     const parsed = pendingRelayReleasedSchema.safeParse(value)
     if (parsed.success && parsed.data.channel === this.target.chatId) {
-      this.applyPendingRelayRelease(active, parsed.data.id, parsed.data.serverSeq)
+      this.applyPendingRelayRelease(active, parsed.data.id, parsed.data.serverSeq, parsed.data.relayToken)
     }
     return { ok: true }
   }
@@ -551,7 +574,7 @@ export class AgentHostConnection {
   private async dispatchInteractiveChatAction(
     active: ActiveConnection,
     action: Parameters<AhpClient['dispatch']>[1],
-    options?: { expectedTurnId?: string; captureBeforeApply?: () => void },
+    options?: { expectedTurnId?: string; relayToken?: string; captureBeforeApply?: () => void },
   ): Promise<void> {
     if (this.isGateway) {
       if (!this.supportsInteractiveActions) {
@@ -565,6 +588,7 @@ export class AgentHostConnection {
             channel: this.target.chatId,
             action,
             ...(options?.expectedTurnId ? { expectedTurnId: options.expectedTurnId } : {}),
+            ...(options?.relayToken ? { relayToken: options.relayToken } : {}),
           }),
           AbortSignal.timeout(this.confirmationTimeoutMs),
         )
@@ -1162,7 +1186,9 @@ export class AgentHostConnection {
               active.editProbePendingIds.add(removedPendingId)
             } else {
               active.sentPendingIds?.delete(removedPendingId)
+              active.sentPendingRelayTokens?.delete(removedPendingId)
               active.remotePendingRelays?.delete(removedPendingId)
+              active.remotePendingRelayTokens?.delete(removedPendingId)
               active.recentServerDequeuedIds?.delete(removedPendingId)
               active.seenOnStreamPendingIds?.delete(removedPendingId)
               active.editProbePendingIds?.delete(removedPendingId)
@@ -1176,7 +1202,9 @@ export class AgentHostConnection {
             active.unconfirmedPendingIds?.delete(setAction.id)
             if (setAction.kind === 'steering') {
               active.sentPendingIds?.delete(setAction.id)
+              active.sentPendingRelayTokens?.delete(setAction.id)
               active.remotePendingRelays?.delete(setAction.id)
+              active.remotePendingRelayTokens?.delete(setAction.id)
               active.recentServerDequeuedIds?.delete(setAction.id)
               active.seenOnStreamPendingIds?.delete(setAction.id)
               active.lastPendingSetSeq?.delete(setAction.id)
@@ -1204,6 +1232,8 @@ export class AgentHostConnection {
               active.editProbePendingIds?.delete(consumedId)
               active.unconfirmedPendingIds?.delete(consumedId)
               active.lastPendingSetSeq?.delete(consumedId)
+              active.sentPendingRelayTokens?.delete(consumedId)
+              active.remotePendingRelayTokens?.delete(consumedId)
             }
             if (consumedId && active.sentPendingIds?.delete(consumedId)) {
               active.sentTurn = { id: startedAction.turnId, calls: new Set(), running: 0 }
@@ -1227,9 +1257,14 @@ export class AgentHostConnection {
           if (this.historyPage?.totalTurns !== undefined) this.historyPage.totalTurns += this.chat.completedTurns - previousCount
           this.refreshTerminals()
           if (active.deferredRelayReleases?.size) {
-            for (const [relId, relSeq] of [...active.deferredRelayReleases]) {
-              if (this.chat.lastSequence >= relSeq) {
-                this.applyPendingRelayRelease(active, relId, relSeq)
+            for (const [relId, entries] of [...active.deferredRelayReleases]) {
+              const remaining = entries.filter((entry) => this.chat.lastSequence < entry.serverSeq)
+              if (remaining.length > 0) active.deferredRelayReleases.set(relId, remaining)
+              else active.deferredRelayReleases.delete(relId)
+              for (const entry of entries) {
+                if (this.chat.lastSequence >= entry.serverSeq) {
+                  this.applyPendingRelayRelease(active, relId, entry.serverSeq, entry.relayToken)
+                }
               }
             }
           }
@@ -1602,7 +1637,7 @@ export class AgentHostConnection {
     actor?: { clientId: string; machineName: string; username?: string; displayName?: string },
     model?: ModelSelection,
     collaboration?: TaskContinuumCollaborationMeta,
-    remoteOrigin?: { relay?: RelayToolToCaller },
+    remoteOrigin?: { relay?: RelayToolToCaller; relayToken?: string },
     rawExpectedTurnId?: string,
   ): Promise<void> {
     const id = agentHostPendingIdSchema.parse(rawId)
@@ -1690,16 +1725,24 @@ export class AgentHostConnection {
       } : undefined
       let addedSentPending = false
       let addedRemoteRelay = false
+      let localRelayToken: string | undefined
       if (kind === 'queued') {
         this.pruneInactivePendingRelays(active)
         if (this.executeRelayedTool && toolRelayCapabilitySchema.safeParse(this.initialized?._meta?.taskcontinuumCollaboration).success) {
+          localRelayToken = randomUUID()
           active.sentPendingIds ??= new Set()
           active.sentPendingIds.add(id)
+          active.sentPendingRelayTokens ??= new Map()
+          active.sentPendingRelayTokens.set(id, localRelayToken)
           addedSentPending = true
         }
         if (remoteOrigin?.relay) {
           active.remotePendingRelays ??= new Map()
           active.remotePendingRelays.set(id, remoteOrigin.relay)
+          if (remoteOrigin.relayToken) {
+            active.remotePendingRelayTokens ??= new Map()
+            active.remotePendingRelayTokens.set(id, new Set([remoteOrigin.relayToken]))
+          }
           addedRemoteRelay = true
         }
       }
@@ -1720,6 +1763,7 @@ export class AgentHostConnection {
           },
         }, {
           ...(targetSteeringTurnId ? { expectedTurnId: targetSteeringTurnId } : {}),
+          ...(localRelayToken ? { relayToken: localRelayToken } : {}),
           captureBeforeApply: () => {
             if (this.chat.findPendingMessage(id) || this.chat.hasTurn(id) || this.chat.hasConsumedPendingMessage(id)) {
               nativeCollisionBeforeApply = true
@@ -1734,8 +1778,16 @@ export class AgentHostConnection {
         })
       } catch (error) {
         const unconfirmed = error instanceof AgentHostInteractiveActionRejectedError && error.reason === 'unconfirmed'
-        if (addedSentPending && !unconfirmed) active.sentPendingIds?.delete(id)
-        if (addedRemoteRelay && !unconfirmed) active.remotePendingRelays?.delete(id)
+        if (addedSentPending && !unconfirmed) {
+          active.sentPendingIds?.delete(id)
+          if (localRelayToken && active.sentPendingRelayTokens?.get(id) === localRelayToken) {
+            active.sentPendingRelayTokens.delete(id)
+          }
+        }
+        if (addedRemoteRelay && !unconfirmed) {
+          active.remotePendingRelays?.delete(id)
+          active.remotePendingRelayTokens?.delete(id)
+        }
         throw error
       }
       if (!isGateway && (nativeCollisionBeforeApply || nativeTurnMismatchBeforeApply)) {
@@ -1758,7 +1810,7 @@ export class AgentHostConnection {
     rawId: string,
     rawUpdate: AgentHostPendingMessageUpdate,
     authorize: () => Promise<void>,
-    remoteOrigin?: { relay?: RelayToolToCaller },
+    remoteOrigin?: { relay?: RelayToolToCaller; relayToken?: string },
     editorActor?: { clientId: string; machineName: string; username?: string; displayName?: string },
   ): Promise<void> {
     const id = agentHostPendingIdSchema.parse(rawId)
@@ -1823,11 +1875,15 @@ export class AgentHostConnection {
       if (this.isGateway) {
         this.pruneInactivePendingRelays(active)
         let addedSentPending = false
+        let localRelayToken = active.sentPendingRelayTokens?.get(id)
         const alreadyTrackedLocally = Boolean(active.sentPendingIds?.has(id))
         if (effectiveKind === 'queued' && !alreadyTrackedLocally
           && this.executeRelayedTool && toolRelayCapabilitySchema.safeParse(this.initialized?._meta?.taskcontinuumCollaboration).success) {
+          localRelayToken = randomUUID()
           active.sentPendingIds ??= new Set()
           active.sentPendingIds.add(id)
+          active.sentPendingRelayTokens ??= new Map()
+          active.sentPendingRelayTokens.set(id, localRelayToken)
           addedSentPending = true
         }
         try {
@@ -1837,6 +1893,7 @@ export class AgentHostConnection {
               this.requestExtension(active, DISPATCH_ACTION_RPC_METHOD, {
                 version: 2,
                 channel: this.target.chatId,
+                ...(localRelayToken ? { relayToken: localRelayToken } : {}),
                 updatePending: {
                   id,
                   expectedKind: update.expectedKind,
@@ -1866,6 +1923,9 @@ export class AgentHostConnection {
           } else if (addedSentPending) {
             // Only undo a registration created by THIS operation; never wipe pre-existing relays when a follow-up edit is rejected!
             active.sentPendingIds?.delete(id)
+            if (localRelayToken && active.sentPendingRelayTokens?.get(id) === localRelayToken) {
+              active.sentPendingRelayTokens.delete(id)
+            }
           }
           throw error
         }
@@ -1987,6 +2047,12 @@ export class AgentHostConnection {
       if (effectiveKind === 'queued' && remoteOrigin?.relay) {
         active.remotePendingRelays ??= new Map()
         active.remotePendingRelays.set(id, remoteOrigin.relay)
+        if (remoteOrigin.relayToken) {
+          active.remotePendingRelayTokens ??= new Map()
+          const set = active.remotePendingRelayTokens.get(id) ?? new Set<string>()
+          set.add(remoteOrigin.relayToken)
+          active.remotePendingRelayTokens.set(id, set)
+        }
         addedRemoteRelay = !hadExistingRemoteRelay
       }
       let phase2TurnMismatch = false
@@ -2068,6 +2134,7 @@ export class AgentHostConnection {
       })
       if (this.isGateway && !this.chat.findPendingMessage(id) && !this.chat.hasConsumedPendingMessage(id)) {
         active.sentPendingIds?.delete(id)
+        active.sentPendingRelayTokens?.delete(id)
       }
     })
   }

@@ -80,10 +80,12 @@ const interactiveActionRpcSchema = z.union([
     channel: z.string().max(512),
     action: z.record(z.string(), z.unknown()),
     expectedTurnId: agentHostTurnIdRefSchema.optional(),
+    relayToken: z.uuid().optional(),
   }).strict(),
   z.object({
     version: z.literal(2).optional(),
     channel: z.string().max(512),
+    relayToken: z.uuid().optional(),
     updatePending: z.object({
       id: agentHostPendingIdSchema,
       expectedKind: agentHostPendingKindSchema,
@@ -236,7 +238,7 @@ export function attachAgentHostGateway(server: Server, options: AgentHostGateway
     let rejectInitialization: ((error: Error) => void) | undefined
     let closed = false
     let queue: ActionEnvelope[] = []
-    let pendingRelayReleases: { id: string; serverSeq: number }[] = []
+    let pendingRelayReleases: { id: string; serverSeq: number; relayToken?: string }[] = []
     let queueBytes = 0
     let queuedEvents = 0
     let flushTimer: ReturnType<typeof setTimeout> | undefined
@@ -377,7 +379,12 @@ export function attachAgentHostGateway(server: Server, options: AgentHostGateway
               jsonrpc: '2.0',
               id: --nextToolRequestId,
               method: PENDING_RELAY_RELEASED_METHOD,
-              params: { channel: target.chatId, id: release.id, serverSeq: release.serverSeq },
+              params: {
+                channel: target.chatId,
+                id: release.id,
+                serverSeq: release.serverSeq,
+                ...(release.relayToken ? { relayToken: release.relayToken } : {}),
+              },
             })
           }
         }
@@ -420,7 +427,11 @@ export function attachAgentHostGateway(server: Server, options: AgentHostGateway
       if (event.type === 'pending-relay-released') {
         if (!detachTools || (!pendingSubscriptions.has(target.chatId) && !subscribed.has(target.chatId))) return
         if (pendingRelayReleases.length < 1024) {
-          pendingRelayReleases.push({ id: event.id, serverSeq: event.serverSeq })
+          pendingRelayReleases.push({
+            id: event.id,
+            serverSeq: event.serverSeq,
+            ...(event.relayToken ? { relayToken: event.relayToken } : {}),
+          })
         }
         urgent = true
         if (!flushing) void flush()
@@ -788,7 +799,10 @@ export function attachAgentHostGateway(server: Server, options: AgentHostGateway
                       pendingId,
                       parsedUpdate,
                       async () => { await requestAuthorization(true) },
-                      { relay: detachTools ? relayTool : undefined },
+                      {
+                        relay: detachTools ? relayTool : undefined,
+                        ...(rpcParams.relayToken ? { relayToken: rpcParams.relayToken } : {}),
+                      },
                       access.actor,
                     )
                     result = { status: 'accepted' }
@@ -815,7 +829,10 @@ export function attachAgentHostGateway(server: Server, options: AgentHostGateway
                         effectiveActor,
                         model,
                         collaboration,
-                        { relay: detachTools ? relayTool : undefined },
+                        {
+                          relay: detachTools ? relayTool : undefined,
+                          ...(rpcParams.relayToken ? { relayToken: rpcParams.relayToken } : {}),
+                        },
                         rpcParams.expectedTurnId,
                       )
                     } else if (rpcParams.expectedTurnId !== undefined) {

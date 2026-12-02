@@ -12,6 +12,7 @@ export const pendingRelayReleasedSchema = z.object({
   channel: agentHostChatIdSchema,
   id: z.string().trim().min(1).max(200),
   serverSeq: z.number().int().min(-1),
+  relayToken: z.uuid().optional(),
 }).strict()
 
 export const toolRelayRequestSchema = z.object({
