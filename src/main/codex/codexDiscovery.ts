@@ -248,19 +248,19 @@ async function findFallbackInstalledBinary(
   return undefined
 }
 
-export async function discoverCodexLaunchTarget(options: CodexDiscoveryOptions = {}): Promise<CodexLaunchTarget | undefined> {
+export async function discoverCodexLaunchTargets(options: CodexDiscoveryOptions = {}): Promise<CodexLaunchTarget[]> {
   const env = options.env ?? process.env
   const platform = options.platform ?? process.platform
   const arch = options.arch ?? process.arch
-  if (env.TASKCONTINUUM_CODEX_DISABLED === '1') return undefined
+  if (env.TASKCONTINUUM_CODEX_DISABLED === '1') return []
 
   const codexHome = resolveCodexHome(env)
   const explicitSocket = env.TASKCONTINUUM_CODEX_SOCKET?.trim()
   if (explicitSocket) {
     if (await isUsableSocketEndpoint(explicitSocket, platform)) {
-      return { kind: 'socket', codexHome, socketPath: explicitSocket }
+      return [{ kind: 'socket', codexHome, socketPath: explicitSocket }]
     }
-    return undefined
+    return []
   }
 
   const explicitPath = (env.TASKCONTINUUM_CODEX_PATH ?? env.CODEX_CLI_PATH)?.trim()
@@ -268,26 +268,35 @@ export async function discoverCodexLaunchTarget(options: CodexDiscoveryOptions =
     const resolved = resolve(explicitPath)
     if (await isUsableFile(resolved, platform)) {
       const binary = await upgradeShimToNativeBinary(resolved, platform, arch)
-      return { kind: 'stdio', codexHome, executablePath: binary }
+      return [{ kind: 'stdio', codexHome, executablePath: binary }]
     }
-    return undefined
+    return []
   }
 
-  // Prefer attaching to an already-running local Codex app-server daemon socket.
+  const candidates: CodexLaunchTarget[] = []
+
+  // Prefer attaching to an already-running local Codex app-server daemon socket,
+  // while keeping stdio binary as automatic fallback if the socket file is stale.
   const controlSocket = defaultCodexControlSocketPath(codexHome)
   if (await isUsableSocketEndpoint(controlSocket, platform)) {
-    return { kind: 'socket', codexHome, socketPath: controlSocket }
+    candidates.push({ kind: 'socket', codexHome, socketPath: controlSocket })
   }
 
   const fromPath = await findExecutableOnPath(env, platform, arch)
   if (fromPath) {
-    return { kind: 'stdio', codexHome, executablePath: fromPath }
+    candidates.push({ kind: 'stdio', codexHome, executablePath: fromPath })
+    return candidates
   }
 
   const fallback = await findFallbackInstalledBinary(env, platform, arch)
   if (fallback) {
-    return { kind: 'stdio', codexHome, executablePath: fallback }
+    candidates.push({ kind: 'stdio', codexHome, executablePath: fallback })
   }
 
-  return undefined
+  return candidates
+}
+
+export async function discoverCodexLaunchTarget(options: CodexDiscoveryOptions = {}): Promise<CodexLaunchTarget | undefined> {
+  const targets = await discoverCodexLaunchTargets(options)
+  return targets[0]
 }

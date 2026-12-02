@@ -24,8 +24,10 @@ import {
   AgentHostQueuedMessageNotFoundError,
   AgentHostTurnNotDispatchedError,
   BOUNDED_QUEUE_DEDUP_CAPABILITY,
+  INTERACTIVE_ACTIONS_CAPABILITY,
   QUEUE_DELIVERY_CAPABILITY,
   REMOVE_QUEUE_METHOD,
+  SUBMIT_INTERACTION_METHOD,
   SUBMIT_QUEUE_METHOD,
   SUBMIT_TURN_METHOD,
   TURN_DELIVERY_CAPABILITY,
@@ -507,7 +509,7 @@ export function attachAgentHostGateway(server: Server, options: AgentHostGateway
                 }
               }
               result = request.method === 'initialize'
-                ? { ...connection.handshake, snapshots: ready.map((item) => item.snapshot), _meta: { ...TURN_DELIVERY_CAPABILITY, ...QUEUE_DELIVERY_CAPABILITY, ...BOUNDED_QUEUE_DEDUP_CAPABILITY, taskcontinuumCanSend: initialAccess.canSend, taskcontinuumModelSelection: true, taskcontinuumModelConfig: true, taskcontinuumStreamedSendValidation: true, taskcontinuumChunkedChatSnapshot: snapshotStore.capability, taskcontinuumPagedChatHistory: { version: 1 }, taskcontinuumChatSnapshotCache: { version: 1 }, taskcontinuumCollaboration: { version: 1, nativeSource: true, ...(detachTools ? TOOL_RELAY_CAPABILITY : {}) } } }
+                ? { ...connection.handshake, snapshots: ready.map((item) => item.snapshot), _meta: { ...TURN_DELIVERY_CAPABILITY, ...QUEUE_DELIVERY_CAPABILITY, ...BOUNDED_QUEUE_DEDUP_CAPABILITY, ...INTERACTIVE_ACTIONS_CAPABILITY, taskcontinuumCanSend: initialAccess.canSend, taskcontinuumModelSelection: true, taskcontinuumModelConfig: true, taskcontinuumStreamedSendValidation: true, taskcontinuumChunkedChatSnapshot: snapshotStore.capability, taskcontinuumPagedChatHistory: { version: 1 }, taskcontinuumChatSnapshotCache: { version: 1 }, taskcontinuumCollaboration: { version: 1, nativeSource: true, ...(detachTools ? TOOL_RELAY_CAPABILITY : {}) } } }
                 : { type: 'snapshot', snapshots: ready.map((item) => item.snapshot) }
             } else if (request.method === 'ping') {
               z.object({ channel: z.literal('ahp-root://') }).strict().parse(request.params)
@@ -565,11 +567,13 @@ export function attachAgentHostGateway(server: Server, options: AgentHostGateway
               || request.method === SUBMIT_TURN_METHOD
               || request.method === SUBMIT_QUEUE_METHOD
               || request.method === REMOVE_QUEUE_METHOD
+              || request.method === SUBMIT_INTERACTION_METHOD
             ) {
               const acknowledgeDelivery = request.method === SUBMIT_TURN_METHOD
               const acknowledgeQueue = request.method === SUBMIT_QUEUE_METHOD
               const acknowledgeRemoveQueue = request.method === REMOVE_QUEUE_METHOD
-              const structuredSubmission = acknowledgeDelivery || acknowledgeQueue || acknowledgeRemoveQueue
+              const acknowledgeInteraction = request.method === SUBMIT_INTERACTION_METHOD
+              const structuredSubmission = acknowledgeDelivery || acknowledgeQueue || acknowledgeRemoveQueue || acknowledgeInteraction
               const rawAction = typeof request.params.action === 'object' && request.params.action !== null
                 ? request.params.action as Record<string, unknown>
                 : undefined
@@ -591,11 +595,18 @@ export function attachAgentHostGateway(server: Server, options: AgentHostGateway
                 if (acknowledgeDelivery && (id === undefined || params.action.type !== 'chat/turnStarted')) {
                   throw new Error('Turn submission requires a request ID and a turn-start action.')
                 }
-                if (acknowledgeQueue && (id === undefined || params.action.type !== 'chat/pendingMessageSet')) {
+                if (acknowledgeQueue && (id === undefined || params.action.type !== 'chat/pendingMessageSet' || params.action.kind !== 'queued')) {
                   throw new Error('Queued submission requires a request ID and a pendingMessageSet action.')
                 }
                 if (acknowledgeRemoveQueue && (id === undefined || params.action.type !== 'chat/pendingMessageRemoved')) {
                   throw new Error('Queued removal requires a request ID and a pendingMessageRemoved action.')
+                }
+                if (acknowledgeInteraction && (
+                  id === undefined
+                  || !['chat/toolCallConfirmed', 'chat/toolCallResultConfirmed', 'chat/inputCompleted', 'chat/pendingMessageSet'].includes(String(params.action.type))
+                )) {
+                  throw new Error('Interactive action submission requires a request ID and a supported interactive action.')
+                }
                 }
                 if (params.channel === target.sessionId && params.action.type === 'session/titleChanged') {
                   const action = z.object({ type: z.literal('session/titleChanged'), title: z.string().trim().min(1).max(200) }).strict().parse(params.action)
@@ -657,7 +668,7 @@ export function attachAgentHostGateway(server: Server, options: AgentHostGateway
                       }
                     }, effectiveActor, model, collaboration, { relay: detachTools ? relayTool : undefined, acknowledgeDelivery })
                     if (acknowledgeDelivery) result = { status: 'confirmed', turnId: command.id }
-                  } else if (params.action.type === 'chat/pendingMessageSet') {
+                  } else if (params.action.type === 'chat/pendingMessageSet' && params.action.kind === 'queued') {
                     const action = z.object({
                       type: z.literal('chat/pendingMessageSet'),
                       kind: z.literal('queued'),
@@ -768,10 +779,15 @@ export function attachAgentHostGateway(server: Server, options: AgentHostGateway
                     await connection.steer(command.id, command.text, command.images, async () => { await requestAuthorization(true) }, access.actor)
                   } else throw new Error('This action is not available through the session gateway.')
                 }
-                result ??= {}
+                result ??= acknowledgeInteraction ? { status: 'confirmed' } : {}
               } catch (error) {
                 if (agentHostSizeLimit(error)) throw error
-                if (acknowledgeDelivery && candidateTurnId) {
+                if (acknowledgeInteraction && id !== undefined) {
+                  result = {
+                    status: 'rejected',
+                    reason: step === 'authorization' ? 'authorization' : step === 'validation' ? 'validation' : 'unavailable',
+                  }
+                } else if (acknowledgeDelivery && candidateTurnId) {
                   if (!enteredNativeSend) {
                     result = { status: 'rejected', turnId: candidateTurnId, reason: step === 'authorization' ? 'authorization' : 'validation' }
                   } else if (error instanceof AgentHostTurnNotDispatchedError) {

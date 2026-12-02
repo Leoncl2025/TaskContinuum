@@ -2,7 +2,7 @@ import { join } from 'node:path'
 import { z } from 'zod'
 import { readJsonBounded, writeJsonAtomic } from '../shared/storage'
 
-export const codexPermissionsPresetSchema = z.enum(['default', 'auto-review', 'read-only', 'full-access'])
+export const codexPermissionsPresetSchema = z.enum(['default', 'auto-review', 'read-only'])
 export type CodexPermissionsPreset = z.infer<typeof codexPermissionsPresetSchema>
 
 export const codexCollaborationModeSchema = z.enum(['interactive', 'plan'])
@@ -10,7 +10,7 @@ export type CodexCollaborationMode = z.infer<typeof codexCollaborationModeSchema
 
 const sessionEntrySchema = z.object({
   sessionId: z.string().min(1).max(512),
-  threadId: z.string().min(1).max(512),
+  threadId: z.string().max(512),
   cwd: z.string().min(1).max(8192),
   createdAt: z.string().max(100),
   createdViaTc: z.boolean().optional(),
@@ -44,7 +44,7 @@ export class CodexSessionStore {
         const doc = storeDocumentSchema.parse(await readJsonBounded(this.file, 4 * 1024 * 1024))
         for (const entry of doc.sessions) {
           this.bySessionId.set(entry.sessionId, entry)
-          this.byThreadId.set(entry.threadId, entry)
+          if (entry.threadId) this.byThreadId.set(entry.threadId, entry)
         }
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
@@ -55,18 +55,23 @@ export class CodexSessionStore {
     return this.loaded
   }
 
+  allSessions(): CodexPersistedSession[] {
+    return [...this.bySessionId.values()]
+  }
+
   getBySessionId(sessionId: string): CodexPersistedSession | undefined {
     return this.bySessionId.get(sessionId)
   }
 
   getByThreadId(threadId: string): CodexPersistedSession | undefined {
+    if (!threadId) return undefined
     return this.byThreadId.get(threadId)
   }
 
   async upsert(entry: CodexPersistedSession): Promise<void> {
     await this.load()
     const prior = this.bySessionId.get(entry.sessionId)
-    if (prior && prior.threadId !== entry.threadId) {
+    if (prior?.threadId && prior.threadId !== entry.threadId) {
       this.byThreadId.delete(prior.threadId)
     }
     const merged: CodexPersistedSession = {
@@ -80,7 +85,7 @@ export class CodexSessionStore {
       merged.turnMap = Object.fromEntries(turnEntries.slice(-500))
     }
     this.bySessionId.set(merged.sessionId, merged)
-    this.byThreadId.set(merged.threadId, merged)
+    if (merged.threadId) this.byThreadId.set(merged.threadId, merged)
     await this.flush()
   }
 

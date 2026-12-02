@@ -58,10 +58,12 @@ import type {
 import { TransportError } from '@microsoft/agent-host-protocol/client'
 import type { AhpTransport, JsonRpcMessage, TransportFrame } from '@microsoft/agent-host-protocol/client'
 import { CODEX_LOCAL_HOST_ID } from '../../shared/agentHost'
+import { INTERACTIVE_ACTIONS_CAPABILITY, SUBMIT_INTERACTION_METHOD } from '../agentHostDelivery'
 import { canonicalPolicyRoot } from '../linkedSessionPolicy'
-import { CodexAppServerClient, CodexAppServerError } from './codexAppServerClient'
-import type { CodexNotificationMessage, CodexServerRequestMessage } from './codexAppServerClient'
-import { discoverCodexLaunchTarget } from './codexDiscovery'
+import { abortable } from '../shared/abortable'
+import { CodexAppServerClient, CodexAppServerError, CodexRequestExternallyResolvedError } from './codexAppServerClient'
+import type { CodexNotificationMessage, CodexRequestId, CodexServerRequestMessage } from './codexAppServerClient'
+import { discoverCodexLaunchTargets } from './codexDiscovery'
 import type { CodexDiscoveryOptions, CodexLaunchTarget } from './codexDiscovery'
 import { CodexSessionStore, codexCollaborationModeSchema, codexPermissionsPresetSchema } from './codexSessionStore'
 import type { CodexCollaborationMode, CodexPermissionsPreset } from './codexSessionStore'
@@ -183,8 +185,10 @@ function createTransportPair(): { client: AhpTransport; server: InMemoryEndpoint
 
 interface PendingApproval {
   readonly kind: 'command' | 'fileChange' | 'permissions'
+  readonly serverRequestId: CodexRequestId
   readonly turnId: string
   readonly toolCallId: string
+  readonly resultConfirmation: boolean
   readonly requestedPermissions?: Record<string, unknown>
   resolve(decision: { approved: boolean; selectedOptionId?: string; reasonMessage?: string }): void
   reject(error: Error): void
@@ -192,9 +196,11 @@ interface PendingApproval {
 
 interface PendingInput {
   readonly kind: 'userInput' | 'elicitation'
+  readonly serverRequestId: CodexRequestId
   readonly turnId: string
   readonly requestId: string
   readonly questions: readonly ChatInputQuestion[]
+  readonly secretQuestionIds: ReadonlySet<string>
   resolve(result: { response: ChatInputResponseKind; answers?: Record<string, ChatInputAnswer> }): void
   reject(error: Error): void
 }
@@ -224,6 +230,7 @@ interface ManagedCodexSession {
   activeHostTurnId?: string
   activeCodexTurnId?: string
   activeTurnStartedMs?: number
+  readonly cancelledHostTurns: Set<string>
   readonly hostTurnByCodexTurn: Map<string, string>
   readonly codexTurnByHostTurn: Map<string, string>
   readonly itemParts: Map<string, { kind: 'markdown' | 'plan' | 'reasoning' | 'toolCall'; partId: string; terminalResource?: string }>
@@ -231,7 +238,6 @@ interface ManagedCodexSession {
   readonly pendingApprovals: Map<string, PendingApproval>
   readonly pendingInputs: Map<string, PendingInput>
   readonly pendingDynamicTools: Map<string, PendingDynamicTool>
-  readonly acceptedSessionCommands: Set<string>
   readonly tempAttachmentFiles: Set<string>
 }
 
@@ -242,8 +248,8 @@ interface ConnectedAhpPeer {
 }
 
 function resolvePresetPermissions(preset: CodexPermissionsPreset): {
-  approvalPolicy: 'on-request' | 'never'
-  sandbox: 'read-only' | 'workspace-write' | 'danger-full-access'
+  approvalPolicy: 'on-request'
+  sandbox: 'read-only' | 'workspace-write'
   approvalsReviewer: 'user' | 'auto_review'
 } {
   switch (preset) {
@@ -251,8 +257,6 @@ function resolvePresetPermissions(preset: CodexPermissionsPreset): {
       return { approvalPolicy: 'on-request', sandbox: 'workspace-write', approvalsReviewer: 'auto_review' }
     case 'read-only':
       return { approvalPolicy: 'on-request', sandbox: 'read-only', approvalsReviewer: 'user' }
-    case 'full-access':
-      return { approvalPolicy: 'never', sandbox: 'danger-full-access', approvalsReviewer: 'user' }
     case 'default':
     default:
       return { approvalPolicy: 'on-request', sandbox: 'workspace-write', approvalsReviewer: 'user' }
@@ -260,10 +264,9 @@ function resolvePresetPermissions(preset: CodexPermissionsPreset): {
 }
 
 function buildTurnSandboxPolicy(
-  sandbox: 'read-only' | 'workspace-write' | 'danger-full-access',
+  sandbox: 'read-only' | 'workspace-write',
   cwd: string,
 ): Record<string, unknown> {
-  if (sandbox === 'danger-full-access') return { type: 'dangerFullAccess' }
   if (sandbox === 'read-only') return { type: 'readOnly', access: { type: 'fullAccess' }, networkAccess: false }
   return {
     type: 'workspaceWrite',
@@ -344,8 +347,8 @@ function buildModelConfigSchema(
       type: 'string',
       title: 'Permissions',
       description: 'Controls Codex sandbox boundaries and command/file approval behavior.',
-      enum: ['default', 'auto-review', 'read-only', 'full-access'],
-      enumLabels: ['Default (Ask)', 'Auto-Review', 'Read Only', 'Full Access'],
+      enum: ['default', 'auto-review', 'read-only'],
+      enumLabels: ['Default (Ask)', 'Auto-Review', 'Read Only'],
       default: 'default',
     },
   }
@@ -396,6 +399,7 @@ export class CodexAhpHost {
   private readonly sessions = new Map<string, ManagedCodexSession>()
   private readonly sessionIdByThreadId = new Map<string, string>()
   private readonly peers = new Set<ConnectedAhpPeer>()
+  private readonly hostAbort = new AbortController()
   private appClient?: CodexAppServerClient
   private connectingClient?: Promise<CodexAppServerClient>
   private cachedModels?: SessionModelInfo[]
@@ -420,14 +424,14 @@ export class CodexAhpHost {
 
   async checkAvailability(): Promise<{ available: boolean; target?: CodexLaunchTarget; error?: string }> {
     if (this.closed) return { available: false, error: 'Codex harness host is closed.' }
-    const target = await discoverCodexLaunchTarget(this.discoveryOptions)
-    if (!target) {
+    const targets = await discoverCodexLaunchTargets(this.discoveryOptions)
+    if (!targets.length) {
       return {
         available: false,
         error: 'Codex CLI or Codex app-server was not found on this machine. Install @openai/codex or open the Codex client.',
       }
     }
-    return { available: true, target }
+    return { available: true, target: targets[0] }
   }
 
   connectClient(): AhpTransport {
@@ -458,6 +462,7 @@ export class CodexAhpHost {
   async close(): Promise<void> {
     if (this.closed) return
     this.closed = true
+    this.hostAbort.abort(new Error('Codex harness host closed.'))
     for (const peer of [...this.peers]) {
       peer.transport.close()
     }
@@ -466,25 +471,59 @@ export class CodexAhpHost {
       this.abortPendingSessionInteractions(session, new Error('Codex harness host closed.'))
       await this.cleanupSessionTempAttachments(session)
     }
+    const pendingConnect = this.connectingClient
     const client = this.appClient
     this.appClient = undefined
     if (client) await client.close().catch(() => undefined)
+    if (pendingConnect) {
+      await pendingConnect.then((late) => late.close()).catch(() => undefined)
+    }
   }
 
   private async ensureClient(signal?: AbortSignal): Promise<CodexAppServerClient> {
+    if (this.closed) throw new Error('Codex harness host is closed.')
     await this.store.load()
+    if (this.closed) throw new Error('Codex harness host is closed.')
     if (this.appClient && !this.appClient.isClosed) return this.appClient
     if (this.connectingClient) return this.connectingClient
 
     const connectOp = (async () => {
-      const check = await this.checkAvailability()
-      if (!check.available || !check.target) {
-        throw new Error(check.error ?? 'Codex app-server is unavailable.')
+      const combinedSignal = signal ? AbortSignal.any([this.hostAbort.signal, signal]) : this.hostAbort.signal
+      combinedSignal.throwIfAborted()
+      const targets = await discoverCodexLaunchTargets(this.discoveryOptions)
+      if (!targets.length) {
+        throw new Error('Codex CLI or Codex app-server was not found on this machine. Install @openai/codex or open the Codex client.')
       }
-      const client = this.customClientFactory
-        ? await this.customClientFactory(check.target, signal)
-        : await CodexAppServerClient.connect(check.target, { signal, env: this.discoveryOptions.env })
 
+      let connectedClient: CodexAppServerClient | undefined
+      let lastError: unknown
+      for (const candidate of targets) {
+        combinedSignal.throwIfAborted()
+        try {
+          const connectPromise = this.customClientFactory
+            ? this.customClientFactory(candidate, combinedSignal)
+            : CodexAppServerClient.connect(candidate, { signal: combinedSignal, env: this.discoveryOptions.env })
+          void connectPromise.then((late) => {
+            if (this.closed || this.hostAbort.signal.aborted) {
+              void late.close().catch(() => undefined)
+            }
+          }).catch(() => undefined)
+          connectedClient = await abortable(connectPromise, combinedSignal)
+          break
+        } catch (err) {
+          lastError = err
+          if (combinedSignal.aborted) break
+        }
+      }
+      if (!connectedClient) {
+        throw lastError instanceof Error ? lastError : new Error('Codex app-server is unavailable.')
+      }
+      if (this.closed || this.hostAbort.signal.aborted) {
+        await connectedClient.close().catch(() => undefined)
+        throw new Error('Codex harness host is closed.')
+      }
+
+      const client = connectedClient
       client.setServerRequestHandler((request) => this.handleServerRequest(request))
       client.onNotification((notification) => this.handleServerNotification(notification))
       client.onClose((error) => {
@@ -513,6 +552,7 @@ export class CodexAhpHost {
     for (const session of this.sessions.values()) {
       session.resumedInClient = false
       this.abortPendingSessionInteractions(session, new Error(message))
+      void this.cleanupSessionTempAttachments(session)
       if (session.activeHostTurnId) {
         const turnId = session.activeHostTurnId
         const duration = session.activeTurnStartedMs ? Math.max(0, Date.now() - session.activeTurnStartedMs) : 0
@@ -667,6 +707,7 @@ export class CodexAhpHost {
             protocolVersion: '1.0.0',
             serverSeq: this.sequence,
             snapshots,
+            _meta: { ...INTERACTIVE_ACTIONS_CAPABILITY },
           }
           break
         }
@@ -717,7 +758,8 @@ export class CodexAhpHost {
           result = {}
           break
         }
-        case 'dispatchAction': {
+        case 'dispatchAction':
+        case SUBMIT_INTERACTION_METHOD: {
           await this.handleDispatchAction(peer, params)
           result = {}
           break
@@ -861,7 +903,7 @@ export class CodexAhpHost {
         properties: {
           isolation: { type: 'string', enum: ['folder'] },
           mode: { type: 'string', enum: ['interactive', 'plan'] },
-          'codex.permissionsPreset': { type: 'string', enum: ['default', 'auto-review', 'read-only', 'full-access'] },
+          'codex.permissionsPreset': { type: 'string', enum: ['default', 'auto-review', 'read-only'] },
         },
         required: ['isolation'],
       },
@@ -997,7 +1039,7 @@ export class CodexAhpHost {
       })
     }
 
-    // Include newly created TC sessions whose first turn has not materialized a server thread yet.
+    // Include newly created TC sessions (in-memory or persisted before Turn 1) whose first turn has not materialized a server thread yet.
     if (!cursor) {
       for (const session of this.sessions.values()) {
         if (seenSessionIds.has(session.sessionId)) continue
@@ -1011,6 +1053,31 @@ export class CodexAhpHost {
           createdAt: session.createdAt,
           modifiedAt: session.chatState.modifiedAt,
           chats: session.sessionState.chats,
+          ...(workingDirectories ? { workingDirectories } : {}),
+        })
+      }
+      for (const persisted of this.store.allSessions()) {
+        if (persisted.threadId || seenSessionIds.has(persisted.sessionId)) continue
+        seenSessionIds.add(persisted.sessionId)
+        const idSuffix = persisted.sessionId.slice('codex:/'.length)
+        const chatId = `ahp-chat:/codex/${idSuffix}`
+        const title = persisted.title ?? 'New Codex chat'
+        const workingDirectories = persisted.cwd ? [pathToFileURL(persisted.cwd).href] : undefined
+        const chatSummary: ChatSummary = {
+          resource: chatId,
+          title,
+          status: STATUS_IDLE,
+          modifiedAt: persisted.createdAt,
+          ...(workingDirectories ? { workingDirectories } : {}),
+        }
+        items.unshift({
+          resource: persisted.sessionId,
+          provider: 'codex',
+          title,
+          status: STATUS_IDLE,
+          createdAt: persisted.createdAt,
+          modifiedAt: persisted.createdAt,
+          chats: [chatSummary],
           ...(workingDirectories ? { workingDirectories } : {}),
         })
       }
@@ -1085,6 +1152,7 @@ export class CodexAhpHost {
       permissionsPreset: init.permissionsPreset,
       sessionState,
       chatState,
+      cancelledHostTurns: new Set(),
       hostTurnByCodexTurn,
       codexTurnByHostTurn,
       itemParts: new Map(),
@@ -1092,7 +1160,6 @@ export class CodexAhpHost {
       pendingApprovals: new Map(),
       pendingInputs: new Map(),
       pendingDynamicTools: new Map(),
-      acceptedSessionCommands: new Set(),
       tempAttachmentFiles: new Set(),
     }
     if (init.threadId) {
@@ -1591,7 +1658,9 @@ export class CodexAhpHost {
 
     if (actionType === 'chat/turnCancelled') {
       const turnId = typeof action.turnId === 'string' ? action.turnId : ''
-      const codexTurnId = session.codexTurnByHostTurn.get(turnId) ?? session.activeCodexTurnId
+      if (!turnId) return
+      session.cancelledHostTurns.add(turnId)
+      const codexTurnId = session.codexTurnByHostTurn.get(turnId) ?? (session.activeHostTurnId === turnId ? session.activeCodexTurnId : undefined)
       if (session.threadId && codexTurnId) {
         const client = await this.ensureClient()
         await client.request('turn/interrupt', { threadId: session.threadId, turnId: codexTurnId }, 10_000).catch(() => undefined)
@@ -1601,6 +1670,7 @@ export class CodexAhpHost {
         session.activeHostTurnId = undefined
         session.activeCodexTurnId = undefined
         session.activeTurnStartedMs = undefined
+        this.cleanupTurnPendingInteractions(session, turnId, new Error('Turn was cancelled.'))
         this.applyChatAction(session, {
           type: 'chat/turnCancelled' as ChatAction['type'],
           turnId,
@@ -1620,7 +1690,6 @@ export class CodexAhpHost {
         if (!session.activeCodexTurnId || !session.threadId) {
           throw new Error('No active Codex turn is available to steer.')
         }
-        this.applyChatAction(session, action as unknown as ChatAction, origin)
         const client = await this.ensureClient()
         const inputs = await this.buildCodexUserInputs(session, message)
         await client.request('turn/steer', {
@@ -1628,6 +1697,7 @@ export class CodexAhpHost {
           expectedTurnId: session.activeCodexTurnId,
           input: inputs,
         }, 15_000)
+        this.applyChatAction(session, action as unknown as ChatAction, origin)
         this.applyChatAction(session, {
           type: 'chat/pendingMessageRemoved' as ChatAction['type'],
           kind: PENDING_STEERING,
@@ -1646,31 +1716,53 @@ export class CodexAhpHost {
 
     if (actionType === 'chat/toolCallConfirmed' || actionType === 'chat/toolCallResultConfirmed') {
       const toolCallId = typeof action.toolCallId === 'string' ? action.toolCallId : ''
+      const turnId = typeof action.turnId === 'string' ? action.turnId : ''
+      const isResultConfirm = actionType === 'chat/toolCallResultConfirmed'
+      const pending = session.pendingApprovals.get(toolCallId)
+      if (!pending || pending.turnId !== turnId || pending.resultConfirmation !== isResultConfirm) {
+        throw new Error('This tool confirmation is no longer pending or belongs to another turn.')
+      }
       const approved = action.approved === true
       const selectedOptionId = typeof action.selectedOptionId === 'string' ? action.selectedOptionId : undefined
       const reasonMessage = typeof action.reasonMessage === 'string' ? action.reasonMessage : undefined
+      session.pendingApprovals.delete(toolCallId)
       this.applyChatAction(session, action as unknown as ChatAction, origin)
-      const pending = session.pendingApprovals.get(toolCallId)
-      if (pending) {
-        session.pendingApprovals.delete(toolCallId)
-        pending.resolve({ approved, selectedOptionId, reasonMessage })
-      }
+      pending.resolve({ approved, selectedOptionId, reasonMessage })
       this.refreshSessionInputNeededStatus(session)
       return
     }
 
     if (actionType === 'chat/inputCompleted') {
       const requestId = typeof action.requestId === 'string' ? action.requestId : ''
+      const pending = session.pendingInputs.get(requestId)
+      if (!pending || pending.turnId !== session.activeHostTurnId) {
+        throw new Error('This input request is no longer pending.')
+      }
       const response = (action.response as ChatInputResponseKind) ?? INPUT_CANCEL
-      const answers = action.answers && typeof action.answers === 'object' && !Array.isArray(action.answers)
+      const rawAnswers = action.answers && typeof action.answers === 'object' && !Array.isArray(action.answers)
         ? action.answers as Record<string, ChatInputAnswer>
         : undefined
-      this.applyChatAction(session, action as unknown as ChatAction, origin)
-      const pending = session.pendingInputs.get(requestId)
-      if (pending) {
-        session.pendingInputs.delete(requestId)
-        pending.resolve({ response, answers })
+      session.pendingInputs.delete(requestId)
+
+      // Redact secret/password values before storing in ChatState, broadcasting, or caching on disk!
+      let sanitizedAction: Record<string, unknown> = action
+      if (rawAnswers && pending.secretQuestionIds.size > 0) {
+        const redactedAnswers: Record<string, ChatInputAnswer> = {}
+        for (const [qId, ans] of Object.entries(rawAnswers)) {
+          if (pending.secretQuestionIds.has(qId) && ans && ans.state !== 'skipped') {
+            redactedAnswers[qId] = {
+              state: ans.state,
+              value: { kind: 'text' as ChatInputAnswer[' state' extends never ? never : never], value: '[REDACTED]' } as unknown as Extract<ChatInputAnswer, { state: 'submitted' }>['value'],
+            }
+          } else {
+            redactedAnswers[qId] = ans
+          }
+        }
+        sanitizedAction = { ...action, answers: redactedAnswers }
       }
+
+      this.applyChatAction(session, sanitizedAction as unknown as ChatAction, origin)
+      pending.resolve({ response, answers: rawAnswers })
       this.refreshSessionInputNeededStatus(session)
       return
     }
@@ -1835,16 +1927,25 @@ export class CodexAhpHost {
 
       const codexTurnId = turnStartRes?.turn?.id
       if (codexTurnId) {
-        session.activeCodexTurnId = codexTurnId
         session.hostTurnByCodexTurn.set(codexTurnId, turnId)
         session.codexTurnByHostTurn.set(turnId, codexTurnId)
         await this.store.recordTurnMapping(session.sessionId, session.threadId, session.cwd, codexTurnId, turnId)
+        if (session.cancelledHostTurns.has(turnId) || session.activeHostTurnId !== turnId) {
+          await client.request('turn/interrupt', { threadId: session.threadId, turnId: codexTurnId }, 10_000).catch(() => undefined)
+          return
+        }
+        session.activeCodexTurnId = codexTurnId
       }
     } catch (error) {
+      if (session.cancelledHostTurns.has(turnId) || session.activeHostTurnId !== turnId) {
+        await this.cleanupSessionTempAttachments(session)
+        return
+      }
       const duration = session.activeTurnStartedMs ? Math.max(0, Date.now() - session.activeTurnStartedMs) : 0
       session.activeHostTurnId = undefined
       session.activeCodexTurnId = undefined
       session.activeTurnStartedMs = undefined
+      this.cleanupTurnPendingInteractions(session, turnId, new Error('Turn failed to start.'))
       await this.cleanupSessionTempAttachments(session)
       const errMessage = error instanceof Error ? error.message : 'Codex could not start the turn.'
       this.applyChatAction(session, {
@@ -1858,6 +1959,40 @@ export class CodexAhpHost {
       } as ChatAction)
       this.syncChatStatusToSession(session, STATUS_ERROR)
     }
+  }
+
+  private cleanupTurnPendingInteractions(session: ManagedCodexSession, turnId: string, error: Error): void {
+    for (const [key, pending] of session.pendingApprovals) {
+      if (pending.turnId === turnId) {
+        session.pendingApprovals.delete(key)
+        pending.reject(error)
+      }
+    }
+    for (const [key, pending] of session.pendingInputs) {
+      if (pending.turnId === turnId) {
+        session.pendingInputs.delete(key)
+        pending.reject(error)
+      }
+    }
+    for (const [key, pending] of session.pendingDynamicTools) {
+      if (pending.turnId === turnId) {
+        session.pendingDynamicTools.delete(key)
+        pending.reject(error)
+      }
+    }
+  }
+
+  private isNotificationForActiveTurn(session: ManagedCodexSession, codexTurnId: unknown): boolean {
+    if (!session.activeHostTurnId) return false
+    if (typeof codexTurnId !== 'string' || !codexTurnId) return true
+    const mappedHostTurn = session.hostTurnByCodexTurn.get(codexTurnId)
+    if (mappedHostTurn !== undefined) {
+      return mappedHostTurn === session.activeHostTurnId
+    }
+    if (session.activeCodexTurnId !== undefined) {
+      return session.activeCodexTurnId === codexTurnId
+    }
+    return true
   }
 
   private resolveSessionForThread(threadId: unknown): ManagedCodexSession | undefined {
@@ -1876,21 +2011,32 @@ export class CodexAhpHost {
       case 'turn/started': {
         const turnObj = params.turn && typeof params.turn === 'object' ? params.turn as Record<string, unknown> : undefined
         const codexTurnId = typeof turnObj?.id === 'string' ? turnObj.id : undefined
-        if (codexTurnId && session.activeHostTurnId) {
-          session.activeCodexTurnId = codexTurnId
-          session.hostTurnByCodexTurn.set(codexTurnId, session.activeHostTurnId)
-          session.codexTurnByHostTurn.set(session.activeHostTurnId, codexTurnId)
-          void this.store.recordTurnMapping(session.sessionId, session.threadId, session.cwd, codexTurnId, session.activeHostTurnId).catch(() => undefined)
+        if (codexTurnId) {
+          const existingHostTurn = session.hostTurnByCodexTurn.get(codexTurnId)
+          if (existingHostTurn && session.cancelledHostTurns.has(existingHostTurn)) {
+            if (session.threadId && this.appClient && !this.appClient.isClosed) {
+              void this.appClient.request('turn/interrupt', { threadId: session.threadId, turnId: codexTurnId }, 10_000).catch(() => undefined)
+            }
+            break
+          }
+          if (session.activeHostTurnId && (!session.activeCodexTurnId || session.activeCodexTurnId === codexTurnId)) {
+            session.activeCodexTurnId = codexTurnId
+            session.hostTurnByCodexTurn.set(codexTurnId, session.activeHostTurnId)
+            session.codexTurnByHostTurn.set(session.activeHostTurnId, codexTurnId)
+            void this.store.recordTurnMapping(session.sessionId, session.threadId, session.cwd, codexTurnId, session.activeHostTurnId).catch(() => undefined)
+          }
         }
         break
       }
       case 'item/started': {
+        if (!this.isNotificationForActiveTurn(session, params.turnId)) break
         const item = params.item && typeof params.item === 'object' ? params.item as Record<string, unknown> : undefined
         if (item && session.activeHostTurnId) this.handleItemStarted(session, session.activeHostTurnId, item)
         break
       }
       case 'item/agentMessage/delta':
       case 'item/plan/delta': {
+        if (!this.isNotificationForActiveTurn(session, params.turnId)) break
         const itemId = typeof params.itemId === 'string' ? params.itemId : ''
         const delta = typeof params.delta === 'string' ? params.delta : ''
         if (!itemId || !delta || !session.activeHostTurnId) break
@@ -1917,6 +2063,7 @@ export class CodexAhpHost {
       }
       case 'item/reasoning/summaryTextDelta':
       case 'item/reasoning/textDelta': {
+        if (!this.isNotificationForActiveTurn(session, params.turnId)) break
         const itemId = typeof params.itemId === 'string' ? params.itemId : ''
         const delta = typeof params.delta === 'string' ? params.delta : ''
         if (!itemId || !delta || !session.activeHostTurnId) break
@@ -1940,6 +2087,7 @@ export class CodexAhpHost {
         break
       }
       case 'item/commandExecution/outputDelta': {
+        if (!this.isNotificationForActiveTurn(session, params.turnId)) break
         const itemId = typeof params.itemId === 'string' ? params.itemId : ''
         const delta = typeof params.delta === 'string' ? params.delta : ''
         const tracked = session.itemParts.get(itemId)
@@ -1952,6 +2100,7 @@ export class CodexAhpHost {
         break
       }
       case 'item/autoApprovalReview/started': {
+        if (!this.isNotificationForActiveTurn(session, params.turnId)) break
         const itemId = typeof params.targetItemId === 'string' ? params.targetItemId : typeof params.itemId === 'string' ? params.itemId : ''
         if (itemId && session.activeHostTurnId && session.itemParts.get(itemId)?.kind === 'toolCall') {
           this.applyChatAction(session, {
@@ -1966,6 +2115,7 @@ export class CodexAhpHost {
         break
       }
       case 'item/completed': {
+        if (!this.isNotificationForActiveTurn(session, params.turnId)) break
         const item = params.item && typeof params.item === 'object' ? params.item as Record<string, unknown> : undefined
         if (item && session.activeHostTurnId) this.handleItemCompleted(session, session.activeHostTurnId, item)
         break
@@ -2014,8 +2164,31 @@ export class CodexAhpHost {
       }
       case 'serverRequest/resolved': {
         const reqId = params.requestId
-        if (reqId !== undefined) {
-          // If an approval/input was resolved on a sibling client connected to the same daemon, unblock state.
+        if (typeof reqId === 'number' || typeof reqId === 'string') {
+          for (const [key, pending] of session.pendingApprovals) {
+            if (pending.serverRequestId === reqId) {
+              session.pendingApprovals.delete(key)
+              this.applyChatAction(session, {
+                type: 'chat/toolCallConfirmed' as ChatAction['type'],
+                turnId: pending.turnId,
+                toolCallId: pending.toolCallId,
+                approved: true,
+                confirmed: CONFIRM_NOT_NEEDED,
+              } as ChatAction)
+              pending.reject(new CodexRequestExternallyResolvedError())
+            }
+          }
+          for (const [key, pending] of session.pendingInputs) {
+            if (pending.serverRequestId === reqId) {
+              session.pendingInputs.delete(key)
+              this.applyChatAction(session, {
+                type: 'chat/inputCompleted' as ChatAction['type'],
+                requestId: pending.requestId,
+                response: INPUT_ACCEPT,
+              } as ChatAction)
+              pending.reject(new CodexRequestExternallyResolvedError())
+            }
+          }
           this.refreshSessionInputNeededStatus(session)
         }
         break
@@ -2251,6 +2424,8 @@ export class CodexAhpHost {
   }
 
   private handleTurnCompleted(session: ManagedCodexSession, turnObj: Record<string, unknown> | undefined): void {
+    const codexTurnId = typeof turnObj?.id === 'string' ? turnObj.id : undefined
+    if (!this.isNotificationForActiveTurn(session, codexTurnId)) return
     const turnId = session.activeHostTurnId
     if (!turnId) return
     const duration = typeof turnObj?.durationMs === 'number'
@@ -2262,6 +2437,7 @@ export class CodexAhpHost {
     session.activeHostTurnId = undefined
     session.activeCodexTurnId = undefined
     session.activeTurnStartedMs = undefined
+    this.cleanupTurnPendingInteractions(session, turnId, new CodexRequestExternallyResolvedError())
     void this.cleanupSessionTempAttachments(session)
 
     const status = typeof turnObj?.status === 'string' ? turnObj.status : 'completed'
@@ -2325,6 +2501,16 @@ export class CodexAhpHost {
       }
       throw new Error(`No active Codex session for server request: ${method}`)
     }
+    const reqTurnId = typeof params.turnId === 'string' ? params.turnId : undefined
+    if (!this.isNotificationForActiveTurn(session, reqTurnId)) {
+      if (method === 'item/commandExecution/requestApproval' || method === 'item/fileChange/requestApproval') {
+        return { decision: 'decline' }
+      }
+      if (method === 'item/permissions/requestApproval') {
+        return { permissions: {}, scope: 'turn' }
+      }
+      throw new Error(`Stale Codex server request for inactive turn: ${method}`)
+    }
     const turnId = session.activeHostTurnId
 
     if (method === 'item/commandExecution/requestApproval' || method === 'execCommandApproval') {
@@ -2335,9 +2521,6 @@ export class CodexAhpHost {
         : Array.isArray(params.command)
           ? params.command.join(' ')
           : 'shell command'
-      if (command && session.acceptedSessionCommands.has(command)) {
-        return { decision: 'acceptForSession' }
-      }
       const cwd = typeof params.cwd === 'string' ? params.cwd : undefined
       const reason = typeof params.reason === 'string' && params.reason ? params.reason : 'Approve shell command'
 
@@ -2373,15 +2556,16 @@ export class CodexAhpHost {
       const decision = await new Promise<{ approved: boolean; selectedOptionId?: string }>((resolve, reject) => {
         session.pendingApprovals.set(approvalKey, {
           kind: 'command',
+          serverRequestId: request.id,
           turnId,
           toolCallId: approvalKey,
+          resultConfirmation: false,
           resolve,
           reject,
         })
       })
 
       if (decision.approved && decision.selectedOptionId === 'acceptForSession') {
-        if (command) session.acceptedSessionCommands.add(command)
         return { decision: 'acceptForSession' }
       }
       return { decision: decision.approved ? 'accept' : 'decline' }
@@ -2422,8 +2606,10 @@ export class CodexAhpHost {
       const decision = await new Promise<{ approved: boolean; selectedOptionId?: string }>((resolve, reject) => {
         session.pendingApprovals.set(itemId, {
           kind: 'fileChange',
+          serverRequestId: request.id,
           turnId,
           toolCallId: itemId,
+          resultConfirmation: false,
           resolve,
           reject,
         })
@@ -2472,8 +2658,10 @@ export class CodexAhpHost {
       const decision = await new Promise<{ approved: boolean; selectedOptionId?: string }>((resolve, reject) => {
         session.pendingApprovals.set(itemId, {
           kind: 'permissions',
+          serverRequestId: request.id,
           turnId,
           toolCallId: itemId,
+          resultConfirmation: false,
           requestedPermissions,
           resolve,
           reject,
@@ -2492,6 +2680,7 @@ export class CodexAhpHost {
     if (method === 'item/tool/requestUserInput') {
       const requestId = typeof params.itemId === 'string' && params.itemId ? params.itemId : randomUUID()
       const rawQuestions = Array.isArray(params.questions) ? params.questions as Array<Record<string, unknown>> : []
+      const secretQuestionIds = new Set<string>()
       const questions: ChatInputQuestion[] = rawQuestions.map((q, index) => {
         const id = typeof q.id === 'string' && q.id ? q.id : `q_${index}`
         const title = typeof q.header === 'string' && q.header ? q.header : undefined
@@ -2512,6 +2701,7 @@ export class CodexAhpHost {
             })),
           }
         }
+        if (q.isSecret === true) secretQuestionIds.add(id)
         return {
           id,
           ...(title ? { title } : {}),
@@ -2537,9 +2727,11 @@ export class CodexAhpHost {
       const completed = await new Promise<{ response: ChatInputResponseKind; answers?: Record<string, ChatInputAnswer> }>((resolve, reject) => {
         session.pendingInputs.set(requestId, {
           kind: 'userInput',
+          serverRequestId: request.id,
           turnId,
           requestId,
           questions,
+          secretQuestionIds,
           resolve,
           reject,
         })
@@ -2577,6 +2769,7 @@ export class CodexAhpHost {
         ? schemaObj.properties as Record<string, Record<string, unknown>>
         : {}
       const requiredKeys = new Set(Array.isArray(schemaObj?.required) ? schemaObj.required.filter((k): k is string => typeof k === 'string') : [])
+      const secretQuestionIds = new Set<string>()
       const questions: ChatInputQuestion[] = Object.entries(propsObj).map(([key, prop]) => {
         const title = typeof prop.title === 'string' ? prop.title : key
         const desc = typeof prop.description === 'string' ? prop.description : title
@@ -2596,7 +2789,16 @@ export class CodexAhpHost {
             options: prop.enum.map((v) => ({ id: String(v), label: String(v) })),
           }
         }
-        return { id: key, title, message: desc, required: requiredKeys.has(key), kind: QUESTION_TEXT }
+        const isSecret = prop.format === 'password' || prop.writeOnly === true
+        if (isSecret) secretQuestionIds.add(key)
+        return {
+          id: key,
+          title,
+          message: desc,
+          required: requiredKeys.has(key),
+          kind: QUESTION_TEXT,
+          ...(isSecret ? { format: 'password' } : {}),
+        }
       })
 
       this.applyChatAction(session, {
@@ -2613,9 +2815,11 @@ export class CodexAhpHost {
       const completed = await new Promise<{ response: ChatInputResponseKind; answers?: Record<string, ChatInputAnswer> }>((resolve, reject) => {
         session.pendingInputs.set(requestId, {
           kind: 'elicitation',
+          serverRequestId: request.id,
           turnId,
           requestId,
           questions,
+          secretQuestionIds,
           resolve,
           reject,
         })

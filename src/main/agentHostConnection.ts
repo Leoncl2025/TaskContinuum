@@ -4,7 +4,7 @@ import { z } from 'zod'
 import { AhpClient, RpcError } from '@microsoft/agent-host-protocol/client'
 import type { AhpTransport, ServerRequestHandler, Subscription } from '@microsoft/agent-host-protocol/client'
 import { MessageKind, sessionReducer, terminalReducer } from '@microsoft/agent-host-protocol'
-import type { ActionEnvelope, ChatInputCompletedAction, ChatPendingMessageRemovedAction, ChatPendingMessageSetAction, ChatToolCallCompleteAction, ChatToolCallConfirmedAction, ChatToolCallResultConfirmedAction, ChatTurnStartedAction, ChatTurnCancelledAction, InitializeResult, MessageEmbeddedResourceAttachment, ModelSelection, PendingMessageKind, SessionActiveClientRemovedAction, SessionActiveClientSetAction, SessionModelInfo, SessionState, SessionTitleChangedAction, Snapshot, TerminalState } from '@microsoft/agent-host-protocol'
+import type { ActionEnvelope, ChatAction, ChatInputCompletedAction, ChatPendingMessageRemovedAction, ChatPendingMessageSetAction, ChatToolCallCompleteAction, ChatToolCallConfirmedAction, ChatToolCallResultConfirmedAction, ChatTurnStartedAction, ChatTurnCancelledAction, InitializeResult, MessageEmbeddedResourceAttachment, ModelSelection, PendingMessageKind, SessionActiveClientRemovedAction, SessionActiveClientSetAction, SessionModelInfo, SessionState, SessionTitleChangedAction, Snapshot, TerminalState } from '@microsoft/agent-host-protocol'
 import type { AgentHostHistoryTransfer, AgentHostInputSubmission, AgentHostProtocolVersion, AgentHostTarget, AgentHostToolConfirmation, AgentHostView } from '../shared/agentHost'
 import { agentHostProtocolVersions, MAX_QUEUED_CHAT_MESSAGES, MAX_SESSION_TITLE_LENGTH } from '../shared/agentHost'
 import { chatSubmissionSchema } from '../shared/chatAttachments'
@@ -27,11 +27,15 @@ import {
   AgentHostQueuedMessageNotFoundError,
   AgentHostTurnNotDispatchedError,
   BOUNDED_QUEUE_DEDUP_CAPABILITY,
+  INTERACTIVE_ACTIONS_CAPABILITY,
+  interactionReceiptSchema,
+  interactionRejectionMessage,
   QUEUE_DELIVERY_CAPABILITY,
   queueDeliveryReceiptSchema,
   REMOVE_QUEUE_METHOD,
   removeQueuedReceiptSchema,
   SUBMISSION_ID_META_KEY,
+  SUBMIT_INTERACTION_METHOD,
   SUBMIT_QUEUE_METHOD,
   SUBMIT_TURN_METHOD,
   TURN_DELIVERY_CAPABILITY,
@@ -1417,6 +1421,31 @@ export class AgentHostConnection {
     } finally { this.reviewing = false }
   }
 
+  private async dispatchInteractiveAction(active: ActiveConnection, action: Record<string, unknown>): Promise<void> {
+    if (this.isGateway) {
+      if (this.initialized?._meta?.taskcontinuumInteractiveActions !== INTERACTIVE_ACTIONS_CAPABILITY.taskcontinuumInteractiveActions) {
+        throw new Error('Update Task Continuum on the owner device to confirm tool calls, respond to input prompts, or steer active turns.')
+      }
+      const rawReceipt = await abortable(
+        this.requestExtension(active, SUBMIT_INTERACTION_METHOD, { channel: this.target.chatId, action }),
+        AbortSignal.timeout(TURN_CONFIRMATION_TIMEOUT_MS),
+      )
+      const receipt = interactionReceiptSchema.parse(rawReceipt)
+      if (receipt.status === 'rejected') {
+        throw new Error(interactionRejectionMessage(receipt.reason))
+      }
+      return
+    }
+    if (this.initialized?._meta?.taskcontinuumInteractiveActions === INTERACTIVE_ACTIONS_CAPABILITY.taskcontinuumInteractiveActions) {
+      await abortable(
+        this.requestExtension(active, SUBMIT_INTERACTION_METHOD, { channel: this.target.chatId, action }),
+        AbortSignal.timeout(TURN_CONFIRMATION_TIMEOUT_MS),
+      )
+      return
+    }
+    active.client.dispatch(this.target.chatId, action as unknown as ChatAction)
+  }
+
   async steer(
     id: string,
     text: string,
@@ -1450,7 +1479,7 @@ export class AgentHostConnection {
         ...(actor ? { _meta: { taskcontinuumActor: actor } } : {}),
       },
     } as unknown as ChatPendingMessageSetAction
-    active.client.dispatch(this.target.chatId, action)
+    await this.dispatchInteractiveAction(active, action as unknown as Record<string, unknown>)
   }
 
   async confirmToolCall(confirmationInput: AgentHostToolConfirmation, authorize: () => Promise<void>): Promise<void> {
@@ -1468,7 +1497,7 @@ export class AgentHostConnection {
         toolCallId: confirmation.toolCallId,
         approved: confirmation.approved,
       } as unknown as ChatToolCallResultConfirmedAction
-      active.client.dispatch(this.target.chatId, resultAction)
+      await this.dispatchInteractiveAction(active, resultAction as unknown as Record<string, unknown>)
       return
     }
     const action = (confirmation.approved
@@ -1489,7 +1518,7 @@ export class AgentHostConnection {
           ...(confirmation.reasonMessage ? { reasonMessage: confirmation.reasonMessage } : {}),
           ...(confirmation.selectedOptionId ? { selectedOptionId: confirmation.selectedOptionId } : {}),
         }) as unknown as ChatToolCallConfirmedAction
-    active.client.dispatch(this.target.chatId, action)
+    await this.dispatchInteractiveAction(active, action as unknown as Record<string, unknown>)
   }
 
   async respondToInput(submissionInput: AgentHostInputSubmission, authorize: () => Promise<void>): Promise<void> {
@@ -1506,7 +1535,7 @@ export class AgentHostConnection {
       response: submission.response,
       ...(submission.answers ? { answers: submission.answers } : {}),
     } as unknown as ChatInputCompletedAction
-    active.client.dispatch(this.target.chatId, action)
+    await this.dispatchInteractiveAction(active, action as unknown as Record<string, unknown>)
   }
 
   async cancel(turnId: string, authorize: () => Promise<void>): Promise<void> {

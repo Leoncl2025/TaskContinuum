@@ -18,6 +18,7 @@ import { connectLocalAgentHost, discoverAgentHosts } from './agentHostTransport'
 import { canonicalPolicyRoot } from './linkedSessionPolicy'
 import { sessionOwnerSchema } from './repositorySessionLinks'
 import { readJsonBounded } from './shared/storage'
+import { abortable } from './shared/abortable'
 import { logAgentHostDiagnostic } from './agentHostDiagnostics'
 import type { AgentHostDiagnosticDetails } from './agentHostDiagnostics'
 import { agentHostSizeLimit } from './agentHostLimits'
@@ -218,7 +219,10 @@ export class AgentHostRegistry {
       }),
       (async () => {
         if (!this.codexHost) return
-        const check = await this.codexHost.checkAvailability()
+        const check = await abortable(
+          this.codexHost.checkAvailability(),
+          AbortSignal.any([signal, AbortSignal.timeout(2000)]),
+        ).catch(() => ({ available: false, error: 'Local Codex harness availability check timed out.' }))
         current.set(this.codexHost.hostId, {
           hostId: this.codexHost.hostId,
           name: 'Codex Harness (app-server)',
@@ -422,111 +426,115 @@ export class AgentHostRegistry {
     const skipMessage = 'Some local Agent Host sessions could not be read and were skipped.'
     const cleanupMessage = 'Some local Agent Host session subscriptions could not be released.'
     const hostMessage = `A local Agent Host could not be read. Check that it is running and supports ${agentHostProtocolDescription}.`
-    const [endpoints, codexResult] = await Promise.all([
-      discoverAgentHosts(this.discovery),
-      this.listCodexSessions(owner),
-    ])
-    const hostResults = await Promise.all(endpoints.map(async (endpoint) => {
-      const hostSessions: AgentHostSession[] = []
-      const hostWarnings = new Set<string>()
-      const abort = new AbortController()
-      let client: AhpClient | undefined
-      try {
-        client = new AhpClient(await connectLocalAgentHost(endpoint, abort.signal), { requestTimeoutMs: 2500 })
-        client.connect()
-        const activeClient = client
-        const initialized = await activeClient.initialize({ clientId: randomUUID(), protocolVersions: [...agentHostProtocolVersions] })
-        requireAgentHostProtocolVersion(initialized.protocolVersion)
-        let cursor: string | undefined
-        do {
-          const catalog = await activeClient.request('listSessions', { channel: 'ahp-root://', limit: 100, ...(cursor ? { cursor } : {}) })
-          const supportedItems = catalog.items.filter((item) => isSupportedAgentHostProvider(item.provider))
-          const batchSize = 16
-          for (let offset = 0; offset < supportedItems.length && hostSessions.length < 1000; offset += batchSize) {
-            const remainingBudget = 1000 - hostSessions.length
-            const batch = supportedItems.slice(offset, offset + Math.min(batchSize, remainingBudget))
-            const inspected = await Promise.all(batch.map(async (item) => {
-              const summaryChats = (item as { chats?: unknown; modifiedAt?: unknown; createdAt?: unknown }).chats
-              const summaryModifiedAt = (item as { modifiedAt?: unknown }).modifiedAt
-              const summaryCreatedAt = (item as { createdAt?: unknown }).createdAt
-              if (Array.isArray(summaryChats) && typeof summaryModifiedAt === 'string' && summaryModifiedAt) {
+    const vsCodeHostsPromise = (async () => {
+      const endpoints = await discoverAgentHosts(this.discovery)
+      return Promise.all(endpoints.map(async (endpoint) => {
+        const hostSessions: AgentHostSession[] = []
+        const hostWarnings = new Set<string>()
+        const abort = new AbortController()
+        let client: AhpClient | undefined
+        try {
+          client = new AhpClient(await connectLocalAgentHost(endpoint, abort.signal), { requestTimeoutMs: 2500 })
+          client.connect()
+          const activeClient = client
+          const initialized = await activeClient.initialize({ clientId: randomUUID(), protocolVersions: [...agentHostProtocolVersions] })
+          requireAgentHostProtocolVersion(initialized.protocolVersion)
+          let cursor: string | undefined
+          do {
+            const catalog = await activeClient.request('listSessions', { channel: 'ahp-root://', limit: 100, ...(cursor ? { cursor } : {}) })
+            const supportedItems = catalog.items.filter((item) => isSupportedAgentHostProvider(item.provider))
+            const batchSize = 16
+            for (let offset = 0; offset < supportedItems.length && hostSessions.length < 1000; offset += batchSize) {
+              const remainingBudget = 1000 - hostSessions.length
+              const batch = supportedItems.slice(offset, offset + Math.min(batchSize, remainingBudget))
+              const inspected = await Promise.all(batch.map(async (item) => {
+                const summaryChats = (item as { chats?: unknown; modifiedAt?: unknown; createdAt?: unknown }).chats
+                const summaryModifiedAt = (item as { modifiedAt?: unknown }).modifiedAt
+                const summaryCreatedAt = (item as { createdAt?: unknown }).createdAt
+                if (Array.isArray(summaryChats) && typeof summaryModifiedAt === 'string' && summaryModifiedAt) {
+                  try {
+                    const converted: AgentHostSession[] = []
+                    for (const rawChat of summaryChats) {
+                      if (!rawChat || typeof rawChat !== 'object') throw new Error('Invalid summary chat entry.')
+                      const chat = rawChat as { resource?: unknown; title?: unknown; interactivity?: unknown; modifiedAt?: unknown }
+                      if (chat.interactivity === 'hidden') continue
+                      const updatedAt = typeof chat.modifiedAt === 'string' && chat.modifiedAt ? chat.modifiedAt : summaryModifiedAt
+                      converted.push(agentHostSessionSchema.parse({
+                        sessionId: item.resource,
+                        chatId: chat.resource,
+                        owner,
+                        title: ((typeof chat.title === 'string' && chat.title) || item.title || 'Untitled chat').slice(0, 2000),
+                        provider: item.provider,
+                        updatedAt,
+                        ...(typeof summaryCreatedAt === 'string' && summaryCreatedAt ? { createdAt: summaryCreatedAt.slice(0, 100) } : {}),
+                        canSend: chat.interactivity !== 'read-only',
+                      }))
+                    }
+                    return { converted, skipped: false, cleanupFailed: false }
+                  } catch {
+                    return { converted: [] as AgentHostSession[], skipped: true, cleanupFailed: false }
+                  }
+                }
+                let subscribed = false
+                let skipped = false
+                let cleanupFailed = false
+                const converted: AgentHostSession[] = []
                 try {
-                  const converted: AgentHostSession[] = []
-                  for (const rawChat of summaryChats) {
-                    if (!rawChat || typeof rawChat !== 'object') throw new Error('Invalid summary chat entry.')
-                    const chat = rawChat as { resource?: unknown; title?: unknown; interactivity?: unknown; modifiedAt?: unknown }
+                  const result = await activeClient.request('subscribe', { channel: item.resource })
+                  subscribed = true
+                  const state = result.snapshot?.state as SessionState | undefined
+                  if (result.snapshot?.resource !== item.resource || !isSupportedAgentHostProvider(state?.provider) || !Array.isArray(state.chats)) {
+                    throw new Error('The catalog session snapshot could not be verified.')
+                  }
+                  for (const chat of state.chats) {
                     if (chat.interactivity === 'hidden') continue
-                    const updatedAt = typeof chat.modifiedAt === 'string' && chat.modifiedAt ? chat.modifiedAt : summaryModifiedAt
                     converted.push(agentHostSessionSchema.parse({
                       sessionId: item.resource,
                       chatId: chat.resource,
                       owner,
-                      title: ((typeof chat.title === 'string' && chat.title) || item.title || 'Untitled chat').slice(0, 2000),
+                      title: (chat.title || item.title || 'Untitled chat').slice(0, 2000),
                       provider: item.provider,
-                      updatedAt,
+                      updatedAt: chat.modifiedAt,
                       ...(typeof summaryCreatedAt === 'string' && summaryCreatedAt ? { createdAt: summaryCreatedAt.slice(0, 100) } : {}),
                       canSend: chat.interactivity !== 'read-only',
                     }))
                   }
-                  return { converted, skipped: false, cleanupFailed: false }
                 } catch {
-                  return { converted: [] as AgentHostSession[], skipped: true, cleanupFailed: false }
+                  skipped = true
+                  converted.length = 0
+                } finally {
+                  if (subscribed) {
+                    try { await activeClient.unsubscribe(item.resource) }
+                    catch { cleanupFailed = true }
+                  }
                 }
-              }
-              let subscribed = false
-              let skipped = false
-              let cleanupFailed = false
-              const converted: AgentHostSession[] = []
-              try {
-                const result = await activeClient.request('subscribe', { channel: item.resource })
-                subscribed = true
-                const state = result.snapshot?.state as SessionState | undefined
-                if (result.snapshot?.resource !== item.resource || !isSupportedAgentHostProvider(state?.provider) || !Array.isArray(state.chats)) {
-                  throw new Error('The catalog session snapshot could not be verified.')
+                return { converted, skipped, cleanupFailed }
+              }))
+              for (const entry of inspected) {
+                if (entry.skipped) hostWarnings.add(skipMessage)
+                if (entry.cleanupFailed) hostWarnings.add(cleanupMessage)
+                for (const session of entry.converted) {
+                  if (hostSessions.length < 1000) hostSessions.push(session)
                 }
-                for (const chat of state.chats) {
-                  if (chat.interactivity === 'hidden') continue
-                  converted.push(agentHostSessionSchema.parse({
-                    sessionId: item.resource,
-                    chatId: chat.resource,
-                    owner,
-                    title: (chat.title || item.title || 'Untitled chat').slice(0, 2000),
-                    provider: item.provider,
-                    updatedAt: chat.modifiedAt,
-                    ...(typeof summaryCreatedAt === 'string' && summaryCreatedAt ? { createdAt: summaryCreatedAt.slice(0, 100) } : {}),
-                    canSend: chat.interactivity !== 'read-only',
-                  }))
-                }
-              } catch {
-                skipped = true
-                converted.length = 0
-              } finally {
-                if (subscribed) {
-                  try { await activeClient.unsubscribe(item.resource) }
-                  catch { cleanupFailed = true }
-                }
-              }
-              return { converted, skipped, cleanupFailed }
-            }))
-            for (const entry of inspected) {
-              if (entry.skipped) hostWarnings.add(skipMessage)
-              if (entry.cleanupFailed) hostWarnings.add(cleanupMessage)
-              for (const session of entry.converted) {
-                if (hostSessions.length < 1000) hostSessions.push(session)
               }
             }
-          }
-          if (catalog.nextCursor === cursor) break
-          cursor = catalog.nextCursor
-        } while (cursor && hostSessions.length < 1000)
-      } catch {
-        hostWarnings.add(hostMessage)
-      } finally {
-        abort.abort()
-        await client?.shutdown()
-      }
-      return { hostSessions, hostWarnings }
-    }))
+            if (catalog.nextCursor === cursor) break
+            cursor = catalog.nextCursor
+          } while (cursor && hostSessions.length < 1000)
+        } catch {
+          hostWarnings.add(hostMessage)
+        } finally {
+          abort.abort()
+          await client?.shutdown()
+        }
+        return { hostSessions, hostWarnings }
+      }))
+    })()
+
+    const [hostResults, codexResult] = await Promise.all([
+      vsCodeHostsPromise,
+      this.listCodexSessions(owner),
+    ])
 
     const nativeCodexKeys = new Set(codexResult.sessions.map((session) => agentHostKey(session)))
     const sessions: AgentHostSession[] = [...codexResult.sessions]
@@ -547,46 +555,53 @@ export class AgentHostRegistry {
 
   private async listCodexSessions(owner: SessionOwner): Promise<{ sessions: AgentHostSession[]; warnings: string[] }> {
     if (!this.codexHost) return { sessions: [], warnings: [] }
-    const check = await this.codexHost.checkAvailability()
+    const deadline = AbortSignal.timeout(2500)
+    const check = await abortable(this.codexHost.checkAvailability(), deadline).catch(() => undefined)
+    if (!check) {
+      return { sessions: [], warnings: ['Local Codex app-server sessions timed out while checking availability.'] }
+    }
     if (!check.available) return { sessions: [], warnings: [] }
     const sessions: AgentHostSession[] = []
     const warnings: string[] = []
     let client: AhpClient | undefined
     try {
-      client = new AhpClient(this.codexHost.connectClient(), { requestTimeoutMs: 10_000 })
+      client = new AhpClient(this.codexHost.connectClient(), { requestTimeoutMs: 2500 })
       client.connect()
-      await client.initialize({ clientId: randomUUID(), protocolVersions: [...agentHostProtocolVersions] })
-      let cursor: string | undefined
-      do {
-        const catalog = await client.request('listSessions', { channel: 'ahp-root://', limit: 100, ...(cursor ? { cursor } : {}) })
-        for (const item of catalog.items) {
-          if (item.provider !== 'codex') continue
-          const summaryChats = (item as { chats?: unknown; modifiedAt?: unknown; createdAt?: unknown }).chats
-          const summaryModifiedAt = (item as { modifiedAt?: unknown }).modifiedAt
-          const summaryCreatedAt = (item as { createdAt?: unknown }).createdAt
-          if (!Array.isArray(summaryChats) || typeof summaryModifiedAt !== 'string') continue
-          for (const rawChat of summaryChats) {
-            if (!rawChat || typeof rawChat !== 'object') continue
-            const chat = rawChat as { resource?: unknown; title?: unknown; interactivity?: unknown; modifiedAt?: unknown }
-            if (chat.interactivity === 'hidden' || typeof chat.resource !== 'string') continue
-            const updatedAt = typeof chat.modifiedAt === 'string' && chat.modifiedAt ? chat.modifiedAt : summaryModifiedAt
-            sessions.push(agentHostSessionSchema.parse({
-              sessionId: item.resource,
-              chatId: chat.resource,
-              owner,
-              title: ((typeof chat.title === 'string' && chat.title) || item.title || 'Codex chat').slice(0, 2000),
-              provider: 'codex',
-              updatedAt,
-              ...(typeof summaryCreatedAt === 'string' && summaryCreatedAt ? { createdAt: summaryCreatedAt.slice(0, 100) } : {}),
-              canSend: chat.interactivity !== 'read-only',
-            }))
+      const activeClient = client
+      await abortable((async () => {
+        await activeClient.initialize({ clientId: randomUUID(), protocolVersions: [...agentHostProtocolVersions] })
+        let cursor: string | undefined
+        do {
+          const catalog = await activeClient.request('listSessions', { channel: 'ahp-root://', limit: 100, ...(cursor ? { cursor } : {}) })
+          for (const item of catalog.items) {
+            if (item.provider !== 'codex') continue
+            const summaryChats = (item as { chats?: unknown; modifiedAt?: unknown; createdAt?: unknown }).chats
+            const summaryModifiedAt = (item as { modifiedAt?: unknown }).modifiedAt
+            const summaryCreatedAt = (item as { createdAt?: unknown }).createdAt
+            if (!Array.isArray(summaryChats) || typeof summaryModifiedAt !== 'string') continue
+            for (const rawChat of summaryChats) {
+              if (!rawChat || typeof rawChat !== 'object') continue
+              const chat = rawChat as { resource?: unknown; title?: unknown; interactivity?: unknown; modifiedAt?: unknown }
+              if (chat.interactivity === 'hidden' || typeof chat.resource !== 'string') continue
+              const updatedAt = typeof chat.modifiedAt === 'string' && chat.modifiedAt ? chat.modifiedAt : summaryModifiedAt
+              sessions.push(agentHostSessionSchema.parse({
+                sessionId: item.resource,
+                chatId: chat.resource,
+                owner,
+                title: ((typeof chat.title === 'string' && chat.title) || item.title || 'Codex chat').slice(0, 2000),
+                provider: 'codex',
+                updatedAt,
+                ...(typeof summaryCreatedAt === 'string' && summaryCreatedAt ? { createdAt: summaryCreatedAt.slice(0, 100) } : {}),
+                canSend: chat.interactivity !== 'read-only',
+              }))
+              if (sessions.length >= 500) break
+            }
             if (sessions.length >= 500) break
           }
-          if (sessions.length >= 500) break
-        }
-        if (catalog.nextCursor === cursor) break
-        cursor = catalog.nextCursor
-      } while (cursor && sessions.length < 500)
+          if (catalog.nextCursor === cursor) break
+          cursor = catalog.nextCursor
+        } while (cursor && sessions.length < 500)
+      })(), deadline)
     } catch {
       warnings.push('Local Codex app-server sessions could not be read. Check your Codex installation or sign-in status.')
     } finally {

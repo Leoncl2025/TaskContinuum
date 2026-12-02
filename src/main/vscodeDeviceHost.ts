@@ -100,7 +100,14 @@ export class VSCodeDeviceHost {
     throw new AgentHostCreationRequestError(403, 'The paired workspace does not currently grant send permission.')
   }
 
-  private async agentHostWorkers(pair: Pairing, taskId: string) {
+  private parseCallerProviders(headerValue: string | string[] | undefined): Set<string> {
+    if (!headerValue) return new Set(['copilotcli'])
+    const raw = Array.isArray(headerValue) ? headerValue.join(',') : headerValue
+    const parsed = raw.split(',').map((item) => item.trim()).filter(Boolean)
+    return parsed.length > 0 ? new Set(parsed) : new Set(['copilotcli'])
+  }
+
+  private async agentHostWorkers(pair: Pairing, taskId: string, callerProviders: Set<string> = new Set(['copilotcli', 'codex'])) {
     if (!this.agentHosts || !this.agentHostCreations) throw new DeviceRequestError(404, true)
     await this.agentHostCreations.checkReady()
     const policies = JSON.stringify(pair.workspaces)
@@ -110,7 +117,24 @@ export class VSCodeDeviceHost {
       if (workspaces.some((existing) => existing.id === workspace.id)) continue
       workspaces.push(workspace)
     }
-    const hosts = await this.agentHosts.registry.creationHosts(AbortSignal.any([this.abort.signal, AbortSignal.timeout(8000)]))
+    const rawHosts = await this.agentHosts.registry.creationHosts(AbortSignal.any([this.abort.signal, AbortSignal.timeout(8000)]))
+    const supportsMultiProvider = callerProviders.has('codex')
+    const hosts = supportsMultiProvider
+      ? rawHosts.filter((host) => {
+          const advertised = host.providers ?? (host.provider ? [host.provider] : ['copilotcli'])
+          return advertised.some((provider) => callerProviders.has(provider))
+        })
+      : rawHosts
+          .filter((host) => {
+            const advertised = host.providers ?? (host.provider ? [host.provider] : ['copilotcli'])
+            return advertised.includes('copilotcli')
+          })
+          .map((host) => ({
+            hostId: host.hostId,
+            name: host.name,
+            available: host.available,
+            ...(host.error !== undefined ? { error: host.error } : {}),
+          }))
     const owner = await this.agentHosts.registry.creationOwner()
     await this.writing
     const current = this.state!.pairs.find((item) => item.id === pair.id)
@@ -157,13 +181,14 @@ export class VSCodeDeviceHost {
     throw new Error('The exact Agent Host chat has not been locally confirmed for an available workspace.', { cause: scopeError })
   }
 
-  private async agentHostCatalog(pair: Pairing) {
+  private async agentHostCatalog(pair: Pairing, callerProviders: Set<string> = new Set(['copilotcli', 'codex'])) {
     if (!this.agentHosts) throw new DeviceRequestError(404)
     const sessions: AgentHostSession[] = []
     for (const workspace of pair.workspaces) for (const target of await this.agentHosts.linked(workspace.root).catch(() => [])) {
       try {
         await this.authorizedAgentHost(pair.token, target, false)
         const description = await this.agentHosts.registry.describe(target)
+        if (!callerProviders.has(description.provider)) continue
         const access = await this.authorizedAgentHost(pair.token, target, false)
         if (!sessions.some((item) => agentHostKey(item) === agentHostKey(description))) sessions.push({ ...description, canSend: access.canSend && description.canSend })
       } catch { continue }
@@ -320,10 +345,11 @@ export class VSCodeDeviceHost {
           pair = this.state!.pairs.find((item) => item.id === pair!.id)
           if (!pair) { response.writeHead(403).end(); return }
           if (!this.permitted(pair.id)) { response.writeHead(403).end(); return }
+          const callerProviders = this.parseCallerProviders(request.headers['x-taskcontinuum-agent-providers'])
           let result: unknown
           if (creationRoute) {
             if (!this.agentHostCreations) throw new DeviceRequestError(404, true)
-            if (request.url === '/device/agent-host/workers') result = await this.agentHostWorkers(pair, z.object({ taskId: creationTaskIdSchema }).strict().parse(body).taskId)
+            if (request.url === '/device/agent-host/workers') result = await this.agentHostWorkers(pair, z.object({ taskId: creationTaskIdSchema }).strict().parse(body).taskId, callerProviders)
             else if (request.url === '/device/agent-host/create') result = await this.agentHostCreations.begin(pair.id, agentHostCreateCommandSchema.parse(body))
             else if (request.url === '/device/agent-host/creation-status') result = await this.agentHostCreations.status(pair.id, agentHostCreationLookupSchema.parse(body))
             else if (request.url === '/device/agent-host/creation-abandon') result = await this.agentHostCreations.abandon(pair.id, agentHostCreateCommandSchema.parse(body))
@@ -333,7 +359,7 @@ export class VSCodeDeviceHost {
             result = { ownerId: this.state!.ownerId, deviceId: pair.id }
           } else if (request.url === '/device/agent-host/sessions') {
             z.object({}).strict().parse(body)
-            result = await this.agentHostCatalog(pair)
+            result = await this.agentHostCatalog(pair, callerProviders)
           } else {
             response.writeHead(404).end()
             return

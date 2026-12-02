@@ -42,6 +42,19 @@ const MAX_MESSAGE_BYTES = 32 * 1024 * 1024
 const MAX_STDERR_BYTES = 16 * 1024
 const DEFAULT_REQUEST_TIMEOUT_MS = 60_000
 
+export class CodexRequestExternallyResolvedError extends Error {
+  constructor() {
+    super('Codex server request was already resolved externally.')
+    this.name = 'CodexRequestExternallyResolvedError'
+  }
+}
+
+function quoteWindowsCmdArg(arg: string): string {
+  if (!arg.length) return '""'
+  if (!/[\s"&|<>^()]/.test(arg)) return arg
+  return `"${arg.replace(/"/g, '""')}"`
+}
+
 interface RawFrameConnection {
   send(payload: string): void
   onMessage(listener: (payload: string) => void): void
@@ -54,13 +67,19 @@ function createStdioFrameConnection(
   args: readonly string[],
   codexHome: string,
   env: NodeJS.ProcessEnv,
+  signal?: AbortSignal,
 ): Promise<RawFrameConnection> {
   return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(signal.reason instanceof Error ? signal.reason : new Error('Codex app-server launch cancelled.'))
+      return
+    }
     const isCmdShim = process.platform === 'win32' && /\.(cmd|bat)$/i.test(executablePath)
     let child: ChildProcessWithoutNullStreams
     try {
+      const cmdInner = `"${executablePath.replace(/"/g, '""')}"${args.length ? ` ${args.map(quoteWindowsCmdArg).join(' ')}` : ''}`
       child = isCmdShim
-        ? spawn(process.env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', `"${executablePath}" ${args.join(' ')}`], {
+        ? spawn(process.env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', `"${cmdInner}"`], {
             stdio: ['pipe', 'pipe', 'pipe'],
             windowsHide: true,
             windowsVerbatimArguments: true,
@@ -86,8 +105,32 @@ function createStdioFrameConnection(
     const notifyClose = (error?: Error) => {
       if (closed) return
       closed = true
+      signal?.removeEventListener('abort', onAbort)
       for (const listener of closeListeners) listener(error)
     }
+
+    const onAbort = () => {
+      try { child.kill('SIGKILL') } catch { /* exited */ }
+      const abortErr = signal?.reason instanceof Error ? signal.reason : new Error('Codex app-server launch cancelled.')
+      if (!settled) {
+        settled = true
+        reject(abortErr)
+      } else {
+        notifyClose(abortErr)
+      }
+    }
+    signal?.addEventListener('abort', onAbort, { once: true })
+
+    child.stdin.on('error', (err) => {
+      const wrapped = new Error(`Codex app-server stdin stream closed: ${err.message}`)
+      if (!settled) {
+        settled = true
+        signal?.removeEventListener('abort', onAbort)
+        reject(wrapped)
+        return
+      }
+      notifyClose(wrapped)
+    })
 
     child.stderr.setEncoding('utf8')
     child.stderr.on('data', (chunk: string) => {
@@ -140,10 +183,15 @@ function createStdioFrameConnection(
     child.once('spawn', () => {
       if (settled) return
       settled = true
+      signal?.removeEventListener('abort', onAbort)
       resolve({
         send(payload) {
-          if (closed || child.stdin.destroyed) throw new Error('Codex app-server stdin is closed.')
-          child.stdin.write(`${payload}\n`)
+          if (closed || child.stdin.destroyed || !child.stdin.writable) {
+            throw new Error('Codex app-server stdin is closed.')
+          }
+          child.stdin.write(`${payload}\n`, (err) => {
+            if (err) notifyClose(new Error(`Codex app-server write failed: ${err.message}`))
+          })
         },
         onMessage(listener) {
           messageListeners.add(listener)
@@ -304,6 +352,7 @@ export class CodexAppServerClient {
             target.args ?? ['app-server', '--listen', 'stdio://'],
             target.codexHome,
             options.env ?? process.env,
+            options.signal,
           )
         : (() => { throw new Error('Invalid Codex launch target.') })()
 
@@ -459,6 +508,7 @@ export class CodexAppServerClient {
           if (!this.closed) this.frames.send(JSON.stringify({ id, result: result ?? {} }))
         },
         (err: unknown) => {
+          if (err instanceof CodexRequestExternallyResolvedError) return
           const message = err instanceof Error ? err.message : 'Server request handler failed.'
           this.replyError(id, -32000, message)
         },

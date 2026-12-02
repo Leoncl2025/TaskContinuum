@@ -40,6 +40,35 @@ function terminalText(state: TerminalState | undefined): string {
 const EMPTY_TERMINALS: Record<string, TerminalState> = Object.freeze({})
 const EMPTY_TERMINAL_STATUS: NonNullable<AgentHostView['terminalStatus']> = Object.freeze({})
 
+function toolResultContentItemEquivalent(left: unknown, right: unknown): boolean {
+  if (left === right) return true
+  if (!left || !right || typeof left !== 'object' || typeof right !== 'object') return false
+  const l = left as Record<string, unknown>
+  const r = right as Record<string, unknown>
+  if (l.type !== r.type) return false
+  if (l.type === 'text') return l.value === r.value
+  if (l.type === 'terminal') {
+    return l.resource === r.resource && l.exitCode === r.exitCode && l.outputPreview === r.outputPreview
+  }
+  if (l.type === 'fileEdit') {
+    const lb = l.before as Record<string, unknown> | undefined
+    const rb = r.before as Record<string, unknown> | undefined
+    const la = l.after as Record<string, unknown> | undefined
+    const ra = r.after as Record<string, unknown> | undefined
+    const ld = l.diff as Record<string, unknown> | undefined
+    const rd = r.diff as Record<string, unknown> | undefined
+    const lm = l._meta as Record<string, unknown> | undefined
+    const rm = r._meta as Record<string, unknown> | undefined
+    return lb?.uri === rb?.uri
+      && la?.uri === ra?.uri
+      && ld?.added === rd?.added
+      && ld?.removed === rd?.removed
+      && lm?.patch === rm?.patch
+      && lm?.kind === rm?.kind
+  }
+  return JSON.stringify(l) === JSON.stringify(r)
+}
+
 function turnPartsEquivalent(left: Turn, right: Turn): boolean {
   if (left === right) return true
   if (left.id !== right.id || left.state !== 'complete' || right.state !== 'complete') return false
@@ -52,7 +81,9 @@ function turnPartsEquivalent(left: Turn, right: Turn): boolean {
     if ((lp.kind === 'markdown' || lp.kind === 'reasoning') && rp.kind === lp.kind) {
       if (lp.content !== rp.content) return false
     } else if (lp.kind === 'inputRequest' && rp.kind === 'inputRequest') {
-      if (lp.response !== rp.response || lp.request.id !== rp.request.id) return false
+      const la = 'answers' in lp ? lp.answers : undefined
+      const ra = 'answers' in rp ? rp.answers : undefined
+      if (lp.response !== rp.response || lp.request.id !== rp.request.id || JSON.stringify(la) !== JSON.stringify(ra)) return false
     } else if (lp.kind === 'toolCall' && rp.kind === 'toolCall') {
       if (lp.toolCall.toolCallId !== rp.toolCall.toolCallId
         || lp.toolCall.status !== rp.toolCall.status
@@ -61,9 +92,12 @@ function turnPartsEquivalent(left: Turn, right: Turn): boolean {
         || ('error' in lp.toolCall ? lp.toolCall.error?.message : undefined) !== ('error' in rp.toolCall ? rp.toolCall.error?.message : undefined)) {
         return false
       }
-      const lc = 'content' in lp.toolCall ? lp.toolCall.content?.length ?? 0 : 0
-      const rc = 'content' in rp.toolCall ? rp.toolCall.content?.length ?? 0 : 0
-      if (lc !== rc) return false
+      const lc = 'content' in lp.toolCall ? lp.toolCall.content ?? [] : []
+      const rc = 'content' in rp.toolCall ? rp.toolCall.content ?? [] : []
+      if (lc.length !== rc.length) return false
+      for (let ci = 0; ci < lc.length; ci++) {
+        if (!toolResultContentItemEquivalent(lc[ci], rc[ci])) return false
+      }
     }
   }
   return true

@@ -197,20 +197,22 @@ export class AgentHostChatState {
     if (envelope.serverSeq <= this.sequence) return false
     if (!this.state) throw new Error('Agent Host chat needs a snapshot before incremental events.')
     if (!envelope.action.type.startsWith('chat/')) throw new Error('Agent Host returned a non-chat action for this chat.')
-    if (envelope.rejectionReason === undefined) {
-      if (envelope.action.type === 'chat/turnStarted') {
-        const started = envelope.action as ChatTurnStartedAction
-        if (started.queuedMessageId) {
-          if (this.livePromotedByQueueId.size >= 1024) {
-            this.livePromotedByQueueId.delete(this.livePromotedByQueueId.keys().next().value!)
-          }
-          this.livePromotedByQueueId.set(started.queuedMessageId, started.turnId)
-        }
-      }
-      const history = this.state.turns
-      this.state = chatReducer(this.state, structuredClone(envelope.action) as ChatAction)
-      if (history !== this.state.turns) this.indexHistory()
+    if (envelope.rejectionReason !== undefined) {
+      this.sequence = envelope.serverSeq
+      return false
     }
+    if (envelope.action.type === 'chat/turnStarted') {
+      const started = envelope.action as ChatTurnStartedAction
+      if (started.queuedMessageId) {
+        if (this.livePromotedByQueueId.size >= 1024) {
+          this.livePromotedByQueueId.delete(this.livePromotedByQueueId.keys().next().value!)
+        }
+        this.livePromotedByQueueId.set(started.queuedMessageId, started.turnId)
+      }
+    }
+    const history = this.state.turns
+    this.state = chatReducer(this.state, structuredClone(envelope.action) as ChatAction)
+    if (history !== this.state.turns) this.indexHistory()
     this.sequence = envelope.serverSeq
     return true
   }

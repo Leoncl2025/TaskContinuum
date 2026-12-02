@@ -312,7 +312,8 @@ export function ChatInputRequestCard({
               : { state: 'skipped' }
           } else if (qKind === 'number' || qKind === 'integer') {
             const raw = (textValues[q.id] ?? '').trim()
-            if (!raw && !q.required) {
+            if (!raw) {
+              if (q.required) throw new Error(`Enter a valid number for: ${q.title || q.message}`)
               answers[q.id] = { state: 'skipped' }
             } else {
               const num = Number(raw)

@@ -251,4 +251,147 @@ describe('AgentHostPanel Codex harness interactive UI', () => {
     })
     expect((composer as HTMLTextAreaElement).value).toBe('')
   })
+
+  it('validates empty required number questions, preserves steer draft when steering fails, and re-renders updated fileEdit diffs', async () => {
+    vi.mocked(bridge.steer!).mockRejectedValueOnce(new Error('Active turn finished before steer could apply.'))
+
+    render(
+      <AgentHostPanel
+        task={taskFixture}
+        target={codexTarget}
+        onDetach={() => {}}
+        onClose={() => {}}
+      />,
+    )
+
+    await waitFor(() => expect(bridge.watch).toHaveBeenCalledWith(codexTarget))
+
+    const baseTurn = {
+      id: 'turn-diff-1',
+      startedAt: '2026-12-02T11:58:00.000Z',
+      duration: 1800,
+      state: 'complete' as never,
+      usage: undefined,
+      message: { text: 'Edit config.ts', origin: { kind: 'user' as never } },
+      responseParts: [{
+        kind: 'toolCall' as never,
+        toolCall: {
+          status: 'completed' as never,
+          toolCallId: 'fc-diff-1',
+          toolName: 'fileChange',
+          displayName: 'Edit files',
+          invocationMessage: 'Edit config.ts',
+          pastTenseMessage: 'Edited config.ts',
+          confirmed: 'not-needed' as never,
+          success: true,
+          content: [{
+            type: 'fileEdit' as never,
+            after: { uri: 'file:///C:/repo/src/config.ts', content: { uri: 'file:///C:/repo/src/config.ts' } },
+            diff: { added: 2, removed: 1 },
+            _meta: { path: 'src/config.ts', kind: 'update', patch: '@@ -1 +1,2 @@\n-a\n+b\n+c' },
+          } as never],
+        },
+      }],
+    }
+
+    emitView?.({
+      id: 'watch-codex-1',
+      view: {
+        target: codexTarget,
+        state: 'connected',
+        provider: 'codex',
+        protocolVersion: '1.0.0',
+        canSend: false,
+        readOnly: false,
+        terminals: {},
+        chat: {
+          resource: codexTarget.chatId,
+          title: 'Validation check',
+          status: 24 as never,
+          modifiedAt: '2026-12-02T12:00:00.000Z',
+          turns: [baseTurn],
+          activeTurn: {
+            id: 'turn-active-num',
+            startedAt: '2026-12-02T12:01:00.000Z',
+            usage: undefined,
+            message: { text: 'Configure retries', origin: { kind: 'user' as never } },
+            responseParts: [{
+              kind: 'inputRequest' as never,
+              request: {
+                id: 'req-num-1',
+                message: 'Specify retry count:',
+                questions: [{
+                  id: 'retries',
+                  title: 'Max retries',
+                  message: 'How many retries?',
+                  required: true,
+                  kind: 'number' as never,
+                }],
+              },
+            }],
+          },
+        },
+      },
+    })
+
+    // 1. Clicking Submit with an empty required number field rejects instead of sending 0!
+    fireEvent.click(await screen.findByRole('button', { name: 'Submit' }))
+    expect(await screen.findByText('Enter a valid number for: Max retries')).toBeTruthy()
+    expect(bridge.respondToInput).not.toHaveBeenCalled()
+
+    // 2. Rejected steer preserves the user's draft text and displays the error!
+    const composer = screen.getByRole('textbox', { name: 'Message Agent Host' }) as HTMLTextAreaElement
+    fireEvent.change(composer, { target: { value: 'Keep my draft on error' } })
+    fireEvent.click(await screen.findByRole('button', { name: 'Steer active response' }))
+    expect(await screen.findByText('Active turn finished before steer could apply.')).toBeTruthy()
+    expect(composer.value).toBe('Keep my draft on error')
+
+    // 3. Re-emitting the completed turn with updated fileEdit diff counts updates the UI!
+    fireEvent.click(screen.getByLabelText('Edit files, completed'))
+    expect(await screen.findByText('+2')).toBeTruthy()
+
+    emitView?.({
+      id: 'watch-codex-1',
+      view: {
+        target: codexTarget,
+        state: 'connected',
+        provider: 'codex',
+        protocolVersion: '1.0.0',
+        canSend: true,
+        readOnly: false,
+        terminals: {},
+        chat: {
+          resource: codexTarget.chatId,
+          title: 'Validation check',
+          status: 1 as never,
+          modifiedAt: '2026-12-02T12:02:00.000Z',
+          turns: [{
+            ...baseTurn,
+            responseParts: [{
+              kind: 'toolCall' as never,
+              toolCall: {
+                status: 'completed' as never,
+                toolCallId: 'fc-diff-1',
+                toolName: 'fileChange',
+                displayName: 'Edit files',
+                invocationMessage: 'Edit config.ts',
+                pastTenseMessage: 'Edited config.ts',
+                confirmed: 'not-needed' as never,
+                success: true,
+                content: [{
+                  type: 'fileEdit' as never,
+                  after: { uri: 'file:///C:/repo/src/config.ts', content: { uri: 'file:///C:/repo/src/config.ts' } },
+                  diff: { added: 9, removed: 4 },
+                  _meta: { path: 'src/config.ts', kind: 'update', patch: '@@ -1,4 +1,9 @@\n+updated' },
+                } as never],
+              },
+            }],
+          }],
+        },
+      },
+    })
+
+    expect(await screen.findByText('+9')).toBeTruthy()
+    expect(screen.getByText('-4')).toBeTruthy()
+  })
 })

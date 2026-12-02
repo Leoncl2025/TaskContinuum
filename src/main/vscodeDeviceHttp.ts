@@ -30,7 +30,12 @@ export async function deviceRequest(port: number, remotePort: number, token: str
       reject(new Error(`${stage} ${timedOut ? 'timed out waiting for the owner' : 'was cancelled'}. ${outcome}`, { cause: error }))
     }
     const operation = request({ hostname: '127.0.0.1', port, path, method: 'POST',
-      headers: { Host: `127.0.0.1:${remotePort}`, Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      headers: {
+        Host: `127.0.0.1:${remotePort}`,
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+        'X-TaskContinuum-Agent-Providers': 'copilotcli,codex',
+      },
       signal: cancellation,
     }, (response) => {
       response.on('error', failed)
