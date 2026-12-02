@@ -392,11 +392,12 @@ export function registerAgentHostBridge(
       return await connection.cancel(turnId, () => current(event, window, root, target))
     } finally { release() }
   })
-  handleDesktopOperation(ipcMain, 'agent-host:steer', async (event, value: unknown, id: unknown, text: unknown, images: unknown) => {
+  handleDesktopOperation(ipcMain, 'agent-host:steer', async (event, value: unknown, id: unknown, text: unknown, images: unknown, expectedTurnIdValue?: unknown) => {
     const window = requireWindow(event)
     const root = await currentRoot()
     const target = agentHostTargetSchema.parse(value)
     const command = chatSubmissionSchema.parse({ id, text, ...(images === undefined ? {} : { images }) })
+    const expectedTurnId = expectedTurnIdValue === undefined ? undefined : z.string().min(1).max(200).parse(expectedTurnIdValue)
     const { connection, release } = await acquire(event, window, root, target)
     try {
       const [identity, profile] = await Promise.all([
@@ -406,7 +407,7 @@ export function registerAgentHostBridge(
       const actor = profile?.displayName && profile.displayName !== identity.username
         ? { ...identity, displayName: profile.displayName }
         : identity
-      await connection.steer(command.id, command.text, command.images, () => current(event, window, root, target), actor)
+      await connection.steer(command.id, command.text, command.images, () => current(event, window, root, target), actor, expectedTurnId)
     } finally { release() }
   })
   handleDesktopOperation(ipcMain, 'agent-host:confirm-tool', async (event, value: unknown, confirmationValue: unknown) => {

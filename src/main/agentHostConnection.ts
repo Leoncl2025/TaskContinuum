@@ -30,6 +30,7 @@ import {
   INTERACTIVE_ACTIONS_CAPABILITY,
   interactionReceiptSchema,
   interactionRejectionMessage,
+  interactiveActionsVersion,
   QUEUE_DELIVERY_CAPABILITY,
   queueDeliveryReceiptSchema,
   REMOVE_QUEUE_METHOD,
@@ -1432,14 +1433,52 @@ export class AgentHostConnection {
       case 'chat/pendingMessageSet':
         return candidate.kind === sent.kind && candidate.id === sent.id
       case 'chat/toolCallConfirmed':
+        return candidate.turnId === sent.turnId
+          && candidate.toolCallId === sent.toolCallId
+          && candidate.approved === sent.approved
+          && (sent.selectedOptionId === undefined || candidate.selectedOptionId === sent.selectedOptionId)
       case 'chat/toolCallResultConfirmed':
-        return candidate.turnId === sent.turnId && candidate.toolCallId === sent.toolCallId
+        return candidate.turnId === sent.turnId
+          && candidate.toolCallId === sent.toolCallId
+          && candidate.approved === sent.approved
       case 'chat/inputCompleted':
-        return candidate.requestId === sent.requestId
+        return candidate.requestId === sent.requestId && candidate.response === sent.response
       case 'chat/turnCancelled':
         return candidate.turnId === sent.turnId
       default:
         return false
+    }
+  }
+
+  private verifyAuthoritativeChatOutcome(sent: Record<string, unknown>): boolean {
+    const state = this.chat.value
+    if (!state) return false
+    switch (sent.type) {
+      case 'chat/pendingMessageSet':
+        return sent.kind === 'steering' ? state.steeringMessage?.id === sent.id : Boolean(state.queuedMessages?.some((m) => m.id === sent.id))
+      case 'chat/toolCallConfirmed':
+      case 'chat/toolCallResultConfirmed': {
+        const turnParts = typeof sent.turnId === 'string' && state.activeTurn?.id === sent.turnId
+          ? state.activeTurn.responseParts
+          : state.turns.find((t) => t.id === sent.turnId)?.responseParts
+        const part = turnParts?.find((p) => p.kind === 'toolCall' && p.toolCall.toolCallId === sent.toolCallId)
+        if (!part || part.kind !== 'toolCall') return false
+        if (sent.approved === true) {
+          if (part.toolCall.status === 'cancelled' || part.toolCall.status === 'pending-confirmation') return false
+          if (sent.type === 'chat/toolCallResultConfirmed' && part.toolCall.status === 'pending-result-confirmation') return false
+          return true
+        }
+        return part.toolCall.status === 'cancelled'
+      }
+      case 'chat/inputCompleted': {
+        const parts = state.activeTurn?.responseParts ?? state.turns.at(-1)?.responseParts ?? []
+        const part = parts.find((p) => p.kind === 'inputRequest' && p.request.id === sent.requestId)
+        return Boolean(part && part.kind === 'inputRequest' && part.response === sent.response)
+      }
+      case 'chat/turnCancelled':
+        return state.activeTurn?.id !== sent.turnId
+      default:
+        return true
     }
   }
 
@@ -1461,7 +1500,7 @@ export class AgentHostConnection {
           reject(new Error(envelope.rejectionReason || 'The Agent Host rejected the interactive action.'))
           return
         }
-        if (!stateChanged) {
+        if (!stateChanged || !this.verifyAuthoritativeChatOutcome(action)) {
           reject(new Error('The Agent Host ignored the interactive action because the turn or prompt state changed.'))
           return
         }
@@ -1489,9 +1528,10 @@ export class AgentHostConnection {
     })
   }
 
-  private async dispatchInteractiveAction(active: ActiveConnection, action: Record<string, unknown>): Promise<void> {
+  private async dispatchInteractiveAction(active: ActiveConnection, action: Record<string, unknown>, minVersion = 1): Promise<void> {
+    const cap = interactiveActionsVersion(this.initialized?._meta as Record<string, unknown> | undefined)
     if (this.isGateway) {
-      if (this.initialized?._meta?.taskcontinuumInteractiveActions !== INTERACTIVE_ACTIONS_CAPABILITY.taskcontinuumInteractiveActions) {
+      if (cap < minVersion) {
         throw new Error('Update Task Continuum on the owner device to confirm tool calls, respond to input prompts, or steer active turns.')
       }
       const rawReceipt = await abortable(
@@ -1504,7 +1544,7 @@ export class AgentHostConnection {
       }
       return
     }
-    if (this.initialized?._meta?.taskcontinuumInteractiveActions === INTERACTIVE_ACTIONS_CAPABILITY.taskcontinuumInteractiveActions) {
+    if (cap >= minVersion) {
       await abortable(
         this.requestExtension(active, SUBMIT_INTERACTION_METHOD, { channel: this.target.chatId, action }),
         AbortSignal.timeout(TURN_CONFIRMATION_TIMEOUT_MS),
@@ -1620,8 +1660,9 @@ export class AgentHostConnection {
     const active = this.current
     if (!active || !this.connected || this.readOnly || this.chat.sendState.activeTurnId !== turnId) throw new Error('This exact turn is no longer running or control is not permitted.')
     const cancelAction = { type: 'chat/turnCancelled' as ChatTurnCancelledAction['type'], turnId, duration: 0 } as unknown as Record<string, unknown>
-    if (this.initialized?._meta?.taskcontinuumInteractiveActions === INTERACTIVE_ACTIONS_CAPABILITY.taskcontinuumInteractiveActions) {
-      await this.dispatchInteractiveAction(active, cancelAction)
+    const cap = interactiveActionsVersion(this.initialized?._meta as Record<string, unknown> | undefined)
+    if (cap >= INTERACTIVE_ACTIONS_CAPABILITY.taskcontinuumInteractiveActions) {
+      await this.dispatchInteractiveAction(active, cancelAction, INTERACTIVE_ACTIONS_CAPABILITY.taskcontinuumInteractiveActions)
       return
     }
     await this.waitForDispatchedChatAction(active, cancelAction)

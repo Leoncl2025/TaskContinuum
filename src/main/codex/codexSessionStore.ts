@@ -29,7 +29,7 @@ const sessionEntrySchema = z.object({
 
 const storeDocumentSchema = z.object({
   schemaVersion: z.literal(1),
-  sessions: z.array(sessionEntrySchema).max(2000),
+  sessions: z.array(sessionEntrySchema).max(20000),
 }).strict()
 
 export type CodexPersistedSession = z.infer<typeof sessionEntrySchema>
@@ -78,6 +78,9 @@ export class CodexSessionStore {
   async upsert(entry: CodexPersistedSession): Promise<void> {
     await this.load()
     const prior = this.bySessionId.get(entry.sessionId)
+    if (!prior && this.bySessionId.size >= 20000) {
+      throw new Error('Codex session storage entry limit reached; cannot add new session without evicting existing session links.')
+    }
     if (prior?.threadId && prior.threadId !== entry.threadId) {
       this.byThreadId.delete(prior.threadId)
     }
@@ -94,14 +97,20 @@ export class CodexSessionStore {
     this.bySessionId.delete(merged.sessionId)
     this.bySessionId.set(merged.sessionId, merged)
     if (merged.threadId) this.byThreadId.set(merged.threadId, merged)
-    while (this.bySessionId.size > 2000) {
-      const oldestKey = this.bySessionId.keys().next().value
-      if (oldestKey === undefined) break
-      const evicted = this.bySessionId.get(oldestKey)
-      this.bySessionId.delete(oldestKey)
-      if (evicted?.threadId) this.byThreadId.delete(evicted.threadId)
+    try {
+      await this.flush(merged.sessionId)
+    } catch (error) {
+      // Roll back in-memory mutation if persisting under the 4 MiB limit is impossible.
+      if (prior) {
+        this.bySessionId.set(prior.sessionId, prior)
+        if (prior.threadId) this.byThreadId.set(prior.threadId, prior)
+        if (merged.threadId && merged.threadId !== prior.threadId) this.byThreadId.delete(merged.threadId)
+      } else {
+        this.bySessionId.delete(merged.sessionId)
+        if (merged.threadId) this.byThreadId.delete(merged.threadId)
+      }
+      throw error
     }
-    await this.flush(merged.sessionId)
   }
 
   async recordTurnMapping(sessionId: string, threadId: string, cwd: string, codexTurnId: string, hostTurnId: string): Promise<void> {
@@ -136,40 +145,56 @@ export class CodexSessionStore {
     }
 
     let serialized = serializeCurrent()
+    // Phase 1: compact discardable historical turnMap mappings (oldest sessions first), NEVER deleting sessionId <-> threadId!
     while (Buffer.byteLength(serialized, 'utf8') > MAX_STORE_FILE_BYTES) {
-      // First evict oldest sessions (other than protectedSessionId if more than 1 session exists).
-      let evictedAny = false
+      let compacted = false
       for (const [key, item] of this.bySessionId) {
-        if (this.bySessionId.size > 1 && key === protectedSessionId) continue
-        if (this.bySessionId.size > 1) {
-          this.bySessionId.delete(key)
-          if (item.threadId) this.byThreadId.delete(item.threadId)
-          evictedAny = true
+        if (key === protectedSessionId) continue
+        if (item.turnMap && Object.keys(item.turnMap).length > 0) {
+          const rest = { ...item }
+          delete rest.turnMap
+          this.bySessionId.set(key, rest)
+          if (rest.threadId) this.byThreadId.set(rest.threadId, rest)
+          compacted = true
           break
         }
       }
-      if (!evictedAny) {
-        // Only one session left; trim its oldest turnMap entries or oversized title.
-        const sole = protectedSessionId ? this.bySessionId.get(protectedSessionId) : this.bySessionId.values().next().value
-        if (!sole) break
-        const turns = Object.entries(sole.turnMap ?? {})
-        if (turns.length > 0) {
+      if (!compacted && protectedSessionId) {
+        const current = this.bySessionId.get(protectedSessionId)
+        const turns = Object.entries(current?.turnMap ?? {})
+        if (current && turns.length > 0) {
           const keepCount = Math.floor(turns.length / 2)
-          const updated: CodexPersistedSession = {
-            ...sole,
-            turnMap: keepCount > 0 ? Object.fromEntries(turns.slice(-keepCount)) : undefined,
-          }
-          this.bySessionId.set(updated.sessionId, updated)
-          if (updated.threadId) this.byThreadId.set(updated.threadId, updated)
-          evictedAny = true
+          const rest: CodexPersistedSession = { ...current }
+          if (keepCount > 0) rest.turnMap = Object.fromEntries(turns.slice(-keepCount))
+          else delete rest.turnMap
+          this.bySessionId.set(protectedSessionId, rest)
+          if (rest.threadId) this.byThreadId.set(rest.threadId, rest)
+          compacted = true
         }
       }
-      if (!evictedAny) break
+      if (!compacted) break
+      serialized = serializeCurrent()
+    }
+
+    // Phase 2: compact optional cached titles (oldest sessions first; titles are recoverable from Codex thread metadata).
+    while (Buffer.byteLength(serialized, 'utf8') > MAX_STORE_FILE_BYTES) {
+      let trimmedTitle = false
+      for (const [key, item] of this.bySessionId) {
+        if (item.title !== undefined) {
+          const rest = { ...item }
+          delete rest.title
+          this.bySessionId.set(key, rest)
+          if (rest.threadId) this.byThreadId.set(rest.threadId, rest)
+          trimmedTitle = true
+          break
+        }
+      }
+      if (!trimmedTitle) break
       serialized = serializeCurrent()
     }
 
     if (Buffer.byteLength(serialized, 'utf8') > MAX_STORE_FILE_BYTES) {
-      throw new Error('Codex session record exceeds maximum storage size.')
+      throw new Error('Codex session storage limit (4 MiB) reached; refusing to evict existing session identity links.')
     }
     return serialized
   }

@@ -1606,7 +1606,8 @@ export const AgentHostPanel = memo(function AgentHostPanel({ task, workspace, ta
     })
   }, [bridge, queueSupported, watchId, viewReadOnly, viewConnected, viewKey, stableTarget])
   async function steerActiveTurn(): Promise<void> {
-    if (!canSteer || !bridge?.steer || operating.current || imageInput.isReading() || !draft.trim() && !images.length) return
+    const targetTurnId = activeTurn?.id
+    if (!canSteer || !targetTurnId || !bridge?.steer || operating.current || imageInput.isReading() || !draft.trim() && !images.length) return
     operating.current = true
     following.current = true
     setBusy(true)
@@ -1614,7 +1615,7 @@ export const AgentHostPanel = memo(function AgentHostPanel({ task, workspace, ta
     const steerDraft = draft.trim()
     const steerImages = images
     try {
-      await bridge.steer(target, crypto.randomUUID(), steerDraft, steerImages.length ? steerImages : undefined)
+      await bridge.steer(target, crypto.randomUUID(), steerDraft, steerImages.length ? steerImages : undefined, targetTurnId)
       if (mounted.current) {
         setDraft((current) => current.trim() === steerDraft ? '' : current)
         setImages((current) => current.filter((img) => !steerImages.some((sent) => sent.id === img.id)))

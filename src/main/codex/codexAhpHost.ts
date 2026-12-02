@@ -231,7 +231,9 @@ interface ManagedCodexSession {
   activeCodexTurnId?: string
   activeTurnStartedMs?: number
   inFlightStartHostTurnId?: string
+  inFlightTurnStart?: { hostTurnId: string; promise: Promise<string | undefined> }
   turnDispatchChain: Promise<void>
+  readonly cancellingHostTurns: Set<string>
   readonly cancelledHostTurns: Set<string>
   readonly hostTurnByCodexTurn: Map<string, string>
   readonly codexTurnByHostTurn: Map<string, string>
@@ -1166,6 +1168,7 @@ export class CodexAhpHost {
       sessionState,
       chatState,
       turnDispatchChain: Promise.resolve(),
+      cancellingHostTurns: new Set(),
       cancelledHostTurns: new Set(),
       hostTurnByCodexTurn,
       codexTurnByHostTurn,
@@ -1675,7 +1678,18 @@ export class CodexAhpHost {
       if (!turnId || session.activeHostTurnId !== turnId) {
         throw new Error('This turn is no longer active.')
       }
-      const codexTurnId = session.codexTurnByHostTurn.get(turnId) ?? session.activeCodexTurnId
+      let codexTurnId = session.codexTurnByHostTurn.get(turnId) ?? session.activeCodexTurnId
+      if (!codexTurnId && session.inFlightTurnStart?.hostTurnId === turnId) {
+        session.cancellingHostTurns.add(turnId)
+        try {
+          codexTurnId = await abortable(session.inFlightTurnStart.promise, AbortSignal.timeout(10_000))
+        } catch (error) {
+          if (session.activeHostTurnId !== turnId) return
+          throw error
+        } finally {
+          session.cancellingHostTurns.delete(turnId)
+        }
+      }
       if (session.threadId && codexTurnId) {
         const client = await this.ensureClient()
         try {
@@ -1986,7 +2000,15 @@ export class CodexAhpHost {
           }
         }
 
+        let resolveStart!: (id: string | undefined) => void
+        let rejectStart!: (err: unknown) => void
+        const startPromise = new Promise<string | undefined>((res, rej) => {
+          resolveStart = res
+          rejectStart = rej
+        })
+        startPromise.catch(() => undefined)
         session.inFlightStartHostTurnId = turnId
+        session.inFlightTurnStart = { hostTurnId: turnId, promise: startPromise }
         let turnStartRes: { turn?: { id?: string } } | undefined
         try {
           turnStartRes = await client.request<{ turn?: { id?: string } }>('turn/start', {
@@ -2001,9 +2023,15 @@ export class CodexAhpHost {
             ...(effort ? { effort } : {}),
             ...(serviceTier ? { serviceTierForTurn: serviceTier } : {}),
           }, 30_000)
+        } catch (startErr) {
+          rejectStart(startErr)
+          throw startErr
         } finally {
           if (session.inFlightStartHostTurnId === turnId) {
             session.inFlightStartHostTurnId = undefined
+          }
+          if (session.inFlightTurnStart?.hostTurnId === turnId) {
+            session.inFlightTurnStart = undefined
           }
         }
 
@@ -2012,11 +2040,14 @@ export class CodexAhpHost {
           session.hostTurnByCodexTurn.set(codexTurnId, turnId)
           session.codexTurnByHostTurn.set(turnId, codexTurnId)
           await this.store.recordTurnMapping(session.sessionId, session.threadId, session.cwd, codexTurnId, turnId)
-          if (isTurnSuperseded()) {
-            await client.request('turn/interrupt', { threadId: session.threadId, turnId: codexTurnId }, 10_000).catch(() => undefined)
-            return
+          if (!isTurnSuperseded()) {
+            session.activeCodexTurnId = codexTurnId
           }
-          session.activeCodexTurnId = codexTurnId
+        }
+        resolveStart(codexTurnId)
+        if (codexTurnId && isTurnSuperseded() && !session.cancellingHostTurns.has(turnId)) {
+          await client.request('turn/interrupt', { threadId: session.threadId, turnId: codexTurnId }, 10_000).catch(() => undefined)
+          return
         }
       } catch (error) {
         if (isTurnSuperseded()) {
@@ -2105,7 +2136,7 @@ export class CodexAhpHost {
           session.codexTurnByHostTurn.set(ownerHostTurnId, codexTurnId)
           void this.store.recordTurnMapping(session.sessionId, session.threadId, session.cwd, codexTurnId, ownerHostTurnId).catch(() => undefined)
           if (session.cancelledHostTurns.has(ownerHostTurnId) || session.activeHostTurnId !== ownerHostTurnId) {
-            if (session.threadId && this.appClient && !this.appClient.isClosed) {
+            if (!session.cancellingHostTurns.has(ownerHostTurnId) && session.threadId && this.appClient && !this.appClient.isClosed) {
               void this.appClient.request('turn/interrupt', { threadId: session.threadId, turnId: codexTurnId }, 10_000).catch(() => undefined)
             }
             break

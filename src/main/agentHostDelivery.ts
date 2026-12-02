@@ -9,7 +9,12 @@ export const BOUNDED_QUEUE_DEDUP_CAPABILITY = { taskcontinuumBoundedQueueDedup: 
 export const SUBMISSION_ID_META_KEY = 'taskcontinuumSubmissionId'
 export const VERIFY_HISTORY_META_KEY = 'taskcontinuumVerifyHistory'
 export const SUBMIT_INTERACTION_METHOD = 'taskcontinuum/submitInteraction'
-export const INTERACTIVE_ACTIONS_CAPABILITY = { taskcontinuumInteractiveActions: 1 } as const
+export const INTERACTIVE_ACTIONS_CAPABILITY = { taskcontinuumInteractiveActions: 2 } as const
+
+export function interactiveActionsVersion(meta: Record<string, unknown> | undefined): number {
+  const raw = meta?.taskcontinuumInteractiveActions
+  return typeof raw === 'number' && Number.isInteger(raw) && raw > 0 ? raw : 0
+}
 
 export const interactionReceiptSchema = z.discriminatedUnion('status', [
   z.object({ status: z.literal('confirmed') }).strict(),

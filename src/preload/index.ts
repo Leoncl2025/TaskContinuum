@@ -115,7 +115,9 @@ const agentHost: AgentHostBridge = {
   send: (target, id, text, images, model) => ipcRenderer.invoke('agent-host:send', target, id, text, images, model),
   queue: (target, id, text, images, model) => ipcRenderer.invoke('agent-host:queue', target, id, text, images, model),
   removeQueued: (target, id) => ipcRenderer.invoke('agent-host:remove-queued', target, id),
-  steer: (target, id, text, images) => ipcRenderer.invoke('agent-host:steer', target, id, text, images),
+  steer: (target, id, text, images, expectedTurnId) => expectedTurnId === undefined
+    ? ipcRenderer.invoke('agent-host:steer', target, id, text, images)
+    : ipcRenderer.invoke('agent-host:steer', target, id, text, images, expectedTurnId),
   confirmToolCall: (target, confirmation) => ipcRenderer.invoke('agent-host:confirm-tool', target, confirmation),
   respondToInput: (target, submission) => ipcRenderer.invoke('agent-host:respond-input', target, submission),
   resolveDelivery: (target, turnId, action, acknowledged) => ipcRenderer.invoke('agent-host:resolve-delivery', target, turnId, action, acknowledged),

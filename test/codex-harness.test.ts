@@ -1175,7 +1175,19 @@ describe('Path B native Codex app-server harness', () => {
     await stopBeforeTurnConn.cancel(steerTurn2, async () => {})
     await expect.poll(() => stopBeforeTurnConn.view.chat?.activeTurn, { timeout: 5_000 }).toBeUndefined()
 
-    // CodexSessionStore: legacy full-access migration + 4 MiB byte cap!
+    // Deferred turn/interrupt rejected while turn/start is in flight: cancel() rejects and keeps turn active + hasActiveWork === true!
+    const deferredRejectTurn = randomUUID()
+    daemon.setDelayNextTurnStartMs(200)
+    daemon.setRejectNextInterrupt(true)
+    await stopBeforeTurnConn.send(deferredRejectTurn, 'Deferred interrupt reject turn', undefined, async () => {})
+    await expect.poll(() => daemon.receivedRequests.filter((r) => r.method === 'turn/start').length, { timeout: 5_000 }).toBe(turnStartsBefore + 4)
+    await expect(stopBeforeTurnConn.cancel(deferredRejectTurn, async () => {})).rejects.toThrow(/Interrupt rejected/)
+    expect(stopBeforeTurnConn.view.chat?.activeTurn?.id).toBe(deferredRejectTurn)
+    expect(host2.hasActiveWork).toBe(true)
+    await stopBeforeTurnConn.cancel(deferredRejectTurn, async () => {})
+    await expect.poll(() => stopBeforeTurnConn.view.chat?.activeTurn, { timeout: 5_000 }).toBeUndefined()
+
+    // CodexSessionStore: legacy full-access migration + 4 MiB byte cap preserving ALL sessionId -> threadId links!
     const { CodexSessionStore } = await import('../src/main/codex/codexSessionStore')
     const { stat } = await import('node:fs/promises')
     const storeDir = join(root, 'bounded-store')
@@ -1194,7 +1206,7 @@ describe('Path B native Codex app-server harness', () => {
     await migratedStore.load()
     expect(migratedStore.getBySessionId('codex:/legacy_1')?.permissionsPreset).toBe('default')
 
-    // Push large entries exceeding 4 MiB raw if unbounded and verify file stays <= 4 MiB and reloads cleanly!
+    // Push large entries exceeding 4 MiB raw if unbounded and verify file stays <= 4 MiB AND preserves ALL sessionId -> threadId identities!
     const bigTurnMap: Record<string, string> = {}
     for (let i = 0; i < 400; i++) {
       bigTurnMap[`codex_turn_${'x'.repeat(120)}_${i}`] = `host_turn_${'y'.repeat(120)}_${i}`
@@ -1213,7 +1225,9 @@ describe('Path B native Codex app-server harness', () => {
     expect(storeFileStat.size).toBeLessThanOrEqual(4 * 1024 * 1024)
     const reloadedStore = new CodexSessionStore(storeDir)
     await reloadedStore.load()
-    expect(reloadedStore.getBySessionId('codex:/bulk_44')).toBeDefined()
+    expect(reloadedStore.getBySessionId('codex:/legacy_1')?.threadId).toBe('thr_legacy_1')
+    expect(reloadedStore.getBySessionId('codex:/bulk_0')?.threadId).toBe('thr_bulk_0')
+    expect(reloadedStore.getBySessionId('codex:/bulk_44')?.threadId).toBe('thr_bulk_44')
 
     // Plain AHP 1.0 copilotcli Host rejecting dispatchAction (rejectionReason) through AgentHostGateway rejects remoteConn.steer!
     const { startAgentHostFixture } = await import('./agent-host-fixture')
@@ -1267,5 +1281,71 @@ describe('Path B native Codex app-server harness', () => {
     await expect(
       ahpRemoteConn.steer(randomUUID(), 'Steer rejected by copilotcli host', undefined, async () => {}),
     ).rejects.toThrow(/no longer available/)
-  }, 40_000)
+
+    // Opposite origin-less tool confirmation arriving right before explicit rejection must NOT be mistaken for confirmation!
+    ahpFixture.action({
+      type: 'chat/toolCallStart',
+      turnId: copilotActiveTurn,
+      toolCallId: 'tc_race_1',
+      toolName: 'bash',
+      displayName: 'Run command',
+    })
+    ahpFixture.action({
+      type: 'chat/toolCallReady',
+      turnId: copilotActiveTurn,
+      toolCallId: 'tc_race_1',
+      confirmationTitle: 'Approve bash',
+      invocationMessage: 'echo hi',
+      options: [
+        { id: 'accept', label: 'Approve', kind: 'approve' },
+        { id: 'decline', label: 'Deny', kind: 'deny' },
+      ],
+    })
+    await expect.poll(() => {
+      const part = ahpRemoteConn.view.chat?.activeTurn?.responseParts.find(
+        (p) => p.kind === 'toolCall' && p.toolCall.toolCallId === 'tc_race_1',
+      )
+      return part?.kind === 'toolCall' ? part.toolCall.status : undefined
+    }, { timeout: 5_000 }).toBe('pending-confirmation')
+
+    ahpFixture.setRejectNextChatDispatch('Already denied by another actor', () => {
+      ahpFixture.action({
+        type: 'chat/toolCallConfirmed',
+        turnId: copilotActiveTurn,
+        toolCallId: 'tc_race_1',
+        approved: false,
+        reason: 'denied',
+      })
+    })
+    await expect(
+      ahpRemoteConn.confirmToolCall({ turnId: copilotActiveTurn, toolCallId: 'tc_race_1', approved: true }, async () => {}),
+    ).rejects.toThrow(/no longer available/)
+
+    // Mixed-version compatibility: v1 gateway (taskcontinuumInteractiveActions === 1) still receives cancel() via standard dispatchAction fallback!
+    const v1GatewayFixture = await startAgentHostFixture({
+      taskcontinuumCanSend: true,
+      taskcontinuumInteractiveActions: 1,
+    }, '1.0.0')
+    cleanups.push(async () => { await v1GatewayFixture.close() })
+    const v1Target = { owner, sessionId: v1GatewayFixture.sessionId, chatId: v1GatewayFixture.chatId }
+    const v1Turn = randomUUID()
+    v1GatewayFixture.action({
+      type: 'chat/turnStarted',
+      turnId: v1Turn,
+      startedAt: new Date().toISOString(),
+      message: { text: 'Running on v1 gateway', origin: { kind: 'user' } },
+    })
+    const v1Endpoint = v1GatewayFixture.endpoint.endpoint
+    if (v1Endpoint.type !== 'tcp') throw new Error('Expected tcp endpoint')
+    const v1Conn = new AgentHostConnection(
+      v1Target,
+      join(root, 'v1-gw-profile'),
+      (sig) => connectAgentHostWebSocket(`ws://${v1Endpoint.host}:${v1Endpoint.port}/?tkn=${v1GatewayFixture.endpoint.connectionToken}`, {}, sig),
+    )
+    cleanups.push(async () => { await v1Conn.close() })
+    await v1Conn.open()
+    await expect.poll(() => v1Conn.view.chat?.activeTurn?.id, { timeout: 5_000 }).toBe(v1Turn)
+    await v1Conn.cancel(v1Turn, async () => {})
+    await expect.poll(() => v1Conn.view.chat?.activeTurn, { timeout: 5_000 }).toBeUndefined()
+  }, 45_000)
 })

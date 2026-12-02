@@ -137,7 +137,7 @@ export interface AgentHostBridge {
   send(target: AgentHostTarget, id: string, text: string, images?: ChatImageAttachment[], model?: ModelSelection): Promise<void>
   queue?(target: AgentHostTarget, id: string, text: string, images?: ChatImageAttachment[], model?: ModelSelection): Promise<void>
   removeQueued?(target: AgentHostTarget, id: string): Promise<void>
-  steer?(target: AgentHostTarget, id: string, text: string, images?: ChatImageAttachment[]): Promise<void>
+  steer?(target: AgentHostTarget, id: string, text: string, images?: ChatImageAttachment[], expectedTurnId?: string): Promise<void>
   confirmToolCall?(target: AgentHostTarget, confirmation: AgentHostToolConfirmation): Promise<void>
   respondToInput?(target: AgentHostTarget, submission: AgentHostInputSubmission): Promise<void>
   resolveDelivery(target: AgentHostTarget, turnId: string, action: 'check' | 'abandon', acknowledged?: boolean): Promise<'confirmed' | 'not-found' | 'abandoned'>

@@ -51,6 +51,7 @@ export async function startAgentHostFixture(initializeMeta?: Record<string, unkn
   let consumeWithRejectOnNextRemove = false
   let withdrawOnNextRemove = false
   let rejectNextChatDispatch: string | undefined
+  let beforeNextChatDispatch: (() => void) | undefined
   let stallRoot = false
   let fetchTurnsDelayMs = 0
   let modelQueries = 0
@@ -230,6 +231,9 @@ export async function startAgentHostFixture(initializeMeta?: Record<string, unkn
             && request.chat === channel && request.toolCall.toolCallId === dispatched.toolCallId)
           if (pending) sessionAction({ type: 'session/inputNeededRemoved', id: pending.id })
         } else if (rejectNextChatDispatch !== undefined && channel === chatId) {
+          const hook = beforeNextChatDispatch
+          beforeNextChatDispatch = undefined
+          hook?.()
           const reason = rejectNextChatDispatch
           rejectNextChatDispatch = undefined
           const envelope = {
@@ -263,7 +267,10 @@ export async function startAgentHostFixture(initializeMeta?: Record<string, unkn
     return () => { terminalDelays.delete(resource); release() }
   }
   return { endpoint, hostId, sessionId, chatId, dispatches, dispatchChannels, methods, initializations, action, sessionAction, snapshot, addTerminal, historyTerminals, terminalAction,
-    setRejectNextChatDispatch: (reason?: string) => { rejectNextChatDispatch = reason },
+    setRejectNextChatDispatch: (reason?: string, beforeReject?: () => void) => {
+      rejectNextChatDispatch = reason
+      beforeNextChatDispatch = beforeReject
+    },
     setWorkingDirectories: (directories: string[]) => { session.workingDirectories = [...directories] },
     historyBytes: (bytes: number, responseId = 3, metadataPadding = false) => {
       const metadata = { largeHistory: '' }

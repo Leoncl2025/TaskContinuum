@@ -247,6 +247,7 @@ describe('AgentHostPanel Codex harness interactive UI', () => {
         expect.any(String),
         'Skip smoke test if already green',
         undefined,
+        'turn-active-2',
       )
     })
     expect((composer as HTMLTextAreaElement).value).toBe('')
