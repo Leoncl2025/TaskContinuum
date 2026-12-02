@@ -1,6 +1,6 @@
 import { app, dialog, ipcMain, safeStorage, shell } from 'electron'
 import type { BrowserWindow, IpcMainInvokeEvent } from 'electron'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { z } from 'zod'
 import { DeviceSshKeys } from './devTunnel/identity'
 import { ManagedDevTunnels } from './devTunnel/manager'
@@ -53,7 +53,14 @@ export function registerRemoteVSCodeBridge(requireWindow: (event: IpcMainInvokeE
     && !process.env.TASKCONTINUUM_CODEX_SOCKET
   const codexHost = customTestDiscoveryOnly || process.env.TASKCONTINUUM_CODEX_DISABLED === '1'
     ? undefined
-    : new CodexAhpHost({ stateDirectory: app.getPath('userData') })
+    : new CodexAhpHost({
+        stateDirectory: app.getPath('userData'),
+        cliScriptDirectory: app.isPackaged ? join(dirname(app.getAppPath()), 'cli') : undefined,
+        resolveWorkspaceRoot: async (sessionCwd) => {
+          const active = await currentRoot().catch(() => undefined)
+          return active || sessionCwd || undefined
+        },
+      })
   const discovery = !app.isPackaged && process.env.TASKCONTINUUM_AGENT_HOST_DISCOVERY ? [process.env.TASKCONTINUUM_AGENT_HOST_DISCOVERY]
     : ['Code', 'Code - Insiders'].map((name) => join(app.getPath('appData'), name, 'agent-host', 'local-endpoint', 'entries'))
   const registry = new AgentHostRegistry(app.getPath('userData'), discovery, async () => {

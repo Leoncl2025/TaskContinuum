@@ -2,7 +2,7 @@ import { memo, useCallback, useEffect, useEffectEvent, useId, useLayoutEffect, u
 import type { FocusEvent, ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import stripAnsi from 'strip-ansi'
-import type { PendingMessage, ResponsePart, TerminalState, Turn } from '@microsoft/agent-host-protocol'
+import type { PendingMessage, ResponsePart, TerminalState, ToolResultContent, Turn } from '@microsoft/agent-host-protocol'
 import { agentHostKey, agentProviderIcon, agentProviderLabel, inferAgentHostProvider, MAX_QUEUED_CHAT_MESSAGES, MAX_SESSION_TITLE_LENGTH } from '../../shared/agentHost'
 import type { AgentHostBridge, AgentHostHistoryTransfer, AgentHostTarget, AgentHostView } from '../../shared/agentHost'
 import type { TaskRecord } from '../../shared/tasks'
@@ -40,33 +40,28 @@ function terminalText(state: TerminalState | undefined): string {
 const EMPTY_TERMINALS: Record<string, TerminalState> = Object.freeze({})
 const EMPTY_TERMINAL_STATUS: NonNullable<AgentHostView['terminalStatus']> = Object.freeze({})
 
-function toolResultContentItemEquivalent(left: unknown, right: unknown): boolean {
+function toolResultContentItemEquivalent(left: ToolResultContent, right: ToolResultContent): boolean {
   if (left === right) return true
-  if (!left || !right || typeof left !== 'object' || typeof right !== 'object') return false
-  const l = left as Record<string, unknown>
-  const r = right as Record<string, unknown>
-  if (l.type !== r.type) return false
-  if (l.type === 'text') return l.value === r.value
-  if (l.type === 'terminal') {
-    return l.resource === r.resource && l.exitCode === r.exitCode && l.outputPreview === r.outputPreview
+  if (left.type !== right.type) return false
+  if (left.type === 'text' && right.type === 'text') return left.text === right.text
+  if (left.type === 'terminal' && right.type === 'terminal') {
+    return left.resource === right.resource
+      && left.title === right.title
+      && left.result?.exitCode === right.result?.exitCode
+      && left.result?.preview === right.result?.preview
+      && left.result?.truncated === right.result?.truncated
   }
-  if (l.type === 'fileEdit') {
-    const lb = l.before as Record<string, unknown> | undefined
-    const rb = r.before as Record<string, unknown> | undefined
-    const la = l.after as Record<string, unknown> | undefined
-    const ra = r.after as Record<string, unknown> | undefined
-    const ld = l.diff as Record<string, unknown> | undefined
-    const rd = r.diff as Record<string, unknown> | undefined
-    const lm = l._meta as Record<string, unknown> | undefined
-    const rm = r._meta as Record<string, unknown> | undefined
-    return lb?.uri === rb?.uri
-      && la?.uri === ra?.uri
-      && ld?.added === rd?.added
-      && ld?.removed === rd?.removed
+  if (left.type === 'fileEdit' && right.type === 'fileEdit') {
+    const lm = (left as unknown as { _meta?: Record<string, unknown> })._meta
+    const rm = (right as unknown as { _meta?: Record<string, unknown> })._meta
+    return left.before?.uri === right.before?.uri
+      && left.after?.uri === right.after?.uri
+      && left.diff?.added === right.diff?.added
+      && left.diff?.removed === right.diff?.removed
       && lm?.patch === rm?.patch
       && lm?.kind === rm?.kind
   }
-  return JSON.stringify(l) === JSON.stringify(r)
+  return JSON.stringify(left) === JSON.stringify(right)
 }
 
 function turnPartsEquivalent(left: Turn, right: Turn): boolean {
@@ -81,9 +76,13 @@ function turnPartsEquivalent(left: Turn, right: Turn): boolean {
     if ((lp.kind === 'markdown' || lp.kind === 'reasoning') && rp.kind === lp.kind) {
       if (lp.content !== rp.content) return false
     } else if (lp.kind === 'inputRequest' && rp.kind === 'inputRequest') {
-      const la = 'answers' in lp ? lp.answers : undefined
-      const ra = 'answers' in rp ? rp.answers : undefined
-      if (lp.response !== rp.response || lp.request.id !== rp.request.id || JSON.stringify(la) !== JSON.stringify(ra)) return false
+      if (
+        lp.response !== rp.response
+        || lp.request.id !== rp.request.id
+        || JSON.stringify(lp.request.answers) !== JSON.stringify(rp.request.answers)
+      ) {
+        return false
+      }
     } else if (lp.kind === 'toolCall' && rp.kind === 'toolCall') {
       if (lp.toolCall.toolCallId !== rp.toolCall.toolCallId
         || lp.toolCall.status !== rp.toolCall.status

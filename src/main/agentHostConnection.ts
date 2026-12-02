@@ -1436,7 +1436,11 @@ export class AgentHostConnection {
         return candidate.turnId === sent.turnId
           && candidate.toolCallId === sent.toolCallId
           && candidate.approved === sent.approved
-          && (sent.selectedOptionId === undefined || candidate.selectedOptionId === sent.selectedOptionId)
+          && (
+            sent.selectedOptionId === undefined
+            || candidate.selectedOptionId === undefined
+            || candidate.selectedOptionId === sent.selectedOptionId
+          )
       case 'chat/toolCallResultConfirmed':
         return candidate.turnId === sent.turnId
           && candidate.toolCallId === sent.toolCallId
@@ -1466,6 +1470,14 @@ export class AgentHostConnection {
         if (sent.approved === true) {
           if (part.toolCall.status === 'cancelled' || part.toolCall.status === 'pending-confirmation') return false
           if (sent.type === 'chat/toolCallResultConfirmed' && part.toolCall.status === 'pending-result-confirmation') return false
+          if (
+            typeof sent.selectedOptionId === 'string'
+            && 'selectedOption' in part.toolCall
+            && part.toolCall.selectedOption !== undefined
+            && part.toolCall.selectedOption.id !== sent.selectedOptionId
+          ) {
+            return false
+          }
           return true
         }
         return part.toolCall.status === 'cancelled'
@@ -1491,7 +1503,8 @@ export class AgentHostConnection {
       }, 3_000)
       const onEnvelope = (envelope: ActionEnvelope, stateChanged: boolean) => {
         if (envelope.channel !== this.target.chatId) return
-        const matches = envelope.origin !== undefined
+        // Through AgentHostGateway, envelope.origin carries the owner connection's clientId rather than the downstream caller's active.clientId.
+        const matches = !this.isGateway && envelope.origin !== undefined
           ? envelope.origin.clientId === active.clientId && envelope.origin.clientSeq === clientSeq
           : this.matchesDispatchedChatAction(envelope.action as unknown as Record<string, unknown>, action)
         if (!matches) return

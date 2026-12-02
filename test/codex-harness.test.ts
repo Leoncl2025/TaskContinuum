@@ -1321,7 +1321,79 @@ describe('Path B native Codex app-server harness', () => {
       ahpRemoteConn.confirmToolCall({ turnId: copilotActiveTurn, toolCallId: 'tc_race_1', approved: true }, async () => {}),
     ).rejects.toThrow(/no longer available/)
 
-    // Mixed-version compatibility: v1 gateway (taskcontinuumInteractiveActions === 1) still receives cancel() via standard dispatchAction fallback!
+    // Pre-spawn command approval followed by item/started streams live outputDelta to terminal, and permissions approval marks completed!
+    const liveStreamTurn = randomUUID()
+    await stopBeforeTurnConn.send(liveStreamTurn, 'Test live terminal after pre-spawn approval', undefined, async () => {})
+    await expect.poll(() => daemon.receivedRequests.filter((r) => r.method === 'turn/start').length, { timeout: 5_000 }).toBe(turnStartsBefore + 5)
+    const liveStreamCodexTurn = daemon.lastCodexTurnId
+
+    const preSpawnCmdPromise = daemon.sendServerRequest<{ decision: string }>('item/commandExecution/requestApproval', {
+      kind: 'command',
+      threadId: ws2ThreadId,
+      turnId: liveStreamCodexTurn,
+      itemId: 'cmd_prespawn_1',
+      command: 'echo streaming-ok',
+      cwd: workspace2,
+    })
+    await expect.poll(() => {
+      const part = stopBeforeTurnConn.view.chat?.activeTurn?.responseParts.find(
+        (p) => p.kind === 'toolCall' && p.toolCall.toolCallId === 'cmd_prespawn_1',
+      )
+      return part?.kind === 'toolCall' ? part.toolCall.status : undefined
+    }, { timeout: 5_000 }).toBe('pending-confirmation')
+    await stopBeforeTurnConn.confirmToolCall({ turnId: liveStreamTurn, toolCallId: 'cmd_prespawn_1', approved: true, selectedOptionId: 'accept' }, async () => {})
+    expect(await preSpawnCmdPromise).toEqual({ decision: 'accept' })
+
+    // Now Codex emits item/started + outputDelta for cmd_prespawn_1!
+    daemon.broadcast({
+      method: 'item/started',
+      params: { threadId: ws2ThreadId, turnId: liveStreamCodexTurn, item: { type: 'commandExecution', id: 'cmd_prespawn_1', command: 'echo streaming-ok', cwd: workspace2 } },
+    })
+    daemon.broadcast({
+      method: 'item/commandExecution/outputDelta',
+      params: { threadId: ws2ThreadId, turnId: liveStreamCodexTurn, itemId: 'cmd_prespawn_1', delta: 'streaming-ok\n' },
+    })
+    let termResId = ''
+    await expect.poll(() => {
+      const part = stopBeforeTurnConn.view.chat?.activeTurn?.responseParts.find(
+        (p) => p.kind === 'toolCall' && p.toolCall.toolCallId === 'cmd_prespawn_1',
+      )
+      const content = part?.kind === 'toolCall' && 'content' in part.toolCall ? part.toolCall.content : undefined
+      const termItem = content?.find((c) => c.type === 'terminal')
+      if (termItem?.type === 'terminal') termResId = termItem.resource
+      return termResId
+    }, { timeout: 5_000 }).toMatch(/^ahp-terminal:/)
+    const termSnap = await stopBeforeTurnConn.terminal(termResId, false)
+    expect(JSON.stringify(termSnap.state)).toContain('streaming-ok')
+
+    // Permissions approval completes cleanly (never stranded running -> cancelled on endTurn)!
+    const permPromise = daemon.sendServerRequest<{ permissions: Record<string, unknown>; scope: string }>('item/permissions/requestApproval', {
+      threadId: ws2ThreadId,
+      turnId: liveStreamCodexTurn,
+      itemId: 'perm_req_1',
+      reason: 'Allow network',
+      permissions: { network: true },
+    })
+    await expect.poll(() => {
+      const part = stopBeforeTurnConn.view.chat?.activeTurn?.responseParts.find(
+        (p) => p.kind === 'toolCall' && p.toolCall.toolCallId === 'perm_req_1',
+      )
+      return part?.kind === 'toolCall' ? part.toolCall.status : undefined
+    }, { timeout: 5_000 }).toBe('pending-confirmation')
+    await stopBeforeTurnConn.confirmToolCall({ turnId: liveStreamTurn, toolCallId: 'perm_req_1', approved: true, selectedOptionId: 'turn' }, async () => {})
+    expect(await permPromise).toEqual({ permissions: { network: true }, scope: 'turn' })
+
+    daemon.broadcast({
+      method: 'item/completed',
+      params: { threadId: ws2ThreadId, turnId: liveStreamCodexTurn, item: { type: 'commandExecution', id: 'cmd_prespawn_1', command: 'echo streaming-ok', cwd: workspace2, status: 'completed', exitCode: 0 } },
+    })
+    daemon.broadcast({ method: 'turn/completed', params: { threadId: ws2ThreadId, turn: { id: liveStreamCodexTurn, status: 'completed', durationMs: 80 } } })
+    await expect.poll(() => stopBeforeTurnConn.view.chat?.activeTurn, { timeout: 5_000 }).toBeUndefined()
+    const finishedTurn = stopBeforeTurnConn.view.chat!.turns.at(-1)!
+    const finishedPermPart = finishedTurn.responseParts.find((p) => p.kind === 'toolCall' && p.toolCall.toolCallId === 'perm_req_1')
+    expect(finishedPermPart?.kind === 'toolCall' ? finishedPermPart.toolCall.status : undefined).toBe('completed')
+
+    // Mixed-version compatibility: v1 gateway (taskcontinuumInteractiveActions === 1) forwarding origin-stamped owner envelopes still handles remote cancel() via dispatchAction fallback!
     const v1GatewayFixture = await startAgentHostFixture({
       taskcontinuumCanSend: true,
       taskcontinuumInteractiveActions: 1,
@@ -1335,6 +1407,7 @@ describe('Path B native Codex app-server harness', () => {
       startedAt: new Date().toISOString(),
       message: { text: 'Running on v1 gateway', origin: { kind: 'user' } },
     })
+    v1GatewayFixture.setStampDifferentOriginOnNextDispatch(true)
     const v1Endpoint = v1GatewayFixture.endpoint.endpoint
     if (v1Endpoint.type !== 'tcp') throw new Error('Expected tcp endpoint')
     const v1Conn = new AgentHostConnection(

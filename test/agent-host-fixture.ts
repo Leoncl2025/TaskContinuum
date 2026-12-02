@@ -52,6 +52,7 @@ export async function startAgentHostFixture(initializeMeta?: Record<string, unkn
   let withdrawOnNextRemove = false
   let rejectNextChatDispatch: string | undefined
   let beforeNextChatDispatch: (() => void) | undefined
+  let stampDifferentOriginOnNextDispatch = false
   let stallRoot = false
   let fetchTurnsDelayMs = 0
   let modelQueries = 0
@@ -248,6 +249,20 @@ export async function startAgentHostFixture(initializeMeta?: Record<string, unkn
               peerSocket.send(JSON.stringify({ jsonrpc: '2.0', method: 'action', params: envelope }))
             }
           }
+        } else if (stampDifferentOriginOnNextDispatch && channel === chatId) {
+          stampDifferentOriginOnNextDispatch = false
+          const envelope = {
+            channel: chatId,
+            serverSeq: ++sequence,
+            origin: { clientId: `owner-conn-${randomUUID()}`, clientSeq: 99 },
+            action: dispatched,
+          } as unknown as ActionEnvelope
+          chat = chatReducer(chat, envelope.action as Parameters<typeof chatReducer>[1])
+          for (const [peerSocket, subscribed] of subscriptions) {
+            if (subscribed.has(chatId) && peerSocket.readyState === peerSocket.OPEN) {
+              peerSocket.send(JSON.stringify({ jsonrpc: '2.0', method: 'action', params: envelope }))
+            }
+          }
         } else action(dispatched, dispatchOrigin)
       }
       const delayed = message.method === 'subscribe' ? terminalDelays.get(message.params.channel) : undefined
@@ -270,6 +285,9 @@ export async function startAgentHostFixture(initializeMeta?: Record<string, unkn
     setRejectNextChatDispatch: (reason?: string, beforeReject?: () => void) => {
       rejectNextChatDispatch = reason
       beforeNextChatDispatch = beforeReject
+    },
+    setStampDifferentOriginOnNextDispatch: (enabled: boolean) => {
+      stampDifferentOriginOnNextDispatch = enabled
     },
     setWorkingDirectories: (directories: string[]) => { session.workingDirectories = [...directories] },
     historyBytes: (bytes: number, responseId = 3, metadataPadding = false) => {

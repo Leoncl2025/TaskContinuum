@@ -171,12 +171,14 @@ export function ToolConfirmationControls({
       ? 'Approve tool output'
       : 'Approve tool execution'
   const message = 'invocationMessage' in tool ? formatMarkdownField(tool.invocationMessage) : ''
-  const options: readonly ConfirmationOption[] = isParamConfirmation && 'options' in tool && Array.isArray(tool.options) && tool.options.length > 0
+  const serverOptions = isParamConfirmation && 'options' in tool && Array.isArray(tool.options) && tool.options.length > 0
     ? tool.options
-    : [
-        { id: 'approve', label: 'Approve', kind: 'approve' as ConfirmationOption['kind'] },
-        { id: 'deny', label: 'Deny', kind: 'deny' as ConfirmationOption['kind'] },
-      ]
+    : undefined
+  const hasServerOptions = serverOptions !== undefined
+  const options: readonly ConfirmationOption[] = serverOptions ?? [
+    { id: 'approve', label: 'Approve', kind: 'approve' as ConfirmationOption['kind'] },
+    { id: 'deny', label: 'Deny', kind: 'deny' as ConfirmationOption['kind'] },
+  ]
   const risk = isParamConfirmation && 'riskAssessment' in tool ? tool.riskAssessment : undefined
 
   async function decide(option: ConfirmationOption): Promise<void> {
@@ -189,7 +191,7 @@ export function ToolConfirmationControls({
         toolCallId: tool.toolCallId,
         approved: (option.kind as string) === 'approve',
         resultConfirmation: isResultConfirmation || undefined,
-        selectedOptionId: option.id,
+        ...(hasServerOptions ? { selectedOptionId: option.id } : {}),
       })
     } catch (failure) {
       setError(failure instanceof Error ? failure.message : 'Could not send tool confirmation.')

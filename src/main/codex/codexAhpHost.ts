@@ -391,6 +391,7 @@ export interface CodexAhpHostOptions {
   readonly stateDirectory: string
   readonly discovery?: CodexDiscoveryOptions
   readonly cliScriptDirectory?: string
+  readonly resolveWorkspaceRoot?: (sessionCwd: string) => Promise<string | undefined> | string | undefined
   readonly createAppServerClient?: (target: CodexLaunchTarget, signal?: AbortSignal) => Promise<CodexAppServerClient>
 }
 
@@ -1566,7 +1567,11 @@ export class CodexAhpHost {
     })
   }
 
-  private buildMcpServersConfig(session: ManagedCodexSession): Record<string, unknown> {
+  private async buildMcpServersConfig(session: ManagedCodexSession): Promise<Record<string, unknown>> {
+    const resolvedRoot = await Promise.resolve(this.options.resolveWorkspaceRoot?.(session.cwd)).catch(() => undefined)
+    const workspaceRoot = resolvedRoot || session.cwd || undefined
+    if (!workspaceRoot) return {}
+
     const scriptDir = this.cliScriptDirectory ?? resolve(__dirname, '../cli')
     const servers: Record<string, unknown> = {}
     const filesMcpPath = join(scriptDir, 'taskcontinuum-files-mcp.cjs')
@@ -1577,6 +1582,7 @@ export class CodexAhpHost {
         env: {
           ELECTRON_RUN_AS_NODE: '1',
           TASKCONTINUUM_DATA_DIR: this.options.stateDirectory,
+          TASKCONTINUUM_WORKSPACE: workspaceRoot,
         },
       }
     }
@@ -1593,6 +1599,7 @@ export class CodexAhpHost {
         env: {
           ELECTRON_RUN_AS_NODE: '1',
           TASKCONTINUUM_DATA_DIR: this.options.stateDirectory,
+          TASKCONTINUUM_WORKSPACE: workspaceRoot,
         },
       }
     }
@@ -1701,6 +1708,7 @@ export class CodexAhpHost {
         }
         if (session.activeHostTurnId !== turnId) return
       }
+      if (session.activeHostTurnId !== turnId) return
       session.cancelledHostTurns.add(turnId)
       const duration = session.activeTurnStartedMs ? Math.max(0, Date.now() - session.activeTurnStartedMs) : 0
       session.activeHostTurnId = undefined
@@ -1933,7 +1941,11 @@ export class CodexAhpHost {
           await this.cleanupSessionTempAttachments(session)
           return
         }
-        const mcpServers = this.buildMcpServersConfig(session)
+        const mcpServers = await this.buildMcpServersConfig(session)
+        if (isTurnSuperseded()) {
+          await this.cleanupSessionTempAttachments(session)
+          return
+        }
         const configPayload = Object.keys(mcpServers).length > 0 ? { mcp_servers: mcpServers } : undefined
 
         if (!session.threadId) {
@@ -2039,12 +2051,14 @@ export class CodexAhpHost {
         if (codexTurnId) {
           session.hostTurnByCodexTurn.set(codexTurnId, turnId)
           session.codexTurnByHostTurn.set(turnId, codexTurnId)
-          await this.store.recordTurnMapping(session.sessionId, session.threadId, session.cwd, codexTurnId, turnId)
           if (!isTurnSuperseded()) {
             session.activeCodexTurnId = codexTurnId
           }
         }
         resolveStart(codexTurnId)
+        if (codexTurnId) {
+          await this.store.recordTurnMapping(session.sessionId, session.threadId, session.cwd, codexTurnId, turnId).catch(() => undefined)
+        }
         if (codexTurnId && isTurnSuperseded() && !session.cancellingHostTurns.has(turnId)) {
           await client.request('turn/interrupt', { threadId: session.threadId, turnId: codexTurnId }, 10_000).catch(() => undefined)
           return
@@ -2323,7 +2337,32 @@ export class CodexAhpHost {
   private handleItemStarted(session: ManagedCodexSession, turnId: string, item: Record<string, unknown>): void {
     const itemType = typeof item.type === 'string' ? item.type : ''
     const itemId = typeof item.id === 'string' ? item.id : randomUUID()
-    if (session.itemParts.has(itemId)) return
+    const existing = session.itemParts.get(itemId)
+    if (existing) {
+      if (itemType === 'commandExecution' && existing.kind === 'toolCall' && !existing.terminalResource) {
+        const command = typeof item.command === 'string' ? item.command : 'shell command'
+        const idSuffix = session.sessionId.slice('codex:/'.length)
+        const termResource = `ahp-terminal:/codex/${idSuffix}/${sanitizeIdSegment(itemId)}`
+        session.terminals.set(termResource, {
+          title: command.slice(0, 120),
+          content: [],
+          lifecycle: { status: 'running' },
+          claim: { kind: 'session', session: session.sessionId, chat: session.chatId },
+        } as TerminalState)
+        existing.terminalResource = termResource
+        this.applyChatAction(session, {
+          type: 'chat/toolCallContentChanged' as ChatAction['type'],
+          turnId,
+          toolCallId: itemId,
+          content: [{
+            type: CONTENT_TERMINAL,
+            resource: termResource,
+            title: command.slice(0, 120),
+          }],
+        } as ChatAction)
+      }
+      return
+    }
 
     if (itemType === 'agentMessage') {
       session.itemParts.set(itemId, { kind: 'markdown', partId: itemId })
@@ -2682,6 +2721,18 @@ export class CodexAhpHost {
         })
       })
 
+      if (decision.approved && approvalKey !== itemId) {
+        this.applyChatAction(session, {
+          type: 'chat/toolCallComplete' as ChatAction['type'],
+          turnId,
+          toolCallId: approvalKey,
+          result: {
+            success: true,
+            pastTenseMessage: `Approved \`${command}\``,
+          },
+        } as ChatAction)
+      }
+
       if (decision.approved && decision.selectedOptionId === 'acceptForSession') {
         return { decision: 'acceptForSession' }
       }
@@ -2788,6 +2839,15 @@ export class CodexAhpHost {
       if (!decision.approved || decision.selectedOptionId === 'deny') {
         return { permissions: {}, scope: 'turn' }
       }
+      this.applyChatAction(session, {
+        type: 'chat/toolCallComplete' as ChatAction['type'],
+        turnId,
+        toolCallId: itemId,
+        result: {
+          success: true,
+          pastTenseMessage: 'Granted requested permissions',
+        },
+      } as ChatAction)
       return {
         permissions: requestedPermissions,
         scope: decision.selectedOptionId === 'session' ? 'session' : 'turn',
