@@ -120,6 +120,7 @@ type ActiveConnection = {
   sentTurn?: { id: string; calls: Set<string>; running: number }
   remotePendingRelays?: Map<string, RelayToolToCaller>
   sentPendingIds?: Set<string>
+  seenOnStreamPendingIds?: Set<string>
   editingPendingIds?: Set<string>
   recentServerDequeuedIds?: Set<string>
   nativeActionGuards?: Map<number, InternalNativeActionGuard>
@@ -277,6 +278,9 @@ export class AgentHostConnection {
       return taskContinuumToolFailure(new CollaborationError('INVALID_REQUEST', ''))
     }
     const request = accepted.data
+    if (active.sentTurn?.id !== request.turnId && (active.sentPendingIds?.size ?? 0) > 0 && request.channel === this.target.chatId) {
+      try { await this.waitForTurn(request.turnId, active) } catch { /* fall through to authoritative check() */ }
+    }
     const turn = active.sentTurn
     const execute = this.executeRelayedTool
     const check = () => {
@@ -398,14 +402,21 @@ export class AgentHostConnection {
     if (chatValue?.steeringMessage?.id) liveIds.add(chatValue.steeringMessage.id)
     for (const editingId of active.editingPendingIds ?? []) liveIds.add(editingId)
     for (const dequeuedId of active.recentServerDequeuedIds ?? []) liveIds.add(dequeuedId)
+    // Never prune an accepted pending ID whose `chat/pendingMessageSet` broadcast has not arrived on this connection's stream yet!
     if (active.sentPendingIds) {
       for (const candidateId of [...active.sentPendingIds]) {
-        if (!liveIds.has(candidateId)) active.sentPendingIds.delete(candidateId)
+        if (active.seenOnStreamPendingIds?.has(candidateId) && !liveIds.has(candidateId)) {
+          active.sentPendingIds.delete(candidateId)
+          active.seenOnStreamPendingIds.delete(candidateId)
+        }
       }
     }
     if (active.remotePendingRelays) {
       for (const candidateId of [...active.remotePendingRelays.keys()]) {
-        if (!liveIds.has(candidateId)) active.remotePendingRelays.delete(candidateId)
+        if (active.seenOnStreamPendingIds?.has(candidateId) && !liveIds.has(candidateId)) {
+          active.remotePendingRelays.delete(candidateId)
+          active.seenOnStreamPendingIds.delete(candidateId)
+        }
       }
     }
   }
@@ -1043,6 +1054,7 @@ export class AgentHostConnection {
               active.sentPendingIds?.delete(removedPendingId)
               active.remotePendingRelays?.delete(removedPendingId)
               active.recentServerDequeuedIds?.delete(removedPendingId)
+              active.seenOnStreamPendingIds?.delete(removedPendingId)
             }
           }
           if (envelope.action.type === 'chat/pendingMessageSet') {
@@ -1051,12 +1063,23 @@ export class AgentHostConnection {
               active.sentPendingIds?.delete(setAction.id)
               active.remotePendingRelays?.delete(setAction.id)
               active.recentServerDequeuedIds?.delete(setAction.id)
+              active.seenOnStreamPendingIds?.delete(setAction.id)
+            } else {
+              active.seenOnStreamPendingIds ??= new Set()
+              active.seenOnStreamPendingIds.delete(setAction.id)
+              if (active.seenOnStreamPendingIds.size >= MAX_PENDING_CHAT_MESSAGES * 4) {
+                active.seenOnStreamPendingIds.delete(active.seenOnStreamPendingIds.values().next().value!)
+              }
+              active.seenOnStreamPendingIds.add(setAction.id)
             }
           }
           if (envelope.action.type === 'chat/turnStarted') {
             const startedAction = envelope.action as ChatTurnStartedAction
             const consumedId = startedAction.queuedMessageId
-            if (consumedId) active.recentServerDequeuedIds?.delete(consumedId)
+            if (consumedId) {
+              active.recentServerDequeuedIds?.delete(consumedId)
+              active.seenOnStreamPendingIds?.delete(consumedId)
+            }
             if (consumedId && active.sentPendingIds?.delete(consumedId)) {
               active.sentTurn = { id: startedAction.turnId, calls: new Set(), running: 0 }
             }
@@ -1668,7 +1691,8 @@ export class AgentHostConnection {
       if (this.isGateway) {
         this.pruneInactivePendingRelays(active)
         let addedSentPending = false
-        if (effectiveKind === 'queued' && update.expectedKind === 'steering'
+        const alreadyTrackedLocally = Boolean(active.sentPendingIds?.has(id))
+        if (effectiveKind === 'queued' && !alreadyTrackedLocally
           && this.executeRelayedTool && toolRelayCapabilitySchema.safeParse(this.initialized?._meta?.taskcontinuumCollaboration).success) {
           active.sentPendingIds ??= new Set()
           active.sentPendingIds.add(id)
@@ -1754,39 +1778,31 @@ export class AgentHostConnection {
         return nextOrder
       }
       const restoreRelativeOrder = async () => {
-        const currentIds = (this.chat.value?.queuedMessages ?? []).map((item) => item.id)
-        const desiredOrder = computeRelativeOrder(currentIds)
+        let desiredOrder = computeRelativeOrder((this.chat.value?.queuedMessages ?? []).map((item) => item.id))
         if (!desiredOrder) return
-        await authorize()
-        if (this.current !== active || !this.connected || this.readOnly) {
-          throw new AgentHostInteractiveActionRejectedError('unconfirmed')
-        }
-        let idsBeforeReorder: string[] = []
-        await this.dispatchNativeConfirmedChatAction(active, {
-          type: 'chat/queuedMessagesReordered' as ChatQueuedMessagesReorderedAction['type'],
-          order: desiredOrder,
-        }, {
-          captureBeforeApply: () => {
-            idsBeforeReorder = (this.chat.value?.queuedMessages ?? []).map((item) => item.id)
-          },
-        })
-        // If another client/Native concurrently reordered the remaining items while Phase 3 was on the wire,
-        // apply one corrective relative reorder preserving their latest order!
-        const expectedFromLive = computeRelativeOrder(idsBeforeReorder) ?? idsBeforeReorder
-        const actualAfterReorder = (this.chat.value?.queuedMessages ?? []).map((item) => item.id)
-        if (
-          actualAfterReorder.includes(id)
-          && expectedFromLive.length === actualAfterReorder.length
-          && expectedFromLive.some((itemId, idx) => actualAfterReorder[idx] !== itemId)
-        ) {
+        for (let attempt = 0; attempt < 2; attempt++) {
           await authorize()
-          if (this.current === active && this.connected && !this.readOnly && this.chat.findPendingMessage(id)) {
-            await this.dispatchNativeConfirmedChatAction(active, {
-              type: 'chat/queuedMessagesReordered' as ChatQueuedMessagesReorderedAction['type'],
-              order: expectedFromLive,
-            })
+          if (this.current !== active || !this.connected || this.readOnly || !this.chat.findPendingMessage(id)) {
+            throw new AgentHostInteractiveActionRejectedError('unconfirmed')
           }
+          let idsBeforeReorder: string[] = []
+          await this.dispatchNativeConfirmedChatAction(active, {
+            type: 'chat/queuedMessagesReordered' as ChatQueuedMessagesReorderedAction['type'],
+            order: desiredOrder,
+          }, {
+            captureBeforeApply: () => {
+              idsBeforeReorder = (this.chat.value?.queuedMessages ?? []).map((item) => item.id)
+            },
+          })
+          const expectedAtEcho = computeRelativeOrder(idsBeforeReorder) ?? idsBeforeReorder
+          const actualAfterEcho = (this.chat.value?.queuedMessages ?? []).map((item) => item.id)
+          const cleanMatch = actualAfterEcho.includes(id)
+            && expectedAtEcho.length === actualAfterEcho.length
+            && expectedAtEcho.every((itemId, idx) => actualAfterEcho[idx] === itemId)
+          if (cleanMatch) return
+          desiredOrder = expectedAtEcho
         }
+        throw new AgentHostInteractiveActionRejectedError('unconfirmed')
       }
       try {
         await authorize()
