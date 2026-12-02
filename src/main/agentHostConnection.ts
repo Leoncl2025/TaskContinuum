@@ -1044,6 +1044,22 @@ export class AgentHostConnection {
           const existedBeforeApply = removedPendingId ? Boolean(this.chat.findPendingMessage(removedPendingId)) : false
           if (!this.chat.apply(envelope)) {
             if (envelope.rejectionReason !== undefined) {
+              if (
+                ownClientSeq !== undefined
+                && envelope.action.type === 'chat/pendingMessageSet'
+              ) {
+                const rejectedSetId = (envelope.action as ChatPendingMessageSetAction).id
+                if (
+                  active.unconfirmedPendingIds?.delete(rejectedSetId)
+                  && !this.chat.findPendingMessage(rejectedSetId)
+                  && !this.chat.hasConsumedPendingMessage(rejectedSetId)
+                ) {
+                  active.sentPendingIds?.delete(rejectedSetId)
+                  active.remotePendingRelays?.delete(rejectedSetId)
+                  active.seenOnStreamPendingIds?.delete(rejectedSetId)
+                  active.editProbePendingIds?.delete(rejectedSetId)
+                }
+              }
               this.emit({ type: 'action', envelope })
               if (actionGuard) {
                 const reason: InteractiveRejectionReason = /stale|already|not active|no active|no longer|finished|completed|cancelled|not found|missing/i.test(envelope.rejectionReason)
@@ -1759,8 +1775,10 @@ export class AgentHostConnection {
             }
             active.unconfirmedPendingIds.add(id)
           } else {
+            active.editProbePendingIds?.delete(id)
+            active.unconfirmedPendingIds?.delete(id)
             if (addedSentPending) active.sentPendingIds?.delete(id)
-            if (active.seenOnStreamPendingIds?.has(id) && !this.chat.findPendingMessage(id) && !this.chat.hasConsumedPendingMessage(id)) {
+            if (!this.chat.findPendingMessage(id) && !this.chat.hasConsumedPendingMessage(id)) {
               active.sentPendingIds?.delete(id)
             }
           }
