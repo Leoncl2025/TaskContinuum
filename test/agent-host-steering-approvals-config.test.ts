@@ -2171,8 +2171,43 @@ describe('AHP 1.1 steering, queueing, remote approvals/elicitations, and per-cha
       false,
       oldV2Relay,
     )
-    cleanups.push(() => client730966f.close())
-    await client730966f.open()
+    const second730966fRelay = vi.fn(async () => ({ result: { secondConnOk: true } }))
+    const secondConnReleases: string[] = []
+    const client730966fSecond = new AgentHostConnection(
+      target,
+      join(root, 'client-730966f-second'),
+      async (signal) => {
+        const inner = await connectAgentHostWebSocket(
+          gatewayUrl,
+          { headers: { Host: `127.0.0.1:${port}`, Authorization: `Bearer ${token}` } },
+          signal,
+        )
+        return {
+          send(msg) {
+            const raw = typeof msg === 'string' ? msg : JSON.stringify(msg)
+            if (raw.includes('"method":"initialize"') && raw.includes('"taskcontinuumPendingRelayTokens"')) {
+              const parsed = JSON.parse(raw) as { params?: { clientInfo?: Record<string, unknown> } }
+              delete parsed.params?.clientInfo?.taskcontinuumPendingRelayTokens
+              inner.send(JSON.stringify(parsed))
+              return
+            }
+            inner.send(msg)
+          },
+          close: () => inner.close(),
+          async recv() {
+            const frame = await inner.recv()
+            if (frame && frame.kind === 'text' && frame.text.includes('"method":"taskcontinuum/tools/pendingRelayReleased"')) {
+              secondConnReleases.push(frame.text)
+            }
+            return frame
+          },
+        }
+      },
+      false,
+      second730966fRelay,
+    )
+    cleanups.push(() => client730966f.close(), () => client730966fSecond.close())
+    await Promise.all([client730966f.open(), client730966fSecond.open()])
 
     const id730966f = randomUUID()
     await client730966f.setPendingMessage(id730966f, 'queued', 'From 730966f client', undefined, async () => {}, caller)
@@ -2192,5 +2227,48 @@ describe('AHP 1.1 steering, queueing, remote approvals/elicitations, and per-cha
       expect(receivedReleaseFrames.length).toBeGreaterThanOrEqual(1)
       expect(receivedReleaseFrames[0]).toContain('"relayToken"')
     })
+    // Uninvolved second `730966f` connection MUST NOT receive the first connection's release notification,
+    // and its first same-ID submission MUST execute tools cleanly!
+    expect(secondConnReleases).toEqual([])
+    await client730966fSecond.setPendingMessage(id730966f, 'queued', 'Re-queued on second 730966f conn', undefined, async () => {}, caller)
+    await vi.waitFor(() => expect(client730966fSecond.view.chat?.queuedMessages?.map((m) => m.id)).toEqual([id730966f]))
+
+    const turnFromSecond730966f = randomUUID()
+    host.action({ type: 'chat/turnComplete', turnId: turnFromRequeue, duration: 10 })
+    host.action({
+      type: 'chat/turnStarted',
+      turnId: turnFromSecond730966f,
+      queuedMessageId: id730966f,
+      startedAt: '2026-12-02T12:00:20.000Z',
+      message: { text: 'Re-queued on second 730966f conn', origin: { kind: MessageKind.User }, _meta: { taskcontinuumActor: caller } },
+    })
+    const toolCallSecond730966f = randomUUID()
+    host.sessionAction({
+      type: 'session/inputNeededSet',
+      request: {
+        kind: 'toolClientExecution' as SessionInputRequestKind.ToolClientExecution,
+        id: toolCallSecond730966f,
+        turnId: turnFromSecond730966f,
+        clientId,
+        chat: target.chatId,
+        toolCall: {
+          status: 'running' as ToolCallStatus.Running,
+          toolCallId: toolCallSecond730966f,
+          toolName: 'taskcontinuum_collaboration_list_sessions',
+          displayName: 'List sessions',
+          invocationMessage: 'Listing sessions',
+          confirmed: 'not-needed' as never,
+          contributor: { kind: 'client' as ToolCallContributorKind.Client, clientId },
+          toolInput: '{}',
+        },
+      },
+    })
+    await vi.waitFor(() => {
+      const done = (host.dispatches as ChatToolCallCompleteAction[]).find(
+        (item) => item.type === 'chat/toolCallComplete' && item.toolCallId === toolCallSecond730966f,
+      )
+      expect(done?.result).toMatchObject({ success: true, structuredContent: { result: { secondConnOk: true } } })
+    })
+    expect(second730966fRelay).toHaveBeenCalledOnce()
   })
 })

@@ -391,7 +391,7 @@ export function attachAgentHostGateway(server: Server, options: AgentHostGateway
                 channel: target.chatId,
                 id: release.id,
                 serverSeq: release.serverSeq,
-                ...(clientSupportsRelayTokens && release.relayToken ? { relayToken: release.relayToken } : {}),
+                ...((clientSupportsRelayTokens || release.relayToken !== undefined) && release.relayToken ? { relayToken: release.relayToken } : {}),
               },
             })
           }
@@ -433,7 +433,9 @@ export function attachAgentHostGateway(server: Server, options: AgentHostGateway
     const unlisten = connection.listen((event) => {
       if (event.type === 'state') { if (connection.state !== 'connected') fail('owner-offline', connection.sizeLimitError); return }
       if (event.type === 'pending-relay-released') {
-        if (!detachTools || (!pendingSubscriptions.has(target.chatId) && !subscribed.has(target.chatId))) return
+        const matchesThisConnection = event.targetRelay === relayTool
+          || (event.targetClientKey !== undefined && currentVersionKey === event.targetClientKey)
+        if (!matchesThisConnection || !detachTools || (!pendingSubscriptions.has(target.chatId) && !subscribed.has(target.chatId))) return
         if (pendingRelayReleases.length < 1024) {
           pendingRelayReleases.push({
             id: event.id,
@@ -828,6 +830,7 @@ export function attachAgentHostGateway(server: Server, options: AgentHostGateway
                       async () => { await requestAuthorization(true) },
                       {
                         relay: detachTools ? relayTool : undefined,
+                        ...(currentVersionKey ? { clientKey: currentVersionKey } : {}),
                         ...(rpcParams.relayToken ? { relayToken: rpcParams.relayToken } : {}),
                       },
                       access.actor,
@@ -858,6 +861,7 @@ export function attachAgentHostGateway(server: Server, options: AgentHostGateway
                         collaboration,
                         {
                           relay: detachTools ? relayTool : undefined,
+                          ...(currentVersionKey ? { clientKey: currentVersionKey } : {}),
                           ...(rpcParams.relayToken ? { relayToken: rpcParams.relayToken } : {}),
                         },
                         rpcParams.expectedTurnId,
