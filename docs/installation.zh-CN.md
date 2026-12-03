@@ -4,7 +4,7 @@
 
 Task Continuum 可以将你的**本机**连接到运行在 **Dev Box** 上的 **VS Code Copilot** 会话，并通过一个私有的 **GitHub EMU** 仓库同步任务文件和公共 SSH 连接配置。
 
-**完全自给自足：** 无需额外部署中继服务器、云端后端或依赖任何第三方托管服务——一切完全运行在你自己的设备之间，仅使用你自己的私有 GitHub EMU 仓库和 Microsoft 工作账号下的私有 Dev Tunnel。
+**完全自给自足：** 无需中继或后端服务，仅靠你自己的私有 GitHub EMU 仓库和 Microsoft Dev Tunnel 即可工作。
 
 > **步骤执行位置：** **第 1～6 步**在 **Dev Box** 上执行，**第 7 步**在**本机**上执行。
 
