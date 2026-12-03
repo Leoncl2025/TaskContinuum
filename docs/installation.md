@@ -1,5 +1,7 @@
 # Task Continuum Installation Guide
 
+English | [简体中文](installation.zh-CN.md)
+
 Task Continuum connects your **local machine** to **VS Code Copilot** sessions running on your **Dev Box**, using a private **GitHub EMU** repository to sync task files and public SSH connection configuration.
 
 > **Where to run each step:** Complete **Steps 1–6** on your **Dev Box**, then complete **Step 7** on your **local machine**.
