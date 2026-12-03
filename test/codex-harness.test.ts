@@ -1047,6 +1047,38 @@ describe('Path B native Codex app-server harness', () => {
     })
     expect(managedTargets).toEqual([{ kind: 'stdio', codexHome: managedHome, executablePath: managedBin }])
 
+    // Versioned %LOCALAPPDATA%\Programs\Codex\<version>\codex.exe and %LOCALAPPDATA%\OpenAI\Codex\bin\<hash>\codex.exe discovery!
+    const fakeLocalAppData = join(root, 'LocalAppData')
+    const versionedExeOlder = join(fakeLocalAppData, 'Programs', 'Codex', '0.163.0', 'codex.exe')
+    const versionedExeNewer = join(fakeLocalAppData, 'Programs', 'Codex', '0.173.0', 'codex.exe')
+    await mkdir(join(fakeLocalAppData, 'Programs', 'Codex', '0.163.0'), { recursive: true })
+    await mkdir(join(fakeLocalAppData, 'Programs', 'Codex', '0.173.0'), { recursive: true })
+    await writeFile(versionedExeOlder, 'stub')
+    await writeFile(versionedExeNewer, 'stub')
+    const versionedTargets = await discoverCodexLaunchTargets({
+      platform: 'win32',
+      arch: 'x64',
+      env: { CODEX_HOME: join(root, 'empty-codex-home'), PATH: '', LOCALAPPDATA: fakeLocalAppData },
+      lookupWindowsPackageRoots: async () => [],
+    })
+    expect(versionedTargets).toEqual([{ kind: 'stdio', codexHome: join(root, 'empty-codex-home'), executablePath: versionedExeNewer }])
+
+    const fakeLocalAppDataHashOnly = join(root, 'LocalAppDataHash')
+    const hashExe = join(fakeLocalAppDataHashOnly, 'OpenAI', 'Codex', 'bin', 'a1b2c3d4', 'codex.exe')
+    await mkdir(join(fakeLocalAppDataHashOnly, 'OpenAI', 'Codex', 'bin', 'a1b2c3d4'), { recursive: true })
+    await writeFile(hashExe, 'stub')
+    const hashTargets = await discoverCodexLaunchTargets({
+      platform: 'win32',
+      arch: 'x64',
+      env: { CODEX_HOME: join(root, 'empty-codex-home'), PATH: '', LOCALAPPDATA: fakeLocalAppDataHashOnly },
+      lookupWindowsPackageRoots: async () => [],
+    })
+    expect(hashTargets).toEqual([{ kind: 'stdio', codexHome: join(root, 'empty-codex-home'), executablePath: hashExe }])
+
+    // Verify thread/list passes modelProviders: [] so sessions across all model_provider configs (openai, agent-maestro, etc.) are returned!
+    const threadListReq = daemon.receivedRequests.find((r) => r.method === 'thread/list')
+    expect(threadListReq?.params.modelProviders).toEqual([])
+
     const orphanCodexHome = join(root, 'orphan-codex-home')
     await mkdir(join(orphanCodexHome, 'sessions', '2026'), { recursive: true })
     const orphanHost = new CodexAhpHost({

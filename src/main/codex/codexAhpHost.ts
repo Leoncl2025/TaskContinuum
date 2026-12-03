@@ -438,8 +438,11 @@ export class CodexAhpHost {
 
   async hasLocalSessionFiles(): Promise<boolean> {
     const codexHome = resolveCodexHome(this.discoveryOptions.env)
-    const entries = await readdir(join(codexHome, 'sessions')).catch(() => [] as string[])
-    return entries.length > 0
+    const [sessionEntries, rootEntries] = await Promise.all([
+      readdir(join(codexHome, 'sessions')).catch(() => [] as string[]),
+      readdir(codexHome).catch(() => [] as string[]),
+    ])
+    return sessionEntries.length > 0 || rootEntries.some((name) => /^state_\d+\.sqlite$/i.test(name))
   }
 
   connectClient(): AhpTransport {
@@ -1011,6 +1014,7 @@ export class CodexAhpHost {
     }>('thread/list', {
       limit,
       archived: false,
+      modelProviders: [],
       ...(cursor ? { cursor } : {}),
     }, 15_000)
 

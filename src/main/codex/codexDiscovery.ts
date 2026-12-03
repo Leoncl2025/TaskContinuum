@@ -20,6 +20,7 @@ export interface CodexDiscoveryOptions {
   readonly platform?: NodeJS.Platform
   readonly arch?: string
   readonly lookupWindowsPackageRoots?: () => Promise<readonly string[]>
+  readonly lookupWindowsUserPath?: () => Promise<string | undefined>
 }
 
 function codexPackageSuffix(platform: NodeJS.Platform, arch: string): string | undefined {
@@ -164,6 +165,45 @@ async function findExecutableOnPath(
 const WINDOWS_APPMODEL_PACKAGES_KEY = 'HKCU\\Software\\Classes\\Local Settings\\Software\\Microsoft\\Windows\\CurrentVersion\\AppModel\\Repository\\Packages'
 const WINDOWS_MSIX_CACHE_TTL_MS = 30_000
 let windowsMsixRootsCache: { expiresAt: number; roots: readonly string[] } | undefined
+let windowsUserPathCache: { expiresAt: number; value: string | undefined } | undefined
+
+async function defaultLookupWindowsUserPath(): Promise<string | undefined> {
+  if (windowsUserPathCache && windowsUserPathCache.expiresAt > Date.now()) {
+    return windowsUserPathCache.value
+  }
+  let value: string | undefined
+  try {
+    const { stdout } = await execFileAsync(
+      'reg.exe',
+      ['query', 'HKCU\\Environment', '/v', 'Path'],
+      { timeout: 1500, windowsHide: true },
+    )
+    const match = stdout.match(/\bPath\s+REG_(?:EXPAND_)?SZ\s+(.+)/i)
+    value = match?.[1]?.trim()
+  } catch {
+    value = undefined
+  }
+  windowsUserPathCache = { expiresAt: Date.now() + WINDOWS_MSIX_CACHE_TTL_MS, value }
+  return value
+}
+
+async function collectSubdirBinaries(
+  parentDir: string,
+  relativeCandidates: ReadonlyArray<readonly string[]>,
+): Promise<string[]> {
+  const entries = await readdir(parentDir, { withFileTypes: true }).catch(() => [])
+  const subdirs = entries
+    .filter((entry) => entry.isDirectory())
+    .map((entry) => entry.name)
+    .sort((left, right) => right.localeCompare(left, undefined, { numeric: true }))
+  const paths: string[] = []
+  for (const subdir of subdirs.slice(0, 16)) {
+    for (const rel of relativeCandidates) {
+      paths.push(join(parentDir, subdir, ...rel))
+    }
+  }
+  return paths
+}
 
 async function defaultLookupWindowsCodexPackageRoots(): Promise<readonly string[]> {
   if (windowsMsixRootsCache && windowsMsixRootsCache.expiresAt > Date.now()) {
@@ -266,8 +306,25 @@ async function findFallbackInstalledBinary(
       )
     }
     if (env.LOCALAPPDATA) {
+      // Versioned CLI installs (%LOCALAPPDATA%\Programs\Codex\<version>\codex.exe)
+      // and Codex Desktop runtime hash directories (%LOCALAPPDATA%\OpenAI\Codex\bin\<hash>\codex.exe)
+      const [versionedProgramBins, desktopHashBins] = await Promise.all([
+        collectSubdirBinaries(join(env.LOCALAPPDATA, 'Programs', 'Codex'), [
+          ['codex.exe'],
+          ['bin', 'codex.exe'],
+          ['resources', 'codex.exe'],
+          ['resources', 'bin', 'codex.exe'],
+        ]),
+        collectSubdirBinaries(join(env.LOCALAPPDATA, 'OpenAI', 'Codex', 'bin'), [
+          ['codex.exe'],
+        ]),
+      ])
       directCandidates.push(
+        ...versionedProgramBins,
+        ...desktopHashBins,
+        join(env.LOCALAPPDATA, 'OpenAI', 'Codex', 'bin', 'codex.exe'),
         join(env.LOCALAPPDATA, 'Microsoft', 'WindowsApps', 'codex.exe'),
+        join(env.LOCALAPPDATA, 'Programs', 'Codex', 'codex.exe'),
         join(env.LOCALAPPDATA, 'Programs', 'Codex', 'resources', 'codex.exe'),
         join(env.LOCALAPPDATA, 'Programs', 'Codex', 'resources', 'bin', 'codex.exe'),
         join(env.LOCALAPPDATA, 'Codex', 'codex.exe'),
@@ -363,6 +420,19 @@ export async function discoverCodexLaunchTargets(options: CodexDiscoveryOptions 
   if (fromPath) {
     candidates.push({ kind: 'stdio', codexHome, executablePath: fromPath })
     return candidates
+  }
+
+  // On Windows, if Electron was launched from an older shell before User PATH was updated,
+  // also check the live HKCU\Environment Path registry value.
+  if (platform === 'win32' && (options.lookupWindowsUserPath || !options.env)) {
+    const liveUserPath = await (options.lookupWindowsUserPath ?? defaultLookupWindowsUserPath)().catch(() => undefined)
+    if (liveUserPath) {
+      const fromLiveUserPath = await findExecutableOnPath({ ...env, PATH: liveUserPath }, platform, arch)
+      if (fromLiveUserPath) {
+        candidates.push({ kind: 'stdio', codexHome, executablePath: fromLiveUserPath })
+        return candidates
+      }
+    }
   }
 
   const fallback = await findFallbackInstalledBinary(env, platform, arch, codexHome, options.lookupWindowsPackageRoots)
