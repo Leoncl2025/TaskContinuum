@@ -1,5 +1,10 @@
 # Task Continuum Installation Guide
 
+## Prerequisites
+
+- **Microsoft Dev Tunnel CLI** — used to establish SSH connections between your devices. Install via PowerShell (`winget install Microsoft.devtunnel`) or follow [Microsoft's installation guide](https://learn.microsoft.com/en-us/azure/developer/dev-tunnels/get-started).
+- **GitHub EMU account (`ALIAS_microsoft`)** — used to host your private repository for personal task configuration and public SSH connection configuration (do not use a personal GitHub account).
+
 ## 1. Create the task repository
 
 Click **New repo** in **EXPLORER**.
