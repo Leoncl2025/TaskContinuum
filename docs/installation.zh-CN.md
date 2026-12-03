@@ -80,6 +80,12 @@ git -C 'Q:\src\task-tc' remote add -- origin 'https://github.com/ALIAS_microsoft
 if ($LASTEXITCODE -eq 0) { git -C 'Q:\src\task-tc' push --no-follow-tags --recurse-submodules=no -u -- origin 'refs/heads/main:refs/heads/main' }
 ```
 
+如果提示 `remote origin already exists`（已经配置过 `origin`），直接推送即可：
+
+```powershell
+git -C 'Q:\src\task-tc' push -u origin main
+```
+
 ## 5. 配置设备连接
 
 在左侧活动栏点击 **Remote devices**。
