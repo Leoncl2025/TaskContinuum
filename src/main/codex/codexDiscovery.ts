@@ -1,18 +1,33 @@
 import { execFile } from 'node:child_process'
 import { constants } from 'node:fs'
-import { access, lstat, readdir, realpath } from 'node:fs/promises'
+import { access, lstat, readFile, readdir, realpath } from 'node:fs/promises'
 import { homedir } from 'node:os'
-import { delimiter, dirname, isAbsolute, join, resolve } from 'node:path'
+import { delimiter, dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { promisify } from 'node:util'
 
 const execFileAsync = promisify(execFile)
 
 export interface CodexLaunchTarget {
-  readonly kind: 'socket' | 'stdio'
+  readonly kind: 'ws' | 'ws-managed' | 'socket' | 'stdio'
   readonly codexHome: string
+  readonly wsUrl?: string
+  readonly wsToken?: string
+  readonly wsTokenFile?: string
   readonly socketPath?: string
   readonly executablePath?: string
   readonly args?: readonly string[]
+}
+
+export interface CodexSharedEndpointDescriptor {
+  readonly version: 1
+  readonly wsUrl: string
+  readonly authMode: 'capability-token' | 'none'
+  readonly tokenFile?: string
+  readonly executablePath?: string
+  readonly pid?: number
+  readonly startedAt: string
+  readonly powershellAttach?: string
+  readonly posixAttach?: string
 }
 
 export interface CodexDiscoveryOptions {
@@ -51,6 +66,118 @@ export function resolveCodexHome(env: NodeJS.ProcessEnv = process.env): string {
 
 export function defaultCodexControlSocketPath(codexHome: string): string {
   return join(codexHome, 'app-server-control', 'app-server-control.sock')
+}
+
+export function defaultCodexSharedEndpointPath(codexHome: string): string {
+  return join(codexHome, 'taskcontinuum-app-server.json')
+}
+
+export function defaultCodexSharedTokenPath(codexHome: string): string {
+  return join(codexHome, 'taskcontinuum-app-server.token')
+}
+
+function isLoopbackHostname(hostname: string): boolean {
+  const normalized = hostname.trim().toLowerCase()
+  return normalized === '127.0.0.1'
+    || normalized === 'localhost'
+    || normalized === '[::1]'
+    || normalized === '::1'
+}
+
+export function isValidCodexWebSocketUrl(rawUrl: string, options: { requireLoopback?: boolean } = {}): boolean {
+  try {
+    const parsed = new URL(rawUrl.trim())
+    if (parsed.username || parsed.password) return false
+    if (parsed.protocol !== 'ws:' && parsed.protocol !== 'wss:') return false
+    const loopback = isLoopbackHostname(parsed.hostname)
+    if (options.requireLoopback && !loopback) return false
+    // Plaintext ws:// is only allowed on loopback to prevent accidental remote credential exposure.
+    if (parsed.protocol === 'ws:' && !loopback) return false
+    if (parsed.port) {
+      const portNum = Number(parsed.port)
+      if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) return false
+    } else if (loopback) {
+      return false
+    }
+    return true
+  } catch {
+    return false
+  }
+}
+
+function isPathInsideOrSameDirectory(candidateDir: string, parentDir: string): boolean {
+  const rel = relative(resolve(parentDir), resolve(candidateDir))
+  return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel))
+}
+
+function isPidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'EPERM'
+  }
+}
+
+async function isUsableTokenFile(filePath: string): Promise<boolean> {
+  try {
+    const info = await lstat(filePath)
+    if (!info.isFile() || info.isSymbolicLink() || info.size <= 0 || info.size > 8 * 1024) {
+      return false
+    }
+    await access(filePath, constants.R_OK)
+    return true
+  } catch {
+    return false
+  }
+}
+
+export async function readSharedCodexEndpointTarget(codexHome: string): Promise<CodexLaunchTarget | undefined> {
+  const descriptorPath = defaultCodexSharedEndpointPath(codexHome)
+  try {
+    const info = await lstat(descriptorPath)
+    if (!info.isFile() || info.isSymbolicLink() || info.size <= 0 || info.size > 64 * 1024) {
+      return undefined
+    }
+    const raw = await readFile(descriptorPath, 'utf8')
+    const parsed = JSON.parse(raw) as Partial<CodexSharedEndpointDescriptor>
+    if (!parsed || typeof parsed !== 'object' || typeof parsed.wsUrl !== 'string') {
+      return undefined
+    }
+    if (parsed.pid !== undefined && (typeof parsed.pid !== 'number' || !isPidAlive(parsed.pid))) {
+      return undefined
+    }
+    const wsUrl = parsed.wsUrl.trim()
+    if (!isValidCodexWebSocketUrl(wsUrl, { requireLoopback: true })) {
+      return undefined
+    }
+    const authMode = parsed.authMode === 'none' ? 'none' : 'capability-token'
+    if (authMode === 'none') {
+      return { kind: 'ws', codexHome, wsUrl }
+    }
+    const rawTokenFile = typeof parsed.tokenFile === 'string' && parsed.tokenFile.trim()
+      ? resolve(parsed.tokenFile.trim())
+      : defaultCodexSharedTokenPath(codexHome)
+    const [realCodexHome, realTokenDir] = await Promise.all([
+      realpath(codexHome),
+      realpath(dirname(rawTokenFile)),
+    ])
+    if (!isPathInsideOrSameDirectory(realTokenDir, realCodexHome)) {
+      return undefined
+    }
+    if (!(await isUsableTokenFile(rawTokenFile))) {
+      return undefined
+    }
+    return {
+      kind: 'ws',
+      codexHome,
+      wsUrl,
+      wsTokenFile: rawTokenFile,
+    }
+  } catch {
+    return undefined
+  }
 }
 
 async function isUsableFile(filePath: string, platform: NodeJS.Platform): Promise<boolean> {
@@ -190,12 +317,24 @@ async function defaultLookupWindowsUserPath(): Promise<string | undefined> {
 async function collectSubdirBinaries(
   parentDir: string,
   relativeCandidates: ReadonlyArray<readonly string[]>,
+  sortByMtime: boolean = false,
 ): Promise<string[]> {
   const entries = await readdir(parentDir, { withFileTypes: true }).catch(() => [])
-  const subdirs = entries
+  const dirNames = entries
     .filter((entry) => entry.isDirectory())
     .map((entry) => entry.name)
-    .sort((left, right) => right.localeCompare(left, undefined, { numeric: true }))
+  let subdirs: string[]
+  if (sortByMtime && dirNames.length > 1) {
+    const withMtime = await Promise.all(dirNames.map(async (name) => {
+      const mtimeMs = await lstat(join(parentDir, name)).then((s) => s.mtimeMs).catch(() => 0)
+      return { name, mtimeMs }
+    }))
+    subdirs = withMtime
+      .sort((left, right) => (right.mtimeMs - left.mtimeMs) || right.name.localeCompare(left.name, undefined, { numeric: true }))
+      .map((entry) => entry.name)
+  } else {
+    subdirs = dirNames.sort((left, right) => right.localeCompare(left, undefined, { numeric: true }))
+  }
   const paths: string[] = []
   for (const subdir of subdirs.slice(0, 16)) {
     for (const rel of relativeCandidates) {
@@ -317,7 +456,8 @@ async function findFallbackInstalledBinary(
         ]),
         collectSubdirBinaries(join(env.LOCALAPPDATA, 'OpenAI', 'Codex', 'bin'), [
           ['codex.exe'],
-        ]),
+          ['bin', 'codex.exe'],
+        ], true),
       ])
       directCandidates.push(
         ...versionedProgramBins,
@@ -382,6 +522,19 @@ async function findFallbackInstalledBinary(
   return undefined
 }
 
+function appendBinaryTargets(
+  candidates: CodexLaunchTarget[],
+  codexHome: string,
+  executablePath: string,
+  env: NodeJS.ProcessEnv,
+): void {
+  const transportPref = env.TASKCONTINUUM_CODEX_TRANSPORT?.trim().toLowerCase()
+  if (transportPref !== 'stdio') {
+    candidates.push({ kind: 'ws-managed', codexHome, executablePath })
+  }
+  candidates.push({ kind: 'stdio', codexHome, executablePath })
+}
+
 export async function discoverCodexLaunchTargets(options: CodexDiscoveryOptions = {}): Promise<CodexLaunchTarget[]> {
   const env = options.env ?? process.env
   const platform = options.platform ?? process.platform
@@ -389,6 +542,29 @@ export async function discoverCodexLaunchTargets(options: CodexDiscoveryOptions 
   if (env.TASKCONTINUUM_CODEX_DISABLED === '1') return []
 
   const codexHome = resolveCodexHome(env)
+  const explicitWsUrl = env.TASKCONTINUUM_CODEX_WS_URL?.trim()
+  if (explicitWsUrl) {
+    if (!isValidCodexWebSocketUrl(explicitWsUrl)) {
+      return []
+    }
+    const wsToken = env.TASKCONTINUUM_CODEX_WS_TOKEN?.trim() || undefined
+    if (wsToken && /[\r\n]/.test(wsToken)) {
+      return []
+    }
+    const rawTokenFile = env.TASKCONTINUUM_CODEX_WS_TOKEN_FILE?.trim()
+    const wsTokenFile = rawTokenFile ? resolve(rawTokenFile) : undefined
+    if (wsTokenFile && !(await isUsableTokenFile(wsTokenFile))) {
+      return []
+    }
+    return [{
+      kind: 'ws',
+      codexHome,
+      wsUrl: explicitWsUrl,
+      ...(wsToken ? { wsToken } : {}),
+      ...(wsTokenFile ? { wsTokenFile } : {}),
+    }]
+  }
+
   const explicitSocket = env.TASKCONTINUUM_CODEX_SOCKET?.trim()
   if (explicitSocket) {
     if (await isUsableSocketEndpoint(explicitSocket, platform)) {
@@ -402,23 +578,37 @@ export async function discoverCodexLaunchTargets(options: CodexDiscoveryOptions 
     const resolved = resolve(explicitPath)
     if (await isUsableFile(resolved, platform)) {
       const binary = await upgradeShimToNativeBinary(resolved, platform, arch)
-      return [{ kind: 'stdio', codexHome, executablePath: binary }]
+      const candidates: CodexLaunchTarget[] = []
+      if (env.TASKCONTINUUM_CODEX_TRANSPORT?.trim().toLowerCase() !== 'stdio') {
+        const sharedWs = await readSharedCodexEndpointTarget(codexHome)
+        if (sharedWs) candidates.push(sharedWs)
+      }
+      appendBinaryTargets(candidates, codexHome, binary, env)
+      return candidates
     }
     return []
   }
 
   const candidates: CodexLaunchTarget[] = []
 
-  // Prefer attaching to an already-running local Codex app-server daemon socket,
-  // while keeping stdio binary as automatic fallback if the socket file is stale.
+  // Prefer attaching to an already-running local Codex app-server daemon socket on POSIX / Named Pipe,
+  // followed by an already-running shared loopback WebSocket app-server descriptor, while keeping
+  // ws-managed + stdio binary targets as automatic fallbacks if existing endpoints are stale.
   const controlSocket = defaultCodexControlSocketPath(codexHome)
   if (await isUsableSocketEndpoint(controlSocket, platform)) {
     candidates.push({ kind: 'socket', codexHome, socketPath: controlSocket })
   }
 
+  if (env.TASKCONTINUUM_CODEX_TRANSPORT?.trim().toLowerCase() !== 'stdio') {
+    const sharedWs = await readSharedCodexEndpointTarget(codexHome)
+    if (sharedWs) {
+      candidates.push(sharedWs)
+    }
+  }
+
   const fromPath = await findExecutableOnPath(env, platform, arch)
   if (fromPath) {
-    candidates.push({ kind: 'stdio', codexHome, executablePath: fromPath })
+    appendBinaryTargets(candidates, codexHome, fromPath, env)
     return candidates
   }
 
@@ -429,7 +619,7 @@ export async function discoverCodexLaunchTargets(options: CodexDiscoveryOptions 
     if (liveUserPath) {
       const fromLiveUserPath = await findExecutableOnPath({ ...env, PATH: liveUserPath }, platform, arch)
       if (fromLiveUserPath) {
-        candidates.push({ kind: 'stdio', codexHome, executablePath: fromLiveUserPath })
+        appendBinaryTargets(candidates, codexHome, fromLiveUserPath, env)
         return candidates
       }
     }
@@ -437,7 +627,7 @@ export async function discoverCodexLaunchTargets(options: CodexDiscoveryOptions 
 
   const fallback = await findFallbackInstalledBinary(env, platform, arch, codexHome, options.lookupWindowsPackageRoots)
   if (fallback) {
-    candidates.push({ kind: 'stdio', codexHome, executablePath: fallback })
+    appendBinaryTargets(candidates, codexHome, fallback, env)
   }
 
   return candidates

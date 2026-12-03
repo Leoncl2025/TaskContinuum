@@ -1033,7 +1033,10 @@ describe('Path B native Codex app-server harness', () => {
       env: { CODEX_HOME: join(root, 'empty-codex-home'), PATH: '' },
       lookupWindowsPackageRoots: async () => [msixRoot],
     })
-    expect(msixTargets).toEqual([{ kind: 'stdio', codexHome: join(root, 'empty-codex-home'), executablePath: msixCodexExe }])
+    expect(msixTargets).toEqual([
+      { kind: 'ws-managed', codexHome: join(root, 'empty-codex-home'), executablePath: msixCodexExe },
+      { kind: 'stdio', codexHome: join(root, 'empty-codex-home'), executablePath: msixCodexExe },
+    ])
 
     const managedHome = join(root, 'managed-codex-home')
     const managedBin = join(managedHome, 'packages', 'app-server-daemon', 'current', 'bin', 'codex.exe')
@@ -1045,7 +1048,10 @@ describe('Path B native Codex app-server harness', () => {
       env: { CODEX_HOME: managedHome, PATH: '' },
       lookupWindowsPackageRoots: async () => [],
     })
-    expect(managedTargets).toEqual([{ kind: 'stdio', codexHome: managedHome, executablePath: managedBin }])
+    expect(managedTargets).toEqual([
+      { kind: 'ws-managed', codexHome: managedHome, executablePath: managedBin },
+      { kind: 'stdio', codexHome: managedHome, executablePath: managedBin },
+    ])
 
     // Versioned %LOCALAPPDATA%\Programs\Codex\<version>\codex.exe and %LOCALAPPDATA%\OpenAI\Codex\bin\<hash>\codex.exe discovery!
     const fakeLocalAppData = join(root, 'LocalAppData')
@@ -1061,7 +1067,10 @@ describe('Path B native Codex app-server harness', () => {
       env: { CODEX_HOME: join(root, 'empty-codex-home'), PATH: '', LOCALAPPDATA: fakeLocalAppData },
       lookupWindowsPackageRoots: async () => [],
     })
-    expect(versionedTargets).toEqual([{ kind: 'stdio', codexHome: join(root, 'empty-codex-home'), executablePath: versionedExeNewer }])
+    expect(versionedTargets).toEqual([
+      { kind: 'ws-managed', codexHome: join(root, 'empty-codex-home'), executablePath: versionedExeNewer },
+      { kind: 'stdio', codexHome: join(root, 'empty-codex-home'), executablePath: versionedExeNewer },
+    ])
 
     const fakeLocalAppDataHashOnly = join(root, 'LocalAppDataHash')
     const hashExe = join(fakeLocalAppDataHashOnly, 'OpenAI', 'Codex', 'bin', 'a1b2c3d4', 'codex.exe')
@@ -1073,7 +1082,10 @@ describe('Path B native Codex app-server harness', () => {
       env: { CODEX_HOME: join(root, 'empty-codex-home'), PATH: '', LOCALAPPDATA: fakeLocalAppDataHashOnly },
       lookupWindowsPackageRoots: async () => [],
     })
-    expect(hashTargets).toEqual([{ kind: 'stdio', codexHome: join(root, 'empty-codex-home'), executablePath: hashExe }])
+    expect(hashTargets).toEqual([
+      { kind: 'ws-managed', codexHome: join(root, 'empty-codex-home'), executablePath: hashExe },
+      { kind: 'stdio', codexHome: join(root, 'empty-codex-home'), executablePath: hashExe },
+    ])
 
     // Verify thread/list passes modelProviders: [] so sessions across all model_provider configs (openai, agent-maestro, etc.) are returned!
     const threadListReq = daemon.receivedRequests.find((r) => r.method === 'thread/list')
@@ -1694,4 +1706,797 @@ describe('Path B native Codex app-server harness', () => {
     expect(ghcTurnDispatch?.message?.text).toBe('Hello GHC! Parser review finished on Codex side.')
     expect(ghcTurnDispatch?.message?._meta?.taskcontinuumCollaboration?.sourceTarget?.sessionId).toBe(codexTarget.sessionId)
   }, 25_000)
+
+  it('supports true Codex CLI + Task Continuum dual-write and live external turn sync over shared loopback WebSocket app-server', async () => {
+    const { readFile, writeFile } = await import('node:fs/promises')
+    const { CodexAppServerClient } = await import('../src/main/codex/codexAppServerClient')
+    const {
+      defaultCodexSharedEndpointPath,
+      discoverCodexLaunchTargets,
+      isValidCodexWebSocketUrl,
+    } = await import('../src/main/codex/codexDiscovery')
+
+    // 1. Validate WebSocket URL security guardrails.
+    expect(isValidCodexWebSocketUrl('ws://127.0.0.1:45123')).toBe(true)
+    expect(isValidCodexWebSocketUrl('ws://[::1]:45123')).toBe(true)
+    expect(isValidCodexWebSocketUrl('ws://localhost:45123')).toBe(true)
+    expect(isValidCodexWebSocketUrl('wss://codex.example.com:8443')).toBe(true)
+    expect(isValidCodexWebSocketUrl('ws://192.168.1.25:45123')).toBe(false)
+    expect(isValidCodexWebSocketUrl('ws://user:secret@127.0.0.1:45123')).toBe(false)
+    expect(isValidCodexWebSocketUrl('http://127.0.0.1:45123')).toBe(false)
+
+    const root = await mkdtemp(join(tmpdir(), 'tc-codex-dualwrite-'))
+    const codexHome = join(root, 'codex-home')
+    const binDir = join(root, 'bin')
+    const tcProfile = join(root, 'tc-profile')
+    const tcReconnectProfile = join(root, 'tc-profile-reconnect')
+    const workspaceCwd = join(root, 'workspace')
+    await mkdir(codexHome, { recursive: true })
+    await mkdir(binDir, { recursive: true })
+    await mkdir(tcProfile, { recursive: true })
+    await mkdir(tcReconnectProfile, { recursive: true })
+    await mkdir(workspaceCwd, { recursive: true })
+
+    // Realistic multi-client WebSocket codex app-server script matching codex-cli 0.173.0:
+    // - Parses `--listen ws://127.0.0.1:0 --ws-auth capability-token --ws-token-file <path>`
+    // - Enforces Bearer token SHA-256 check on HTTP Upgrade + rejects Origin headers
+    // - Prints ANSI-colored `listening on: ws://127.0.0.1:<port>` banner to stderr
+    // - Routes thread notifications/approvals ONLY to connections subscribed via `thread/start` or `thread/resume`
+    // - Emits `turn/started` with `items: []` followed by `item/started` (`type: 'userMessage'`)
+    const wsServerScript = join(binDir, 'ws-codex-app-server.mjs')
+    await writeFile(wsServerScript, `
+      import { createHash, timingSafeEqual, randomUUID } from 'node:crypto'
+      import { readFileSync } from 'node:fs'
+      import { createServer } from 'node:http'
+      import { createRequire } from 'node:module'
+      const { WebSocketServer } = createRequire(${JSON.stringify(import.meta.url)})('ws')
+
+      const args = process.argv.slice(2)
+      if (args[0] !== 'app-server') {
+        process.stderr.write('Expected app-server subcommand\\n')
+        process.exit(2)
+      }
+      const listenIdx = args.indexOf('--listen')
+      const listenArg = listenIdx >= 0 ? args[listenIdx + 1] : ''
+      if (!listenArg || !listenArg.startsWith('ws://')) {
+        process.stderr.write('Expected --listen ws://...\\n')
+        process.exit(2)
+      }
+      const authIdx = args.indexOf('--ws-auth')
+      const authMode = authIdx >= 0 ? args[authIdx + 1] : null
+      const tokenFileIdx = args.indexOf('--ws-token-file')
+      const tokenFile = tokenFileIdx >= 0 ? args[tokenFileIdx + 1] : null
+      let expectedDigest = null
+      if (authMode === 'capability-token') {
+        const rawSecret = readFileSync(tokenFile, 'utf8').trim()
+        expectedDigest = createHash('sha256').update(rawSecret, 'utf8').digest()
+      }
+
+      const listenUrl = new URL(listenArg)
+      const threads = new Map()
+      const subscribersByThread = new Map()
+      const pendingApprovals = new Map()
+      let nextServerReqId = 7000
+
+      function subscribeWs(threadId, ws) {
+        let set = subscribersByThread.get(threadId)
+        if (!set) {
+          set = new Set()
+          subscribersByThread.set(threadId, set)
+        }
+        set.add(ws)
+      }
+
+      function sendToThreadSubscribers(threadId, payload) {
+        const encoded = JSON.stringify(payload)
+        const set = subscribersByThread.get(threadId)
+        if (!set) return
+        for (const client of set) {
+          if (client.readyState === 1) client.send(encoded)
+        }
+      }
+
+      const wss = new WebSocketServer({ noServer: true })
+      const server = createServer((req, res) => {
+        if (req.url === '/readyz' || req.url === '/healthz') {
+          res.writeHead(200).end('ok')
+          return
+        }
+        res.writeHead(404).end()
+      })
+
+      server.on('upgrade', (req, socket, head) => {
+        if (req.headers.origin) {
+          socket.write('HTTP/1.1 403 Forbidden\\r\\n\\r\\n')
+          socket.destroy()
+          return
+        }
+        if (expectedDigest) {
+          const authHeader = String(req.headers.authorization || '')
+          const match = authHeader.match(/^Bearer\\s+(.+)$/i)
+          const provided = match ? match[1].trim() : ''
+          const actualDigest = createHash('sha256').update(provided, 'utf8').digest()
+          if (!provided || !timingSafeEqual(expectedDigest, actualDigest)) {
+            socket.write('HTTP/1.1 401 Unauthorized\\r\\n\\r\\n')
+            socket.destroy()
+            return
+          }
+        }
+        wss.handleUpgrade(req, socket, head, (ws) => {
+          ws.on('close', () => {
+            for (const set of subscribersByThread.values()) set.delete(ws)
+          })
+          ws.on('message', (raw) => {
+            const msg = JSON.parse(raw.toString('utf8'))
+            // Client response to a server approval request: first responder wins and resolves all other subscribers!
+            if (msg.id !== undefined && !msg.method) {
+              const entry = pendingApprovals.get(msg.id)
+              if (entry) {
+                pendingApprovals.delete(msg.id)
+                sendToThreadSubscribers(entry.threadId, {
+                  method: 'serverRequest/resolved',
+                  params: { threadId: entry.threadId, requestId: msg.id },
+                })
+                entry.onResolved(msg.result)
+              }
+              return
+            }
+            if (msg.method === 'initialized') return
+            const { id, method, params = {} } = msg
+            if (id === undefined || typeof method !== 'string') return
+
+            if (method === 'initialize') {
+              ws.send(JSON.stringify({ id, result: { userAgent: 'codex-ws-real/0.173.0' } }))
+              return
+            }
+            if (method === 'model/list') {
+              ws.send(JSON.stringify({
+                id,
+                result: {
+                  data: [{
+                    id: 'gpt-5.3-codex',
+                    model: 'gpt-5.3-codex',
+                    displayName: 'GPT-5.3 Codex',
+                    hidden: false,
+                    supportedReasoningEfforts: ['medium', 'high'],
+                    defaultReasoningEffort: 'high',
+                    serviceTiers: [],
+                    isDefault: true,
+                  }],
+                  nextCursor: null,
+                },
+              }))
+              return
+            }
+            if (method === 'thread/list') {
+              ws.send(JSON.stringify({ id, result: { data: [...threads.values()], nextCursor: null } }))
+              return
+            }
+            if (method === 'thread/read') {
+              const t = threads.get(String(params.threadId))
+              if (!t) {
+                ws.send(JSON.stringify({ id, error: { code: -32004, message: 'Thread not found' } }))
+                return
+              }
+              ws.send(JSON.stringify({ id, result: { thread: t } }))
+              return
+            }
+            if (method === 'thread/start') {
+              const threadId = '01963d00-' + randomUUID().slice(9)
+              const nowSec = Math.floor(Date.now() / 1000)
+              const thread = {
+                id: threadId,
+                name: null,
+                preview: '',
+                cwd: String(params.cwd || process.cwd()),
+                createdAt: nowSec,
+                updatedAt: nowSec,
+                parentThreadId: null,
+                turns: [],
+              }
+              threads.set(threadId, thread)
+              subscribeWs(threadId, ws)
+              ws.send(JSON.stringify({ id, result: { thread } }))
+              return
+            }
+            if (method === 'thread/resume') {
+              const threadId = String(params.threadId)
+              const t = threads.get(threadId)
+              if (!t) {
+                ws.send(JSON.stringify({ id, error: { code: -32004, message: 'Thread not found' } }))
+                return
+              }
+              subscribeWs(threadId, ws)
+              ws.send(JSON.stringify({
+                id,
+                result: { thread: { ...t, turns: params.excludeTurns ? [] : t.turns } },
+              }))
+              return
+            }
+            if (method === 'turn/start') {
+              const threadId = String(params.threadId)
+              const t = threads.get(threadId)
+              if (!t) {
+                ws.send(JSON.stringify({ id, error: { code: -32004, message: 'Thread not found' } }))
+                return
+              }
+              if (t.turns.at(-1)?.status === 'inProgress') {
+                ws.send(JSON.stringify({ id, error: { code: -32000, message: 'Thread already has an in-progress turn' } }))
+                return
+              }
+              const turnId = '01963d99-' + randomUUID().slice(9)
+              const inputArr = Array.isArray(params.input) ? params.input : []
+              const userText = inputArr.filter((i) => i.type === 'text').map((i) => i.text).join('\\n')
+              if (userText && !t.preview) t.preview = userText
+              const userItem = {
+                type: 'userMessage',
+                id: 'usr_' + randomUUID().slice(0, 8),
+                ...(params.clientUserMessageId ? { clientId: params.clientUserMessageId } : {}),
+                content: [{ type: 'text', text: userText }],
+              }
+              const turnRecord = {
+                id: turnId,
+                status: 'inProgress',
+                startedAt: Math.floor(Date.now() / 1000),
+                items: [userItem],
+              }
+              t.turns.push(turnRecord)
+              ws.send(JSON.stringify({ id, result: { turn: { id: turnId, status: 'inProgress', items: [] } } }))
+              setImmediate(() => {
+                // Match upstream bespoke_event_handling.rs: turn/started has items: [], followed by item/started(userMessage)!
+                sendToThreadSubscribers(threadId, {
+                  method: 'turn/started',
+                  params: { threadId, turn: { id: turnId, status: 'inProgress', items: [] } },
+                })
+                sendToThreadSubscribers(threadId, {
+                  method: 'item/started',
+                  params: { threadId, turnId, item: userItem },
+                })
+                sendToThreadSubscribers(threadId, {
+                  method: 'item/completed',
+                  params: { threadId, turnId, item: userItem },
+                })
+                if (params._autoCompleteReply) {
+                  const msgItem = { type: 'agentMessage', id: 'msg_' + randomUUID().slice(0, 8), text: String(params._autoCompleteReply) }
+                  turnRecord.items.push(msgItem)
+                  sendToThreadSubscribers(threadId, {
+                    method: 'item/started',
+                    params: { threadId, turnId, item: { type: 'agentMessage', id: msgItem.id, text: '' } },
+                  })
+                  sendToThreadSubscribers(threadId, {
+                    method: 'item/agentMessage/delta',
+                    params: { threadId, turnId, itemId: msgItem.id, delta: msgItem.text },
+                  })
+                  sendToThreadSubscribers(threadId, {
+                    method: 'item/completed',
+                    params: { threadId, turnId, item: msgItem },
+                  })
+                  turnRecord.status = 'completed'
+                  turnRecord.durationMs = 45
+                  sendToThreadSubscribers(threadId, {
+                    method: 'turn/completed',
+                    params: { threadId, turn: { id: turnId, status: 'completed', durationMs: 45 } },
+                  })
+                }
+              })
+              return
+            }
+            if (method === 'turn/steer') {
+              const threadId = String(params.threadId)
+              const t = threads.get(threadId)
+              const active = t?.turns.at(-1)
+              if (!active || active.status !== 'inProgress' || active.id !== params.expectedTurnId) {
+                ws.send(JSON.stringify({ id, error: { code: -32000, message: 'No matching in-progress turn' } }))
+                return
+              }
+              const inputArr = Array.isArray(params.input) ? params.input : []
+              const steerText = inputArr.filter((i) => i.type === 'text').map((i) => i.text).join('\\n')
+              const steerItem = {
+                type: 'userMessage',
+                id: 'steer_' + randomUUID().slice(0, 8),
+                content: [{ type: 'text', text: steerText }],
+              }
+              active.items.push(steerItem)
+              ws.send(JSON.stringify({ id, result: { turnId: active.id } }))
+              sendToThreadSubscribers(threadId, {
+                method: 'item/started',
+                params: { threadId, turnId: active.id, item: steerItem },
+              })
+              return
+            }
+            if (method === 'turn/interrupt') {
+              const threadId = String(params.threadId)
+              const t = threads.get(threadId)
+              const active = t?.turns.find((tr) => tr.id === params.turnId)
+              if (active && active.status === 'inProgress') {
+                active.status = 'interrupted'
+                sendToThreadSubscribers(threadId, {
+                  method: 'turn/completed',
+                  params: { threadId, turn: { id: active.id, status: 'interrupted', durationMs: 20 } },
+                })
+              }
+              ws.send(JSON.stringify({ id, result: {} }))
+              return
+            }
+            // Test helper RPCs for driving rich CLI turn events on the server side!
+            if (method === 'test/emitCliTurnProgress') {
+              const { threadId, turnId } = params
+              const t = threads.get(String(threadId))
+              const active = t?.turns.find((tr) => tr.id === turnId)
+              sendToThreadSubscribers(String(threadId), {
+                method: 'item/reasoning/summaryTextDelta',
+                params: { threadId, turnId, itemId: 'rsn_cli_1', delta: 'Inspecting shared WebSocket state...' },
+              })
+              sendToThreadSubscribers(String(threadId), {
+                method: 'item/started',
+                params: { threadId, turnId, item: { type: 'commandExecution', id: 'cmd_cli_1', command: 'npm run test:unit' } },
+              })
+              sendToThreadSubscribers(String(threadId), {
+                method: 'item/commandExecution/outputDelta',
+                params: { threadId, turnId, itemId: 'cmd_cli_1', delta: 'PASS shared-ws\\r\\n' },
+              })
+              const reqId = ++nextServerReqId
+              pendingApprovals.set(reqId, {
+                threadId: String(threadId),
+                onResolved: (decisionRes) => {
+                  const declined = decisionRes?.decision === 'decline'
+                  const cmdCompleted = {
+                    type: 'commandExecution',
+                    id: 'cmd_cli_1',
+                    command: 'npm run test:unit',
+                    cwd: ${JSON.stringify(workspaceCwd)},
+                    status: declined ? 'declined' : 'completed',
+                    aggregatedOutput: 'PASS shared-ws\\r\\n',
+                    exitCode: declined ? 1 : 0,
+                    durationMs: 80,
+                  }
+                  const msgCompleted = {
+                    type: 'agentMessage',
+                    id: 'msg_cli_1',
+                    text: 'CLI turn finished (' + String(decisionRes?.decision || 'accept') + ').',
+                  }
+                  if (active) {
+                    active.items.push(cmdCompleted, msgCompleted)
+                    active.status = 'completed'
+                    active.durationMs = 120
+                  }
+                  sendToThreadSubscribers(String(threadId), {
+                    method: 'item/completed',
+                    params: { threadId, turnId, item: cmdCompleted },
+                  })
+                  sendToThreadSubscribers(String(threadId), {
+                    method: 'item/agentMessage/delta',
+                    params: { threadId, turnId, itemId: 'msg_cli_1', delta: msgCompleted.text },
+                  })
+                  sendToThreadSubscribers(String(threadId), {
+                    method: 'item/completed',
+                    params: { threadId, turnId, item: msgCompleted },
+                  })
+                  sendToThreadSubscribers(String(threadId), {
+                    method: 'turn/completed',
+                    params: { threadId, turn: { id: turnId, status: 'completed', durationMs: 120 } },
+                  })
+                },
+              })
+              sendToThreadSubscribers(String(threadId), {
+                id: reqId,
+                method: 'item/commandExecution/requestApproval',
+                params: {
+                  kind: 'command',
+                  threadId,
+                  turnId,
+                  itemId: 'cmd_cli_1',
+                  reason: 'Allow CLI regression test command',
+                  command: 'npm run test:unit',
+                  cwd: ${JSON.stringify(workspaceCwd)},
+                },
+              })
+              ws.send(JSON.stringify({ id, result: { approvalRequestId: reqId } }))
+              return
+            }
+            if (method === 'test/startRunningCmdOnTurn') {
+              const { threadId, turnId, itemId, command } = params
+              const t = threads.get(String(threadId))
+              const active = t?.turns.find((tr) => tr.id === turnId)
+              const runningItem = {
+                type: 'commandExecution',
+                id: String(itemId),
+                command: String(command),
+                status: 'inProgress',
+                aggregatedOutput: 'running line 1\\r\\n',
+              }
+              if (active) active.items.push(runningItem)
+              ws.send(JSON.stringify({ id, result: {} }))
+              return
+            }
+            if (method === 'test/completeTurn') {
+              const { threadId, turnId, text } = params
+              const t = threads.get(String(threadId))
+              const active = t?.turns.find((tr) => tr.id === turnId)
+              const msgItem = { type: 'agentMessage', id: 'msg_' + randomUUID().slice(0, 8), text: String(text || 'Done') }
+              if (active) {
+                active.items.push(msgItem)
+                active.status = 'completed'
+                active.durationMs = 50
+              }
+              sendToThreadSubscribers(String(threadId), {
+                method: 'item/agentMessage/delta',
+                params: { threadId, turnId, itemId: msgItem.id, delta: msgItem.text },
+              })
+              sendToThreadSubscribers(String(threadId), {
+                method: 'item/completed',
+                params: { threadId, turnId, item: msgItem },
+              })
+              sendToThreadSubscribers(String(threadId), {
+                method: 'turn/completed',
+                params: { threadId, turn: { id: turnId, status: 'completed', durationMs: 50 } },
+              })
+              ws.send(JSON.stringify({ id, result: {} }))
+              return
+            }
+            ws.send(JSON.stringify({ id, result: {} }))
+          })
+        })
+      })
+
+      server.listen(Number(listenUrl.port || 0), listenUrl.hostname, () => {
+        const addr = server.address()
+        const actualUrl = 'ws://' + addr.address + ':' + addr.port
+        // Emit ANSI-colored banner matching codex-rs/app-server-transport/src/transport/websocket.rs!
+        process.stderr.write('\\x1b[1;36mcodex app-server (WebSockets)\\x1b[0m\\n')
+        process.stderr.write('  \\x1b[2mlistening on:\\x1b[0m \\x1b[32m' + actualUrl + '\\x1b[0m\\n')
+      })
+    `, { mode: 0o700 })
+
+    let codexWrapper: string
+    if (process.platform === 'win32') {
+      codexWrapper = join(binDir, 'codex.cmd')
+      await writeFile(codexWrapper, `@echo off\r\n"${process.execPath}" "${wsServerScript}" %*\r\n`)
+    } else {
+      codexWrapper = join(binDir, 'codex')
+      await writeFile(codexWrapper, `#!/bin/sh\nexec "${process.execPath}" "${wsServerScript}" "$@"\n`, { mode: 0o755 })
+    }
+
+    const codexEnv = {
+      ...process.env,
+      CODEX_HOME: codexHome,
+      TASKCONTINUUM_CODEX_PATH: codexWrapper,
+    }
+    const tcHost = new CodexAhpHost({
+      stateDirectory: tcProfile,
+      discovery: { env: codexEnv },
+    })
+    const owner = { clientId: randomUUID(), machineName: 'DualWrite-Machine' }
+    const registry = new AgentHostRegistry(tcProfile, [], async () => owner, tcHost)
+    cleanups.push(async () => {
+      await registry.close()
+      await rm(root, { recursive: true, force: true })
+    })
+
+    // 2. Boot TC's CodexAhpHost — verify it launches `ws-managed` with capability-token auth & writes descriptor!
+    const initialList = await registry.list()
+    expect(initialList.warnings).toEqual([])
+    const sharedEndpoint = tcHost.sharedEndpoint
+    expect(sharedEndpoint).toBeDefined()
+    expect(sharedEndpoint?.managed).toBe(true)
+    expect(sharedEndpoint?.authMode).toBe('capability-token')
+    expect(sharedEndpoint?.wsUrl).toMatch(/^ws:\/\/127\.0\.0\.1:\d+$/)
+
+    const descriptorRaw = await readFile(defaultCodexSharedEndpointPath(codexHome), 'utf8')
+    const descriptor = JSON.parse(descriptorRaw) as { wsUrl: string; authMode: string; tokenFile: string }
+    expect(descriptor.wsUrl).toBe(sharedEndpoint!.wsUrl)
+    expect(descriptor.authMode).toBe('capability-token')
+    expect(descriptor.tokenFile).toBeTruthy()
+    const rawToken = (await readFile(descriptor.tokenFile, 'utf8')).trim()
+    expect(rawToken.length).toBeGreaterThanOrEqual(32)
+    // Security: raw capability token MUST NOT be embedded inside the JSON descriptor!
+    expect(descriptorRaw).not.toContain(rawToken)
+
+    // Unauthenticated WebSocket connection MUST be rejected with 401!
+    await expect(
+      CodexAppServerClient.connect({ kind: 'ws', codexHome, wsUrl: descriptor.wsUrl }),
+    ).rejects.toThrow()
+
+    // Discovery now automatically surfaces the live shared `ws` endpoint FIRST!
+    const discoveredWithRunningServer = await discoverCodexLaunchTargets({ env: codexEnv })
+    expect(discoveredWithRunningServer[0]).toMatchObject({
+      kind: 'ws',
+      wsUrl: descriptor.wsUrl,
+      wsTokenFile: descriptor.tokenFile,
+    })
+
+    // 3. Connect a simulated `codex --remote` CLI client to the EXACT SAME `ws://127.0.0.1:<port>` app-server!
+    const cliClient = await CodexAppServerClient.connect({
+      kind: 'ws',
+      codexHome,
+      wsUrl: descriptor.wsUrl,
+      wsToken: rawToken,
+    })
+    cleanups.push(async () => { await cliClient.close() })
+
+    const cliNotifications: Array<{ method: string; params: Record<string, unknown> }> = []
+    const cliServerRequests: Array<{ id: number | string; method: string; params: Record<string, unknown> }> = []
+    let resolveCliApprovalFromCliSide: ((decision: string) => void) | undefined
+    cliClient.onNotification((n) => cliNotifications.push(n))
+    cliClient.setServerRequestHandler(async (req) => {
+      cliServerRequests.push(req)
+      return new Promise((resolveReply) => {
+        resolveCliApprovalFromCliSide = (decision: string) => resolveReply({ decision })
+      })
+    })
+
+    // CLI creates a thread (`thread/start`) and runs Turn 1 from CLI!
+    const cliStarted = await cliClient.request<{ thread: { id: string } }>('thread/start', { cwd: workspaceCwd })
+    const sharedThreadId = cliStarted.thread.id
+    await cliClient.request('turn/start', {
+      threadId: sharedThreadId,
+      input: [{ type: 'text', text: 'Initial setup from Codex CLI' }],
+      _autoCompleteReply: 'Initial CLI turn complete.',
+    })
+    await expect.poll(
+      () => cliNotifications.some((n) => n.method === 'turn/completed' && n.params.threadId === sharedThreadId),
+      { timeout: 5_000 },
+    ).toBe(true)
+
+    // 4. Open that same thread in Task Continuum via real AgentHostConnection!
+    const sessionChannel = `codex:/${sharedThreadId}`
+    const chatChannel = `ahp-chat:/codex/${sharedThreadId}`
+    const sharedTarget = {
+      sessionId: sessionChannel,
+      chatId: chatChannel,
+      owner,
+    }
+    const tcConn = new AgentHostConnection(
+      sharedTarget,
+      tcProfile,
+      async () => tcHost.connectClient(),
+      true,
+    )
+    cleanups.push(async () => { await tcConn.close() })
+    await tcConn.open()
+    expect(tcConn.view.chat?.turns).toHaveLength(1)
+    expect(tcConn.view.chat?.turns[0].message.text).toBe('Initial setup from Codex CLI')
+
+    // 5. Dual-Write Direction A (TC -> CLI): Task Continuum sends Turn 2 on the CLI-created thread without any lock conflict!
+    const tcTurn2Id = randomUUID()
+    await tcConn.send(tcTurn2Id, 'Second turn sent from Task Continuum', undefined, async () => {})
+    await expect.poll(
+      () => cliNotifications.some(
+        (n) => n.method === 'item/started'
+          && n.params.threadId === sharedThreadId
+          && (n.params.item as { content?: Array<{ text?: string }> })?.content?.[0]?.text === 'Second turn sent from Task Continuum',
+      ),
+      { timeout: 5_000 },
+    ).toBe(true)
+    const tcTurn2CodexId = String(
+      (cliNotifications.find(
+        (n) => n.method === 'item/started'
+          && (n.params.item as { content?: Array<{ text?: string }> })?.content?.[0]?.text === 'Second turn sent from Task Continuum',
+      )!.params).turnId,
+    )
+    await cliClient.request('test/completeTurn', {
+      threadId: sharedThreadId,
+      turnId: tcTurn2CodexId,
+      text: 'Reply to TC turn 2.',
+    })
+    await expect.poll(() => tcConn.view.chat?.turns.length, { timeout: 5_000 }).toBe(2)
+    // Regression check: TC's own user prompt echo MUST NOT append a bogus "Steered from Codex CLI:" notification!
+    expect(
+      tcConn.view.chat?.turns[1].responseParts.some((p) => p.kind === 'systemNotification'),
+    ).toBe(false)
+
+    // 6. Dual-Write Direction B (CLI -> TC Real-Time Sync): Codex CLI starts Turn 3!
+    // Verify TC receives live user prompt, reasoning, terminal streaming, CLI mid-turn steer, cross-client approval resolution, and completion!
+    const cliTurn3Res = await cliClient.request<{ turn: { id: string } }>('turn/start', {
+      threadId: sharedThreadId,
+      input: [{ type: 'text', text: 'Run full regression from Codex CLI' }],
+    })
+    const cliTurn3Id = cliTurn3Res.turn.id
+
+    await expect.poll(() => tcConn.view.chat?.activeTurn?.message.text, { timeout: 5_000 }).toBe('Run full regression from Codex CLI')
+
+    // Concurrency guard: attempting to send a new turn in TC while CLI Turn 3 is active is rejected cleanly without clobbering activeTurn!
+    await expect(
+      tcConn.send(randomUUID(), 'Should not clobber active CLI turn', undefined, async () => {}),
+    ).rejects.toThrow(/busy/i)
+    expect(tcConn.view.chat?.activeTurn?.message.text).toBe('Run full regression from Codex CLI')
+
+    // Mid-turn steer from Codex CLI appears live in TC!
+    await cliClient.request('turn/steer', {
+      threadId: sharedThreadId,
+      expectedTurnId: cliTurn3Id,
+      input: [{ type: 'text', text: 'Focus on Windows WebSocket path' }],
+    })
+    await expect.poll(
+      () => tcConn.view.chat?.activeTurn?.responseParts.some(
+        (p) => p.kind === 'systemNotification' && typeof p.content === 'string' && p.content.includes('Focus on Windows WebSocket path'),
+      ),
+      { timeout: 5_000 },
+    ).toBe(true)
+
+    // Steer from Task Continuum into the active CLI turn ALSO works seamlessly!
+    await tcConn.steer(randomUUID(), 'Also verify capability token auth', undefined, async () => {})
+    await expect.poll(
+      () => cliNotifications.some(
+        (n) => n.method === 'item/started'
+          && (n.params.item as { content?: Array<{ text?: string }> })?.content?.[0]?.text === 'Also verify capability token auth',
+      ),
+      { timeout: 5_000 },
+    ).toBe(true)
+
+    // Emit reasoning + command execution + interactive approval on CLI Turn 3!
+    await cliClient.request('test/emitCliTurnProgress', {
+      threadId: sharedThreadId,
+      turnId: cliTurn3Id,
+    })
+
+    await expect.poll(
+      () => tcConn.view.chat?.activeTurn?.responseParts.some(
+        (p) => p.kind === 'toolCall' && 'confirmationTitle' in p.toolCall && p.toolCall.confirmationTitle === 'Allow CLI regression test command',
+      ),
+      { timeout: 5_000 },
+    ).toBe(true)
+
+    // Deny from Codex CLI side -> `serverRequest/resolved` + `item/completed(status: 'declined')` cleanly completes the tool call (never stuck in `running`!) and finishes Turn 3!
+    expect(resolveCliApprovalFromCliSide).toBeTypeOf('function')
+    resolveCliApprovalFromCliSide!('decline')
+
+    await expect.poll(() => tcConn.view.chat?.turns.length, { timeout: 5_000 }).toBe(3)
+    expect(tcConn.view.chat?.turns[2].message.text).toBe('Run full regression from Codex CLI')
+    const declinedToolPart = tcConn.view.chat?.turns[2].responseParts.find((p) => p.kind === 'toolCall')
+    expect(declinedToolPart?.kind === 'toolCall' ? declinedToolPart.toolCall.status : undefined).toBe('completed')
+    expect(
+      declinedToolPart?.kind === 'toolCall' && declinedToolPart.toolCall.status === 'completed'
+        ? declinedToolPart.toolCall.success
+        : undefined,
+    ).toBe(false)
+
+    // 7. Verify TC can ALSO approve a CLI-initiated turn's command approval AND Stop (`turn/interrupt`) an active CLI-initiated turn!
+    const cliTurn4Res = await cliClient.request<{ turn: { id: string } }>('turn/start', {
+      threadId: sharedThreadId,
+      input: [{ type: 'text', text: 'CLI turn approved from Task Continuum UI' }],
+    })
+    await expect.poll(() => tcConn.view.chat?.activeTurn?.message.text, { timeout: 5_000 }).toBe('CLI turn approved from Task Continuum UI')
+    await cliClient.request('test/emitCliTurnProgress', {
+      threadId: sharedThreadId,
+      turnId: cliTurn4Res.turn.id,
+    })
+    await expect.poll(
+      () => tcConn.view.chat?.activeTurn?.responseParts.some(
+        (p) => p.kind === 'toolCall' && 'confirmationTitle' in p.toolCall && p.toolCall.confirmationTitle === 'Allow CLI regression test command',
+      ),
+      { timeout: 5_000 },
+    ).toBe(true)
+    await tcConn.confirmToolCall({
+      turnId: tcConn.view.chat!.activeTurn!.id,
+      toolCallId: 'cmd_cli_1',
+      approved: true,
+      selectedOptionId: 'acceptForSession',
+    }, async () => {})
+    await expect.poll(() => tcConn.view.chat?.turns.length, { timeout: 5_000 }).toBe(4)
+
+    // Now start CLI Turn 5 and interrupt it directly from TC's Stop button (`cancel`)!
+    await cliClient.request('turn/start', {
+      threadId: sharedThreadId,
+      input: [{ type: 'text', text: 'Long CLI turn to interrupt from TC' }],
+    })
+    await expect.poll(() => tcConn.view.chat?.activeTurn?.message.text, { timeout: 5_000 }).toBe('Long CLI turn to interrupt from TC')
+    await tcConn.cancel(tcConn.view.chat!.activeTurn!.id, async () => {})
+    await expect.poll(() => tcConn.view.chat?.activeTurn, { timeout: 5_000 }).toBeUndefined()
+    expect(tcConn.view.chat?.turns).toHaveLength(5)
+    expect(tcConn.view.chat?.turns[4].state).toBe('cancelled')
+
+    // 8. Second CodexAhpHost reusing the persisted shared endpoint (`taskcontinuum-app-server.json`)
+    //    hydrates all 5 turns cleanly without spawning a duplicate app-server or duplicating turns!
+    const secondHost = new CodexAhpHost({
+      stateDirectory: tcReconnectProfile,
+      discovery: { env: codexEnv },
+    })
+    cleanups.push(async () => { await secondHost.close() })
+    const secondConn = new AgentHostConnection(
+      sharedTarget,
+      tcReconnectProfile,
+      async () => secondHost.connectClient(),
+      true,
+    )
+    cleanups.push(async () => { await secondConn.close() })
+    await secondConn.open()
+    expect(secondHost.sharedEndpoint?.wsUrl).toBe(descriptor.wsUrl)
+    expect(secondHost.sharedEndpoint?.managed).toBe(false)
+    expect(secondConn.view.chat?.turns.map((t) => t.message.text)).toEqual([
+      'Initial setup from Codex CLI',
+      'Second turn sent from Task Continuum',
+      'Run full regression from Codex CLI',
+      'CLI turn approved from Task Continuum UI',
+      'Long CLI turn to interrupt from TC',
+    ])
+
+    // 9. Mid-turn attach: CLI starts a new thread + in-progress turn + running command BEFORE TC opens that session.
+    //    When TC opens it mid-flight, TC hydrates `activeTurn` with the tool call still `running` and streams completion live!
+    const midFlightThread = (await cliClient.request<{ thread: { id: string } }>('thread/start', { cwd: workspaceCwd })).thread.id
+    const midFlightTurn = (await cliClient.request<{ turn: { id: string } }>('turn/start', {
+      threadId: midFlightThread,
+      input: [{ type: 'text', text: 'Started in CLI before TC opened this session' }],
+    })).turn.id
+    await cliClient.request('test/startRunningCmdOnTurn', {
+      threadId: midFlightThread,
+      turnId: midFlightTurn,
+      itemId: 'cmd_midflight_1',
+      command: 'cargo test --workspace',
+    })
+
+    const midFlightTarget = {
+      sessionId: `codex:/${midFlightThread}`,
+      chatId: `ahp-chat:/codex/${midFlightThread}`,
+      owner,
+    }
+    const midFlightConn = new AgentHostConnection(
+      midFlightTarget,
+      tcProfile,
+      async () => tcHost.connectClient(),
+      true,
+    )
+    cleanups.push(async () => { await midFlightConn.close() })
+    await midFlightConn.open()
+    expect(midFlightConn.view.chat?.activeTurn?.message.text).toBe('Started in CLI before TC opened this session')
+    const midFlightTool = midFlightConn.view.chat?.activeTurn?.responseParts.find((p) => p.kind === 'toolCall')
+    expect(midFlightTool?.kind === 'toolCall' ? midFlightTool.toolCall.status : undefined).toBe('running')
+
+    await cliClient.request('test/completeTurn', {
+      threadId: midFlightThread,
+      turnId: midFlightTurn,
+      text: 'Completed seamlessly after mid-turn attach!',
+    })
+    await expect.poll(() => midFlightConn.view.chat?.activeTurn, { timeout: 5_000 }).toBeUndefined()
+    expect(midFlightConn.view.chat?.turns).toHaveLength(1)
+    expect(midFlightConn.view.chat?.turns[0].message.text).toBe('Started in CLI before TC opened this session')
+
+    // Dead PID in shared descriptor is ignored cleanly by readSharedCodexEndpointTarget!
+    const { readSharedCodexEndpointTarget } = await import('../src/main/codex/codexDiscovery')
+    const deadHome = join(root, 'dead-pid-codex-home')
+    await mkdir(deadHome, { recursive: true })
+    await writeFile(join(deadHome, 'taskcontinuum-app-server.token'), `${rawToken}\n`, { mode: 0o600 })
+    await writeFile(defaultCodexSharedEndpointPath(deadHome), JSON.stringify({
+      version: 1,
+      wsUrl: descriptor.wsUrl,
+      authMode: 'capability-token',
+      tokenFile: join(deadHome, 'taskcontinuum-app-server.token'),
+      pid: 999_999_999,
+      startedAt: new Date().toISOString(),
+    }), { mode: 0o600 })
+    expect(await readSharedCodexEndpointTarget(deadHome)).toBeUndefined()
+
+    // 10. Explicit `TASKCONTINUUM_CODEX_WS_URL` + `TASKCONTINUUM_CODEX_WS_TOKEN_FILE` connects without spawning,
+    //     and closing that non-managed host leaves the shared app-server alive for `cliClient`!
+    const explicitWsProfile = join(root, 'tc-profile-explicit-ws')
+    await mkdir(explicitWsProfile, { recursive: true })
+    const explicitWsHost = new CodexAhpHost({
+      stateDirectory: explicitWsProfile,
+      discovery: {
+        env: {
+          ...process.env,
+          CODEX_HOME: join(root, 'isolated-empty-codex-home'),
+          TASKCONTINUUM_CODEX_WS_URL: descriptor.wsUrl,
+          TASKCONTINUUM_CODEX_WS_TOKEN_FILE: descriptor.tokenFile,
+        },
+      },
+    })
+    const explicitAvail = await explicitWsHost.checkAvailability()
+    expect(explicitAvail.available).toBe(true)
+    expect(explicitAvail.target?.kind).toBe('ws')
+    const explicitConn = new AgentHostConnection(
+      midFlightTarget,
+      explicitWsProfile,
+      async () => explicitWsHost.connectClient(),
+      true,
+    )
+    await explicitConn.open()
+    expect(explicitConn.view.chat?.turns).toHaveLength(1)
+    await explicitConn.close()
+    await explicitWsHost.close()
+
+    // Shared app-server remains alive after closing non-managed client!
+    const stillAliveList = await cliClient.request<{ data: unknown[] }>('thread/list', { limit: 10, modelProviders: [] })
+    expect(stillAliveList.data.length).toBeGreaterThanOrEqual(2)
+  }, 30_000)
 })
