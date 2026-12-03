@@ -7,6 +7,7 @@ import { sessionBindingKey } from './chat/sessionBindings'
 import type { SessionBinding, SessionBindings } from './chat/sessionBindings'
 import { createSessionDraftStore, nextRestoredDraftNonce } from './chat/sessionDraftStore'
 import { buildSessionTree, treeSessionBindings } from './chat/sessionGroups'
+import { useGroupSessions } from './chat/useGroupSessions'
 import { useSessionLinks } from './chat/useSessionLinks'
 import { useSessionTitles } from './chat/useSessionTitles'
 import { useWorkbenchSelection } from './chat/useWorkbenchSelection'
@@ -65,6 +66,7 @@ function SessionWindowShell({ context, updates, updateSafetyError }: {
     loadedAt: '',
   }))
   const links = useSessionLinks(workspaceSnapshot)
+  const groupSessions = useGroupSessions(context.workspaceId)
 
   const initialSessionKey = useMemo(
     () => context.sessionKey !== undefined
@@ -178,9 +180,13 @@ function SessionWindowShell({ context, updates, updateSafetyError }: {
     () => orderedBindingsForTask(activeTask.id),
     [orderedBindingsForTask, activeTask.id],
   )
-  const { sessionKey: activeSessionKey, binding: activeBinding } = useMemo(
-    () => resolveGroupActiveBinding(focusedGroup, activeTask.id, activeTaskBindings, selection.sessions),
-    [focusedGroup, activeTask.id, activeTaskBindings, selection.sessions],
+  const activeTaskGroups = useMemo(
+    () => groupSessions.groupsByTask[activeTask.id] ?? [],
+    [groupSessions.groupsByTask, activeTask.id],
+  )
+  const { sessionKey: activeSessionKey, binding: activeBinding, groupSession: activeGroupSession } = useMemo(
+    () => resolveGroupActiveBinding(focusedGroup, activeTask.id, activeTaskBindings, selection.sessions, true, activeTaskGroups, !groupSessions.loading),
+    [focusedGroup, activeTask.id, activeTaskBindings, selection.sessions, activeTaskGroups, groupSessions.loading],
   )
 
   const handleDraftSnapshot = useCallback((groupId: string, taskId: string, sessionKey: string, draft: string) => {
@@ -485,7 +491,7 @@ function SessionWindowShell({ context, updates, updateSafetyError }: {
     return () => window.removeEventListener('keydown', handle)
   }, [])
 
-  const unifiedChatHeader = !isMultiPane && Boolean(activeBinding)
+  const unifiedChatHeader = !isMultiPane && Boolean(activeBinding || activeGroupSession)
 
   return <UserProfileContext.Provider value={userProfile}><div
     className="workbench session-window"
@@ -520,6 +526,8 @@ function SessionWindowShell({ context, updates, updateSafetyError }: {
         onTreeChange={applyTreeChange}
         tasks={tasks}
         bindings={mergedBindings}
+        groupSessionsByTask={groupSessions.groupsByTask}
+        groupsReady={!groupSessions.loading}
         rememberedSessions={selection.sessions}
         orderedBindingsForTask={orderedBindingsForTask}
         linksBusy={links.busy}
@@ -536,6 +544,10 @@ function SessionWindowShell({ context, updates, updateSafetyError }: {
         restoredDrafts={restoredDrafts}
         onTitles={sessionTitles.remember}
         onRenameSession={sessionTitles.rename}
+        onRenameGroupSession={groupSessions.available ? groupSessions.rename : undefined}
+        onDeleteGroupSession={groupSessions.available ? groupSessions.remove : undefined}
+        onSendGroupMessage={groupSessions.available ? groupSessions.sendMessage : undefined}
+        onResumeGroupDelivery={groupSessions.available ? groupSessions.resumeDelivery : undefined}
         onDraftSnapshot={handleDraftSnapshot}
         onPopOutTaskPage={window.desktop?.windows ? popOutAnotherWindow : undefined}
       />

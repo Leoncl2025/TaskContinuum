@@ -5,14 +5,18 @@ export const MAX_PANE_TREE_DEPTH = 8
 
 const taskIdSchema = z.string().regex(/^T-[0-9]{4,}$/).max(128)
 const nodeIdSchema = z.string().min(1).max(128)
-const sessionKeySchema = z.string().startsWith('ahp:').max(2048)
+const roomSessionKeySchema = z.templateLiteral(['room:', z.uuid()])
+export const workbenchSessionKeySchema = z.union([
+  z.string().startsWith('ahp:').max(2048),
+  roomSessionKeySchema,
+])
 
 const paneSessionsSchema = z.unknown().refine(
   (value) => value !== null && typeof value === 'object' && !Array.isArray(value)
     && Object.keys(value).length <= 1000
     && Object.keys(value).every((key) => taskIdSchema.safeParse(key).success),
   'Invalid pane session map.',
-).pipe(z.record(taskIdSchema, sessionKeySchema.nullable()))
+).pipe(z.record(taskIdSchema, workbenchSessionKeySchema.nullable()))
 
 export interface PersistedPaneGroup {
   readonly kind: 'group'

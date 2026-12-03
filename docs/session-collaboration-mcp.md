@@ -108,6 +108,17 @@ it reports MCP as unavailable without blocking startup, chat, or native tools.
 | `taskcontinuum_collaboration_read_context` | `targetRef`, optional `cursor`, optional `limit` (1–20, default 5), optional `detail` (`summary` or `full`). Reads bounded recent turns and marks output `untrustedContent: true`. |
 | `taskcontinuum_collaboration_send_message` | `targetRef`, `messageId` (UUID), and `text` (up to 12,000 characters). Submits an idempotent collaboration message. |
 | `taskcontinuum_collaboration_message_status` | `messageId` (UUID). Inspects delivery state and target `turnStatus` without re-sending. |
+| `taskcontinuum_group_list` | Optional `taskId`. Lists multi-session Group Session rooms (`room:<uuid>`) in the current workspace and their participant `@handle`s. |
+| `taskcontinuum_group_read` | `groupId` (`room:<uuid>`) and optional `limit` (1–50, default 15). Reads recent messages from a Group Session room (`untrustedContent: true`). |
+| `taskcontinuum_group_post` | `groupId` (`room:<uuid>`), `messageId` (UUID), and `text`. Posts an explicit participant update to a Group Session room; `@handle` mentions relay to peer members up to the hop budget. |
+
+### Group Sessions (Single-Track Envelope Rooms)
+
+Right-clicking any task row, linked session row, task tab, or chat header offers **New Group Session...** to pull multiple linked sessions (within one task or across tasks in the workspace) into a shared group chat room while keeping each member session's 1-on-1 chat intact:
+
+- **Single-track envelope delivery:** Messages targeted via `@handle` or `@all` (or unmentioned operator broadcasts) are formatted as a single-track envelope containing only that member's unread room delta (`lastDeliveredSeq`) and dispatched through `SessionCollaborationService` into the member's primary chat.
+- **Turn reply mirroring & private isolation:** Completed envelope turns automatically mirror their markdown response back to the Group Session room (unless `taskcontinuum_group_post` was already invoked during that turn), while direct 1-on-1 turns in each member session remain private.
+- **Loop protection:** Agent-authored room messages only wake explicitly `@mentioned` peer handles (never self) and pause automatic relay after 4 consecutive agent hops until the operator clicks **Deliver**.
 
 ### Find a session
 

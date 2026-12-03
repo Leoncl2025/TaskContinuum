@@ -3,6 +3,13 @@ import type { CSSProperties, DragEvent, MouseEvent as ReactMouseEvent } from 're
 import { createPortal } from 'react-dom'
 import { agentHostKey } from '../../shared/agentHost'
 import type { SessionWindowMode } from '../../shared/desktop'
+import { isGroupSessionKey } from '../../shared/groupSessions'
+import type {
+  GroupSessionId,
+  GroupSessionRecord,
+  ResumeGroupDeliveryRequest,
+  SendGroupMessageRequest,
+} from '../../shared/groupSessions'
 import type { TaskRecord } from '../../shared/tasks'
 import { sessionBindingKey, sessionBindingTitle } from '../chat/sessionBindings'
 import type { SessionBinding, SessionBindings } from '../chat/sessionBindings'
@@ -33,6 +40,7 @@ import {
 } from '../paneTree'
 import type { PaneGroup, PaneTreeNode, PaneTreeState, TaskPageDragPayload } from '../paneTree'
 import { AgentHostPanel } from './AgentHostPanel'
+import { GroupSessionPanel } from './GroupSessionPanel'
 import { ChatSplitSash } from './PanelSash'
 import { Icon, IconButton } from './Primitives'
 import { SessionContextMenu } from './SessionContextMenu'
@@ -112,6 +120,8 @@ export interface PaneWorkspaceGridProps {
   readonly onTreeChange: (updater: (current: PaneTreeState) => PaneTreeState) => void
   readonly tasks: readonly TaskRecord[]
   readonly bindings: SessionBindings
+  readonly groupSessionsByTask?: Readonly<Record<string, readonly GroupSessionRecord[]>>
+  readonly groupsReady?: boolean
   readonly rememberedSessions?: Readonly<Record<string, string | null>>
   readonly orderedBindingsForTask: (taskId: string) => readonly SessionBinding[]
   readonly awaitingSyncCountForTask?: (taskId: string) => number
@@ -132,12 +142,19 @@ export interface PaneWorkspaceGridProps {
   readonly restoredDrafts?: Readonly<Record<string, { readonly nonce: number; readonly text: string }>>
   readonly onTitles?: (sessions: readonly SessionTitleUpdate[]) => void
   readonly onRenameSession?: (target: SessionBinding['agentHost'], nextName: string | null) => void
+  readonly onCreateGroupSession?: (taskId: string, seedBinding?: SessionBinding) => void
+  readonly onManageGroupMembers?: (group: GroupSessionRecord) => void
+  readonly onRenameGroupSession?: (groupId: GroupSessionId, title: string) => Promise<unknown>
+  readonly onDeleteGroupSession?: (groupId: GroupSessionId) => Promise<void>
+  readonly onSendGroupMessage?: (request: SendGroupMessageRequest) => Promise<GroupSessionRecord>
+  readonly onResumeGroupDelivery?: (request: ResumeGroupDeliveryRequest) => Promise<GroupSessionRecord>
   readonly onDraftSnapshot?: (groupId: string, taskId: string, sessionKey: string, draft: string) => void
   readonly onBusyChange?: (busy: boolean, panelKey?: string) => void
   readonly onPopOutTaskPage?: (request: {
     groupId: string
     taskId: string
     binding?: SessionBinding
+    sessionKey?: string | null
     draft?: string
     mode: SessionWindowMode
   }) => Promise<boolean> | boolean
@@ -154,6 +171,8 @@ export function PaneWorkspaceGrid({
   onTreeChange,
   tasks,
   bindings,
+  groupSessionsByTask,
+  groupsReady = true,
   rememberedSessions,
   orderedBindingsForTask,
   awaitingSyncCountForTask,
@@ -174,6 +193,12 @@ export function PaneWorkspaceGrid({
   restoredDrafts,
   onTitles,
   onRenameSession,
+  onCreateGroupSession,
+  onManageGroupMembers,
+  onRenameGroupSession,
+  onDeleteGroupSession,
+  onSendGroupMessage,
+  onResumeGroupDelivery,
   onDraftSnapshot,
   onBusyChange,
   onPopOutTaskPage,
@@ -280,6 +305,7 @@ export function PaneWorkspaceGrid({
           focused={true}
           taskById={taskById}
           bindings={bindings}
+          groupSessionsByTask={groupSessionsByTask}
           rememberedSessions={rememberedSessions}
           orderedBindingsForTask={orderedBindingsForTask}
           isPopupWindow={isPopupWindow}
@@ -300,6 +326,7 @@ export function PaneWorkspaceGrid({
           activeGroupId={tree.activeGroupId}
           taskById={taskById}
           bindings={bindings}
+          groupSessionsByTask={groupSessionsByTask}
           rememberedSessions={rememberedSessions}
           orderedBindingsForTask={orderedBindingsForTask}
           isPopupWindow={isPopupWindow}
@@ -326,6 +353,8 @@ export function PaneWorkspaceGrid({
         groupFocused={group.id === tree.activeGroupId}
         parentSplit={findParentSplit(tree.root, group.id)}
         taskById={taskById}
+        groupSessionsByTask={groupSessionsByTask}
+        groupsReady={groupsReady}
         rememberedSessions={rememberedSessions}
         orderedBindingsForTask={orderedBindingsForTask}
         awaitingSyncCountForTask={awaitingSyncCountForTask}
@@ -345,6 +374,11 @@ export function PaneWorkspaceGrid({
         restoredDrafts={restoredDrafts}
         onTitles={onTitles}
         onRenameSession={onRenameSession}
+        onManageGroupMembers={onManageGroupMembers}
+        onRenameGroupSession={onRenameGroupSession}
+        onDeleteGroupSession={onDeleteGroupSession}
+        onSendGroupMessage={onSendGroupMessage}
+        onResumeGroupDelivery={onResumeGroupDelivery}
         onDraftSnapshot={onDraftSnapshot}
         onBusyChange={onBusyChange}
         onActivateGroup={() => activateGroup(group.id)}
@@ -353,12 +387,16 @@ export function PaneWorkspaceGrid({
           onTreeChange((current) => selectSessionInGroup(current, group.id, taskId, sessionBindingKey(binding)))
           onTaskChatActivated?.()
         }}
+        onSelectGroupSession={(taskId, groupId) => {
+          onTreeChange((current) => selectSessionInGroup(current, group.id, taskId, groupId))
+          onTaskChatActivated?.()
+        }}
         onSplit={(direction, moveSource, taskId, sessionKey) => handleSplit(group.id, direction, moveSource, taskId, sessionKey)}
         onCloseGroup={() => {
           if (isMultiGroup) onTreeChange((current) => removePaneGroup(current, group.id))
           else onCloseSingleChat?.()
         }}
-        onPopOut={onPopOutTaskPage ? (taskId, binding, draft, mode) => onPopOutTaskPage({ groupId: group.id, taskId, binding, draft, mode }) : undefined}
+        onPopOut={onPopOutTaskPage ? (taskId, binding, draft, mode, sessionKey) => onPopOutTaskPage({ groupId: group.id, taskId, binding, sessionKey, draft, mode }) : undefined}
         onOpenContextMenu={setContextMenu}
         onBrowseSessions={onBrowseSessions ? (taskId) => { activateGroup(group.id); onBrowseSessions(group.id, taskId) } : undefined}
         onOpenSessionDetach={onOpenSessionDetach}
@@ -375,13 +413,20 @@ export function PaneWorkspaceGrid({
       splitActive={Boolean(contextParentSplit)}
       splitOrientation={contextParentSplit?.orientation ?? 'horizontal'}
       canSwap={Boolean(contextParentSplit)}
-      allowOpenWindow={Boolean(onPopOutTaskPage)}
+      allowOpenWindow={Boolean(onPopOutTaskPage && !contextMenu.groupSession)}
+      onCreateGroupSession={onCreateGroupSession ? () => onCreateGroupSession(contextMenu.taskId, contextMenu.binding) : undefined}
+      onManageGroupMembers={contextMenu.groupSession && onManageGroupMembers ? () => onManageGroupMembers(contextMenu.groupSession!) : undefined}
+      onDeleteGroupSession={contextMenu.groupSession && onDeleteGroupSession ? () => { void onDeleteGroupSession(contextMenu.groupSession!.id) } : undefined}
       onRename={contextMenu.beginRename}
       onResetName={contextMenu.binding && onRenameSession && customTitles?.[agentHostKey(contextMenu.binding.agentHost)]
         ? () => onRenameSession(contextMenu.binding!.agentHost, null)
         : undefined}
       onSplit={(direction, moveSource) => {
-        const sessionKey = contextMenu.binding ? sessionBindingKey(contextMenu.binding) : undefined
+        const sessionKey = contextMenu.groupSession
+          ? contextMenu.groupSession.id
+          : contextMenu.binding
+            ? sessionBindingKey(contextMenu.binding)
+            : undefined
         handleSplit(contextMenu.groupId, direction, moveSource, contextMenu.taskId, sessionKey)
       }}
       onToggleOrientation={() => onTreeChange((current) => toggleParentSplitOrientation(current, contextMenu.groupId))}
@@ -410,6 +455,7 @@ function PaneTreeBranch({
   activeGroupId,
   taskById,
   bindings,
+  groupSessionsByTask,
   rememberedSessions,
   orderedBindingsForTask,
   isPopupWindow,
@@ -429,6 +475,7 @@ function PaneTreeBranch({
   readonly activeGroupId: string
   readonly taskById: ReadonlyMap<string, TaskRecord>
   readonly bindings: SessionBindings
+  readonly groupSessionsByTask?: Readonly<Record<string, readonly GroupSessionRecord[]>>
   readonly rememberedSessions?: Readonly<Record<string, string | null>>
   readonly orderedBindingsForTask: (taskId: string) => readonly SessionBinding[]
   readonly isPopupWindow: boolean
@@ -452,6 +499,7 @@ function PaneTreeBranch({
       focused={node.id === activeGroupId}
       taskById={taskById}
       bindings={bindings}
+      groupSessionsByTask={groupSessionsByTask}
       rememberedSessions={rememberedSessions}
       orderedBindingsForTask={orderedBindingsForTask}
       isPopupWindow={isPopupWindow}
@@ -480,6 +528,7 @@ function PaneTreeBranch({
         activeGroupId={activeGroupId}
         taskById={taskById}
         bindings={bindings}
+        groupSessionsByTask={groupSessionsByTask}
         rememberedSessions={rememberedSessions}
         orderedBindingsForTask={orderedBindingsForTask}
         isPopupWindow={isPopupWindow}
@@ -508,6 +557,7 @@ function PaneTreeBranch({
         activeGroupId={activeGroupId}
         taskById={taskById}
         bindings={bindings}
+        groupSessionsByTask={groupSessionsByTask}
         rememberedSessions={rememberedSessions}
         orderedBindingsForTask={orderedBindingsForTask}
         isPopupWindow={isPopupWindow}
@@ -533,6 +583,7 @@ function PaneGroupFrame({
   focused,
   taskById,
   bindings,
+  groupSessionsByTask,
   rememberedSessions,
   orderedBindingsForTask,
   isPopupWindow,
@@ -552,6 +603,7 @@ function PaneGroupFrame({
   readonly focused: boolean
   readonly taskById: ReadonlyMap<string, TaskRecord>
   readonly bindings: SessionBindings
+  readonly groupSessionsByTask?: Readonly<Record<string, readonly GroupSessionRecord[]>>
   readonly rememberedSessions?: Readonly<Record<string, string | null>>
   readonly orderedBindingsForTask: (taskId: string) => readonly SessionBinding[]
   readonly isPopupWindow: boolean
@@ -664,6 +716,7 @@ function PaneGroupFrame({
         const parsed = JSON.parse(event.dataTransfer.getData(SESSION_BINDING_DRAG_MIME)) as { taskId?: string; key?: string }
         if (!parsed.taskId || !parsed.key) return
         const exists = (bindings[parsed.taskId] ?? []).some((item) => sessionBindingKey(item) === parsed.key)
+          || (groupSessionsByTask?.[parsed.taskId] ?? []).some((item) => item.id === parsed.key)
         if (!exists) return
         onDropSessionBinding(parsed.taskId, parsed.key, group.id, zone)
       } catch {
@@ -677,13 +730,15 @@ function PaneGroupFrame({
     event.stopPropagation()
     onActivateGroup(group.id)
     const ordered = orderedBindingsForTask(taskId)
-    const { binding } = resolveGroupActiveBinding(group, taskId, ordered, rememberedSessions)
+    const taskGroups = groupSessionsByTask?.[taskId] ?? []
+    const { binding, groupSession } = resolveGroupActiveBinding(group, taskId, ordered, rememberedSessions, true, taskGroups)
     onOpenContextMenu({
       x: event.clientX,
       y: event.clientY,
       groupId: group.id,
       taskId,
       binding,
+      groupSession,
     })
   }
 
@@ -715,7 +770,8 @@ function PaneGroupFrame({
           draggable={true}
           onDragStart={(event) => {
             const ordered = orderedBindingsForTask(item.id)
-            const { sessionKey } = resolveGroupActiveBinding(group, item.id, ordered, rememberedSessions)
+            const taskGroups = groupSessionsByTask?.[item.id] ?? []
+            const { sessionKey } = resolveGroupActiveBinding(group, item.id, ordered, rememberedSessions, true, taskGroups)
             const payload: TaskPageDragPayload = {
               sourceGroupId: group.id,
               taskId: item.id,
@@ -824,6 +880,7 @@ const MountedChatPanel = memo(function MountedChatPanel({
   onTitles,
   onRenameSession,
   onSelectLinkedSession,
+  onSelectGroupSession,
   onDraftSnapshot,
   onActivateGroup,
   onSplit,
@@ -859,10 +916,11 @@ const MountedChatPanel = memo(function MountedChatPanel({
   readonly onTitles?: (sessions: readonly SessionTitleUpdate[]) => void
   readonly onRenameSession?: (target: SessionBinding['agentHost'], nextName: string | null) => void
   readonly onSelectLinkedSession?: (taskId: string, binding: SessionBinding) => void
+  readonly onSelectGroupSession?: (taskId: string, groupId: GroupSessionId) => void
   readonly onDraftSnapshot?: (groupId: string, taskId: string, sessionKey: string, draft: string) => void
   readonly onActivateGroup: () => void
   readonly onSplit: (direction: SplitDirection, moveSource: boolean, taskId?: string, sessionKey?: string | null) => void
-  readonly onPopOut?: (taskId: string, binding: SessionBinding | undefined, draft: string | undefined, mode: SessionWindowMode) => Promise<boolean> | boolean
+  readonly onPopOut?: (taskId: string, binding: SessionBinding | undefined, draft: string | undefined, mode: SessionWindowMode, sessionKey?: string | null) => Promise<boolean> | boolean
   readonly onOpenContextMenu: (target: SessionContextMenuTarget) => void
   readonly onOpenSessionDetach?: (taskId: string, binding: SessionBinding) => void
   readonly onCloseGroup: () => void
@@ -887,8 +945,8 @@ const MountedChatPanel = memo(function MountedChatPanel({
     [onSplit, task.id, sessionKey],
   )
   const handlePopOut = useCallback(
-    (draft: string) => onPopOut?.(task.id, binding, draft, 'move'),
-    [onPopOut, task.id, binding],
+    (draft: string) => onPopOut?.(task.id, binding, draft, 'move', sessionKey),
+    [onPopOut, task.id, binding, sessionKey],
   )
   const handleHeaderContextMenu = useCallback(
     (anchor: { x: number; y: number }, getDraft: () => string, clearDraft: (snapshot: string) => void, beginRename?: () => void) => {
@@ -930,6 +988,7 @@ const MountedChatPanel = memo(function MountedChatPanel({
     customTitle={customTitle}
     linkedSessions={linkedSessions}
     onSelectLinkedSession={onSelectLinkedSession}
+    onSelectGroupSession={onSelectGroupSession}
     onTitles={onTitles}
     onRenameTitle={onRenameSession ? handleRenameTitle : undefined}
     onDraftChange={onDraftSnapshot ? handleDraftChange : undefined}
@@ -957,6 +1016,8 @@ function PaneGroupBody({
   groupFocused,
   parentSplit,
   taskById,
+  groupSessionsByTask,
+  groupsReady = true,
   rememberedSessions,
   orderedBindingsForTask,
   awaitingSyncCountForTask,
@@ -976,11 +1037,17 @@ function PaneGroupBody({
   restoredDrafts,
   onTitles,
   onRenameSession,
+  onManageGroupMembers,
+  onRenameGroupSession,
+  onDeleteGroupSession,
+  onSendGroupMessage,
+  onResumeGroupDelivery,
   onDraftSnapshot,
   onBusyChange,
   onActivateGroup,
   onSelectSession,
   onSelectLinkedSession,
+  onSelectGroupSession,
   onSplit,
   onCloseGroup,
   onPopOut,
@@ -996,6 +1063,8 @@ function PaneGroupBody({
   readonly groupFocused: boolean
   readonly parentSplit: ReturnType<typeof findParentSplit>
   readonly taskById: ReadonlyMap<string, TaskRecord>
+  readonly groupSessionsByTask?: Readonly<Record<string, readonly GroupSessionRecord[]>>
+  readonly groupsReady?: boolean
   readonly rememberedSessions?: Readonly<Record<string, string | null>>
   readonly orderedBindingsForTask: (taskId: string) => readonly SessionBinding[]
   readonly awaitingSyncCountForTask?: (taskId: string) => number
@@ -1015,14 +1084,20 @@ function PaneGroupBody({
   readonly restoredDrafts?: Readonly<Record<string, { readonly nonce: number; readonly text: string }>>
   readonly onTitles?: (sessions: readonly SessionTitleUpdate[]) => void
   readonly onRenameSession?: (target: SessionBinding['agentHost'], nextName: string | null) => void
+  readonly onManageGroupMembers?: (group: GroupSessionRecord) => void
+  readonly onRenameGroupSession?: (groupId: GroupSessionId, title: string) => Promise<unknown>
+  readonly onDeleteGroupSession?: (groupId: GroupSessionId) => Promise<void>
+  readonly onSendGroupMessage?: (request: SendGroupMessageRequest) => Promise<GroupSessionRecord>
+  readonly onResumeGroupDelivery?: (request: ResumeGroupDeliveryRequest) => Promise<GroupSessionRecord>
   readonly onDraftSnapshot?: (groupId: string, taskId: string, sessionKey: string, draft: string) => void
   readonly onBusyChange?: (busy: boolean, panelKey?: string) => void
   readonly onActivateGroup: () => void
   readonly onSelectSession: (taskId: string, sessionKey: string) => void
   readonly onSelectLinkedSession?: (taskId: string, binding: SessionBinding) => void
+  readonly onSelectGroupSession?: (taskId: string, groupId: GroupSessionId) => void
   readonly onSplit: (direction: SplitDirection, moveSource: boolean, taskId?: string, sessionKey?: string | null) => void
   readonly onCloseGroup: () => void
-  readonly onPopOut?: (taskId: string, binding: SessionBinding | undefined, draft: string | undefined, mode: SessionWindowMode) => Promise<boolean> | boolean
+  readonly onPopOut?: (taskId: string, binding: SessionBinding | undefined, draft: string | undefined, mode: SessionWindowMode, sessionKey?: string | null) => Promise<boolean> | boolean
   readonly onOpenContextMenu: (target: SessionContextMenuTarget) => void
   readonly onBrowseSessions?: (taskId: string) => void
   readonly onOpenSessionDetach?: (taskId: string, binding: SessionBinding) => void
@@ -1038,20 +1113,34 @@ function PaneGroupBody({
     () => activeTask ? orderedBindingsForTask(activeTask.id) : [],
     [activeTask, orderedBindingsForTask],
   )
-  const { binding: activeBinding, missingSelectedSession } = useMemo(
-    () => resolveGroupActiveBinding(group, activeTask?.id ?? null, activeTaskBindings, rememberedSessions, linksReady),
-    [group, activeTask, activeTaskBindings, rememberedSessions, linksReady],
+  const activeTaskGroups = useMemo(
+    () => activeTask ? groupSessionsByTask?.[activeTask.id] ?? [] : [],
+    [activeTask, groupSessionsByTask],
   )
-  const activeLocalKey = activeTask && activeBinding ? `${activeTask.id}:${sessionBindingKey(activeBinding)}` : undefined
+  const { binding: activeBinding, groupSession: activeGroupSession, missingSelectedSession } = useMemo(
+    () => resolveGroupActiveBinding(group, activeTask?.id ?? null, activeTaskBindings, rememberedSessions, linksReady, activeTaskGroups, groupsReady),
+    [group, activeTask, activeTaskBindings, rememberedSessions, linksReady, activeTaskGroups, groupsReady],
+  )
+  const activeLocalKey = activeTask
+    ? activeGroupSession
+      ? `${activeTask.id}:${activeGroupSession.id}`
+      : activeBinding
+        ? `${activeTask.id}:${sessionBindingKey(activeBinding)}`
+        : undefined
+    : undefined
 
   const [visitedKeys, setVisitedKeys] = useState<string[]>(() => activeLocalKey ? [activeLocalKey] : [])
   if (activeLocalKey && !visitedKeys.includes(activeLocalKey)) {
     setVisitedKeys((current) => current.includes(activeLocalKey) ? current : [...current, activeLocalKey])
   }
 
+  type MountedPanelItem =
+    | { kind: 'session'; localKey: string; panelKey: string; task: TaskRecord; binding: SessionBinding; sessionKey: string }
+    | { kind: 'group'; localKey: string; panelKey: string; task: TaskRecord; groupSession: GroupSessionRecord; sessionKey: GroupSessionId }
+
   const mountedPanels = useMemo(() => {
     const keys = activeLocalKey && !visitedKeys.includes(activeLocalKey) ? [...visitedKeys, activeLocalKey] : visitedKeys
-    const resolved: { localKey: string; panelKey: string; task: TaskRecord; binding: SessionBinding; sessionKey: string }[] = []
+    const resolved: MountedPanelItem[] = []
     for (const localKey of keys) {
       const separator = localKey.indexOf(':')
       if (separator <= 0) continue
@@ -1059,12 +1148,18 @@ function PaneGroupBody({
       const task = taskById.get(taskId)
       if (!task) continue
       const sessionKey = localKey.slice(separator + 1)
+      if (isGroupSessionKey(sessionKey)) {
+        const groupSession = (groupSessionsByTask?.[taskId] ?? []).find((entry) => entry.id === sessionKey)
+        if (!groupSession) continue
+        resolved.push({ kind: 'group', localKey, panelKey: `${group.id}:${localKey}`, task, groupSession, sessionKey })
+        continue
+      }
       const binding = orderedBindingsForTask(taskId).find((entry) => sessionBindingKey(entry) === sessionKey)
       if (!binding) continue
-      resolved.push({ localKey, panelKey: `${group.id}:${localKey}`, task, binding, sessionKey })
+      resolved.push({ kind: 'session', localKey, panelKey: `${group.id}:${localKey}`, task, binding, sessionKey })
     }
     return resolved
-  }, [visitedKeys, activeLocalKey, group.id, taskById, orderedBindingsForTask])
+  }, [visitedKeys, activeLocalKey, group.id, taskById, orderedBindingsForTask, groupSessionsByTask])
 
   const awaitingSyncCount = activeTask && awaitingSyncCountForTask ? awaitingSyncCountForTask(activeTask.id) : 0
 
@@ -1082,6 +1177,55 @@ function PaneGroupBody({
         ? (panelDraft.nonce >= localDraft.nonce ? panelDraft : localDraft)
         : (panelDraft ?? localDraft)
       const initialDraft = draftStore?.readInitial(panel.panelKey, panel.localKey)
+      if (panel.kind === 'group') {
+        if (!onSendGroupMessage || !onResumeGroupDelivery) return null
+        return <Activity key={panel.panelKey} mode={visible ? 'visible' : 'hidden'}>
+          <GroupSessionPanel
+            task={panel.task}
+            group={panel.groupSession}
+            paneSlot={slot}
+            minimalHeader={isPopupWindow}
+            closeLabel={isMultiGroup ? 'Close split pane' : 'Hide chat panel'}
+            hideClose={isPopupWindow && !isMultiGroup}
+            initialDraft={initialDraft}
+            restoredDraft={draftLookup}
+            headerTarget={!isMultiGroup && unifiedHeaderTarget ? unifiedHeaderTarget : undefined}
+            linkedSessions={linkedSessions}
+            visible={visible}
+            active={visible && groupFocused}
+            canSplitMore={canSplitMore}
+            panelKey={panel.panelKey}
+            onRename={onRenameGroupSession ? (title) => onRenameGroupSession(panel.groupSession.id, title) : undefined}
+            onManageMembers={onManageGroupMembers ? () => onManageGroupMembers(panel.groupSession) : undefined}
+            onDeleteGroup={onDeleteGroupSession ? () => { void onDeleteGroupSession(panel.groupSession.id) } : undefined}
+            onSendMessage={onSendGroupMessage}
+            onResumeDelivery={onResumeGroupDelivery}
+            onSelectLinkedSession={onSelectLinkedSession}
+            onSplitSession={(dir, targetTaskId, targetSessionKey) => onSplit(dir, false, targetTaskId, targetSessionKey)}
+            onSplitRight={!isMultiGroup && canSplitMore ? () => onSplit('right', false, panel.task.id, panel.sessionKey) : undefined}
+            onSplitDown={!isMultiGroup && canSplitMore ? () => onSplit('down', false, panel.task.id, panel.sessionKey) : undefined}
+            onActivatePane={isMultiGroup ? onActivateGroup : undefined}
+            onHeaderContextMenu={(anchor, getDraft, clearDraft, beginRename) => {
+              onOpenContextMenu({
+                x: anchor.x,
+                y: anchor.y,
+                groupId: group.id,
+                taskId: panel.task.id,
+                groupSession: panel.groupSession,
+                getDraft,
+                clearDraft,
+                beginRename,
+                manageMembers: onManageGroupMembers ? () => onManageGroupMembers(panel.groupSession) : undefined,
+                deleteGroup: onDeleteGroupSession ? () => { void onDeleteGroupSession(panel.groupSession.id) } : undefined,
+              })
+            }}
+            onDraftChange={onDraftSnapshot ? (value) => onDraftSnapshot(group.id, panel.task.id, panel.sessionKey, value) : undefined}
+            onSessions={onBrowseSessions ? () => onBrowseSessions(panel.task.id) : undefined}
+            onClose={handleCloseGroup}
+            onBusy={onBusyChange}
+          />
+        </Activity>
+      }
       return <Activity key={panel.panelKey} mode={visible ? 'visible' : 'hidden'}>
         <MountedChatPanel
           groupId={group.id}
@@ -1108,6 +1252,7 @@ function PaneGroupBody({
           onTitles={onTitles}
           onRenameSession={onRenameSession}
           onSelectLinkedSession={onSelectLinkedSession}
+          onSelectGroupSession={onSelectGroupSession}
           onDraftSnapshot={onDraftSnapshot}
           onActivateGroup={onActivateGroup}
           onSplit={onSplit}
@@ -1122,7 +1267,7 @@ function PaneGroupBody({
       </Activity>
     })}
 
-    {!activeBinding && (
+    {!activeBinding && !activeGroupSession && (
       <aside
         className="chat-panel empty-chat"
         data-pane-slot={isMultiGroup ? (groupIndex === 0 ? 'primary' : 'secondary') : undefined}

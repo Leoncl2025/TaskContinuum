@@ -4,9 +4,12 @@ import type { DesktopInfo, DesktopWindowContext, SessionWindowActivatedEvent, Se
 import { filterTasks } from '../shared/tasks'
 import type { WorkspaceSnapshot } from '../shared/workspace'
 import { useSessionLinks } from './chat/useSessionLinks'
+import { useGroupSessions } from './chat/useGroupSessions'
 import { useWorkbenchSelection } from './chat/useWorkbenchSelection'
 import { sessionBindingKey } from './chat/sessionBindings'
 import type { SessionBinding } from './chat/sessionBindings'
+import { isGroupSessionKey } from '../shared/groupSessions'
+import type { GroupSessionId, GroupSessionRecord } from '../shared/groupSessions'
 import { buildSessionTree, treeSessionBindings } from './chat/sessionGroups'
 import { taskSessionLinks } from '../shared/sessionBindings'
 import { Dialog, Icon, IconButton } from './components/Primitives'
@@ -18,6 +21,8 @@ import { PanelSash } from './components/PanelSash'
 import { PaneWorkspaceGrid } from './components/PaneWorkspaceGrid'
 import { SessionContextMenu } from './components/SessionContextMenu'
 import type { SessionContextMenuTarget } from './components/SessionContextMenu'
+import { GroupSessionDialog } from './components/GroupSessionDialog'
+import type { GroupSessionDialogState } from './components/GroupSessionDialog'
 import {
   activePaneGroup,
   clearDetachedSessionFromTree,
@@ -130,6 +135,8 @@ function Workbench({ workspaces, updates, updateSafetyError, repositorySetupOpen
   const { status: gitSyncStatus, error: machineAliasesError, refresh: refreshMachineAliases } = useWorkspaceGitSync()
   const [taskAgentOpen, setTaskAgentOpen] = useState(false)
   const links = useSessionLinks(!taskAgentOpen && workspace?.tasks.length ? workspace : null)
+  const groupSessions = useGroupSessions(!taskAgentOpen && workspace?.id ? workspace.id : null)
+  const [groupDialogState, setGroupDialogState] = useState<GroupSessionDialogState | null>(null)
   const bindings = links.bindings
   const tasks = useMemo(() => workspace?.tasks ?? [], [workspace])
   const validTaskIds = useMemo(() => new Set(tasks.map((item) => item.id)), [tasks])
@@ -215,11 +222,29 @@ function Workbench({ workspaces, updates, updateSafetyError, repositorySetupOpen
     () => task ? orderedBindingsForTask(task.id) : [],
     [task, orderedBindingsForTask],
   )
-  const { sessionKey: activeKey, binding: activeBinding } = useMemo(
-    () => resolveGroupActiveBinding(focusedGroup, task?.id ?? null, taskBindings, selection.sessions),
-    [focusedGroup, task, taskBindings, selection.sessions],
+  const taskGroupSessions = useMemo(
+    () => task ? groupSessions.groupsByTask[task.id] ?? [] : [],
+    [task, groupSessions.groupsByTask],
   )
-  const activePanelKey = task && activeBinding ? `${task.id}:${sessionBindingKey(activeBinding)}` : undefined
+  const { sessionKey: activeKey, binding: activeBinding, groupSession: activeGroupSession } = useMemo(
+    () => resolveGroupActiveBinding(
+      focusedGroup,
+      task?.id ?? null,
+      taskBindings,
+      selection.sessions,
+      links.ready,
+      taskGroupSessions,
+      !groupSessions.loading,
+    ),
+    [focusedGroup, task, taskBindings, selection.sessions, links.ready, taskGroupSessions, groupSessions.loading],
+  )
+  const activePanelKey = task
+    ? activeGroupSession
+      ? `${task.id}:${activeGroupSession.id}`
+      : activeBinding
+        ? `${task.id}:${sessionBindingKey(activeBinding)}`
+        : undefined
+    : undefined
 
   const popoutPanelKeys = useMemo(() => new Set(popoutWindows.map((item) => item.key)), [popoutWindows])
   const popupInspectedTask = useMemo(
@@ -234,15 +259,18 @@ function Workbench({ workspaces, updates, updateSafetyError, repositorySetupOpen
     if (!activePopup) return activeKey
     if (!sidebarTask) return undefined
     const ordered = orderedBindingsForTask(sidebarTask.id)
-    if (activePopup.sessionKey && ordered.some((item) => sessionBindingKey(item) === activePopup.sessionKey)) {
+    const groupsForSidebar = groupSessions.groupsByTask[sidebarTask.id] ?? []
+    if (activePopup.sessionKey && (ordered.some((item) => sessionBindingKey(item) === activePopup.sessionKey)
+      || groupsForSidebar.some((item) => item.id === activePopup.sessionKey))) {
       return activePopup.sessionKey
     }
     const remembered = selection.sessions[sidebarTask.id]
-    if (remembered && ordered.some((item) => sessionBindingKey(item) === remembered)) {
+    if (remembered && (ordered.some((item) => sessionBindingKey(item) === remembered)
+      || groupsForSidebar.some((item) => item.id === remembered))) {
       return remembered
     }
-    return ordered[0] ? sessionBindingKey(ordered[0]) : undefined
-  }, [activePopup, activeKey, sidebarTask, orderedBindingsForTask, selection.sessions])
+    return ordered[0] ? sessionBindingKey(ordered[0]) : groupsForSidebar[0]?.id
+  }, [activePopup, activeKey, sidebarTask, orderedBindingsForTask, groupSessions.groupsByTask, selection.sessions])
   const sidebarPopoutKeys = useMemo(() => {
     if (!sidebarTask) return undefined
     const keys = new Set<string>()
@@ -350,9 +378,15 @@ function Workbench({ workspaces, updates, updateSafetyError, repositorySetupOpen
   useEffect(() => { currentSessionKey.current = sidebarActiveKey }, [sidebarActiveKey])
   const rememberDefaultSession = selection.rememberDefaultSession
   useEffect(() => {
-    if (!task || !activeBinding || !links.ready) return
-    rememberDefaultSession(task.id, sessionBindingKey(activeBinding))
-  }, [task, activeBinding, links.ready, rememberDefaultSession])
+    if (!task) return
+    if (activeGroupSession && !groupSessions.loading) {
+      rememberDefaultSession(task.id, activeGroupSession.id)
+      return
+    }
+    if (activeBinding && links.ready) {
+      rememberDefaultSession(task.id, sessionBindingKey(activeBinding))
+    }
+  }, [task, activeBinding, activeGroupSession, links.ready, groupSessions.loading, rememberDefaultSession])
   useEffect(() => {
     const scope = { active: sidebarVisible && sidebarView === 'sessions' }
     sessionViewLifetime.current = scope
@@ -503,15 +537,24 @@ function Workbench({ workspaces, updates, updateSafetyError, repositorySetupOpen
 
   const switchSessionFromShortcut = useEffectEvent((event: KeyboardEvent) => {
     if (event.defaultPrevented || workspaces.busy || taskAgentOpen || !task
-      || !links.ready || !taskBindings.length || document.querySelector('dialog[open]')) return
+      || (!links.ready && groupSessions.loading) || document.querySelector('dialog[open]')) return
+    const cycleKeys = [
+      ...taskGroupSessions.map((item) => item.id),
+      ...taskBindings.map((binding) => sessionBindingKey(binding)),
+    ]
+    if (!cycleKeys.length) return
     event.preventDefault()
-    if (taskBindings.length === 1) return
+    if (cycleKeys.length === 1) return
     const currentKey = currentTaskId.current === task.id ? currentSessionKey.current : activeKey
-    const index = taskBindings.findIndex((binding) => sessionBindingKey(binding) === currentKey)
-    const step = event.key === 'PageDown' ? 1 : taskBindings.length - 1
-    const next = index < 0 ? event.key === 'PageDown' ? 0 : taskBindings.length - 1
-      : (index + step) % taskBindings.length
-    selectSession(task.id, taskBindings[next])
+    const index = currentKey ? cycleKeys.indexOf(currentKey) : -1
+    const step = event.key === 'PageDown' ? 1 : cycleKeys.length - 1
+    const nextKey = cycleKeys[index < 0 ? (event.key === 'PageDown' ? 0 : cycleKeys.length - 1) : (index + step) % cycleKeys.length]
+    if (isGroupSessionKey(nextKey)) {
+      selectGroupSession(task.id, nextKey)
+    } else {
+      const targetBinding = taskBindings.find((binding) => sessionBindingKey(binding) === nextKey)
+      if (targetBinding) selectSession(task.id, targetBinding)
+    }
   })
 
   const handleSplitShortcut = useEffectEvent((event: KeyboardEvent) => {
@@ -668,6 +711,57 @@ function Workbench({ workspaces, updates, updateSafetyError, repositorySetupOpen
     const key = sessionBindingKey(binding)
     selection.revealSessionGroup(taskId, key)
     setExpandSessionRequest((current) => ({ taskId, key, id: (current?.id ?? 0) + 1, active: true }))
+  }
+
+  function selectGroupSession(taskId: string, groupId: GroupSessionId): void {
+    if (activePopup && window.desktop?.windows?.navigate) {
+      currentTaskId.current = taskId
+      currentSessionKey.current = groupId
+      setActivePopup((current) => current?.windowId === activePopup.windowId
+        ? { windowId: activePopup.windowId, taskId, sessionKey: groupId }
+        : current)
+      selection.rememberDefaultSession(taskId, groupId)
+      void window.desktop.windows.navigate({
+        windowId: activePopup.windowId,
+        taskId,
+        sessionKey: groupId,
+      }).then((ok) => {
+        if (!ok) setActivePopup(null)
+      }).catch(() => setActivePopup(null))
+      return
+    }
+    const ordered = orderedBindingsForTask(taskId)
+    const fallbackKey = Object.hasOwn(selection.sessions, taskId)
+      ? selection.sessions[taskId] ?? undefined
+      : ordered[0]
+        ? sessionBindingKey(ordered[0])
+        : (groupSessions.groupsByTask[taskId] ?? [])[0]?.id
+    currentTaskId.current = taskId
+    currentSessionKey.current = groupId
+    const nextTree = applyTreeChange((current) => selectSessionInGroup(current, current.activeGroupId, taskId, groupId, fallbackKey), { skipSync: true })
+    const nextFocused = activePaneGroup(nextTree)
+    selection.selectSession(taskId, groupId, nextFocused.openTaskIds, nextTree)
+    showTaskChat()
+  }
+
+  function openCreateGroupDialog(taskId: string, seedBinding?: SessionBinding): void {
+    setActionError(null)
+    setGroupDialogState({ mode: 'create', taskId, seedBinding })
+  }
+
+  function openManageGroupDialog(group: GroupSessionRecord): void {
+    setActionError(null)
+    setGroupDialogState({ mode: 'manage', taskId: group.taskId, existingGroup: group })
+  }
+
+  async function deleteGroupSession(groupId: GroupSessionId): Promise<void> {
+    setActionError(null)
+    const existing = groupSessions.groupsById.get(groupId)
+    await groupSessions.remove(groupId)
+    if (!creationLifetime.current.active || !existing) return
+    draftStore.forgetSession(existing.taskId, groupId)
+    setPaneTree((current) => clearDetachedSessionFromTree(current, existing.taskId, groupId))
+    selection.clearSession(existing.taskId, groupId, focusedGroup.sessions[existing.taskId] === groupId || existing.taskId === selectedId && groupId === activeKey)
   }
 
   function selectSession(taskId: string, binding: SessionBinding): void {
@@ -875,6 +969,7 @@ function Workbench({ workspaces, updates, updateSafetyError, repositorySetupOpen
     {workspaces.error && <div className="copilot-banner copilot-error" role="alert"><Icon name="error" /><span>{workspaces.error}</span><IconButton icon="close" label="Dismiss workspace error" onClick={() => workspaces.setError(null)} /></div>}
     {selection.error && <div className="copilot-banner copilot-error" role="alert"><Icon name="error" /><span>{selection.error}</span><IconButton icon="close" label="Dismiss selection memory error" onClick={selection.dismissError} /></div>}
     {machineAliasesError && dialog !== 'remote-devices' && <div className="copilot-banner copilot-error" role="alert"><Icon name="error" /><span>{machineAliasesError}</span><IconButton icon="refresh" label="Reload workspace machine aliases" onClick={() => { void refreshMachineAliases() }} /></div>}
+    {groupSessions.error && <div className="copilot-banner copilot-error" role="alert"><Icon name="error" /><span>{groupSessions.error}</span><IconButton icon="close" label="Dismiss group session error" onClick={groupSessions.dismissError} /></div>}
     {connectionError && <div className="copilot-banner copilot-error" role="alert"><Icon name="error" /><span>{connectionError}</span>{links.error ? <IconButton icon="refresh" label="Reload session links" disabled={links.busy || sessionBusy} onClick={() => { setActionError(null); void links.reload() }} /> : <IconButton icon="close" label="Dismiss Agent Host error" onClick={() => setActionError(null)} />}</div>}
     <WorkbenchBody layout={layout}>
       <nav className="activity-bar" aria-label="Workbench navigation">
@@ -888,7 +983,7 @@ function Workbench({ workspaces, updates, updateSafetyError, repositorySetupOpen
       </nav>
 
       {sidebarVisible && (sidebarView === 'sessions' ? <AgentHostSessionsSidebar taskId={sidebarTask?.id} taskTitle={sidebarTask?.title}
-        taskReady={Boolean(sidebarTask && links.ready)} bindings={bindings} orderedKeys={sidebarOrderedKeys} sessionLayout={sidebarSessionLayout}
+        taskReady={Boolean(sidebarTask && links.ready)} bindings={bindings} groupSessions={sidebarTask ? groupSessions.groupsByTask[sidebarTask.id] ?? [] : []} orderedKeys={sidebarOrderedKeys} sessionLayout={sidebarSessionLayout}
         sortMode={sidebarSortMode} activeKey={sidebarActiveKey} popoutKeys={sidebarPopoutKeys}
         provisional={sidebarProvisional} awaitingSyncCount={sidebarAwaitingSyncCount}
         onSyncNow={window.remoteVSCode?.gitSync ? syncLinksNow : undefined}
@@ -897,11 +992,38 @@ function Workbench({ workspaces, updates, updateSafetyError, repositorySetupOpen
         localOwnerId={links.localOwner?.clientId} cachedTitles={sessionTitles.titles} sessionTimestamps={sessionTitles.timestamps} historyTransfers={historyTransfers}
         titleCacheError={sessionTitles.error} onTitles={sessionTitles.remember} busy={links.busy || syncingLinks}
         onSelect={sidebarTask ? (binding) => selectSession(sidebarTask.id, binding) : undefined}
+        onSelectGroupSession={(group) => selectGroupSession(group.taskId, group.id)}
         onSplit={sidebarTask ? (binding, direction = 'right') => splitFromSidebarSession(direction, sidebarTask.id, binding) : undefined}
         onPopOut={sidebarTask && window.desktop?.windows ? (binding) => {
           const panelKey = `${sidebarTask.id}:${sessionBindingKey(binding)}`
           if (popoutPanelKeys.has(panelKey)) focusPopOut(sidebarTask.id, binding)
           else void popOutTaskPage({ groupId: focusedGroup.id, taskId: sidebarTask.id, binding, mode: 'copy' })
+        } : undefined}
+        onCreateGroupSession={sidebarTask && groupSessions.available ? (seedBinding) => openCreateGroupDialog(sidebarTask.id, seedBinding) : undefined}
+        onManageGroupMembers={groupSessions.available ? openManageGroupDialog : undefined}
+        onRenameGroupSession={groupSessions.available ? async (id, title) => { await groupSessions.rename(id, title) } : undefined}
+        onDeleteGroupSession={groupSessions.available ? deleteGroupSession : undefined}
+        onGroupSessionContextMenu={sidebarTask ? (group, anchor) => {
+          setSidebarContextMenu({
+            x: anchor.x,
+            y: anchor.y,
+            groupId: focusedGroup.id,
+            taskId: sidebarTask.id,
+            groupSession: group,
+            detailsOpen: anchor.detailsOpen,
+            toggleDetails: anchor.toggleDetails,
+            beginRename: anchor.beginRename,
+            manageMembers: anchor.manageMembers,
+            deleteGroup: anchor.deleteGroup,
+          })
+        } : undefined}
+        onEmptyAreaContextMenu={sidebarTask && groupSessions.available ? (anchor) => {
+          setSidebarContextMenu({
+            x: anchor.x,
+            y: anchor.y,
+            groupId: focusedGroup.id,
+            taskId: sidebarTask.id,
+          })
         } : undefined}
         onSessionContextMenu={sidebarTask ? (binding, anchor) => {
           const key = sessionBindingKey(binding)
@@ -924,7 +1046,7 @@ function Workbench({ workspaces, updates, updateSafetyError, repositorySetupOpen
         onLayoutChange={sidebarTask ? (next, makeManual) => selection.setSessionLayout(sidebarTask.id, next, makeManual, selectedId, openTasks) : undefined}
         onSortMode={sidebarTask ? (mode) => selection.setSessionSort(sidebarTask.id, mode, selectedId, openTasks) : undefined}
         onDetach={sidebarTask ? (binding) => detachSession(sidebarTask.id, binding) : undefined} onLink={linkAgentHost} onCreated={agentHostCreated}
-        onDevices={() => setDialog('remote-devices')} onClose={toggleSidebar} /> : <TaskSidebar key={createdTaskId ?? 'initial'} tasks={tasks} selectedId={sidebarTask?.id ?? selectedId} query={query} onQuery={setQuery} onSelect={selectTask} onCreate={onCreateRepository} onCreateTask={openTaskCreation} creationDisabled={!workspaces.available || workspaceLocked || workspaces.busy} onClose={toggleSidebar} workspace={workspace ?? undefined} workspaceControls={workspaceControls} />)}
+        onDevices={() => setDialog('remote-devices')} onClose={toggleSidebar} /> : <TaskSidebar key={createdTaskId ?? 'initial'} tasks={tasks} selectedId={sidebarTask?.id ?? selectedId} query={query} onQuery={setQuery} onSelect={selectTask} onTaskContextMenu={(taskId, anchor) => setSidebarContextMenu({ x: anchor.x, y: anchor.y, groupId: focusedGroup.id, taskId })} onCreate={onCreateRepository} onCreateTask={openTaskCreation} creationDisabled={!workspaces.available || workspaceLocked || workspaces.busy} onClose={toggleSidebar} workspace={workspace ?? undefined} workspaceControls={workspaceControls} />)}
       {!compact && sidebarVisible && <WorkbenchSash layout={layout} panel="sidebar" onResize={(width) => changePanelWidth('sidebar', width)} onReset={() => changePanelWidth('sidebar', defaultLayout.sidebarWidth)} />}
 
       <Activity mode={compact && sidebarVisible ? 'hidden' : 'visible'}><main
@@ -960,6 +1082,8 @@ function Workbench({ workspaces, updates, updateSafetyError, repositorySetupOpen
               onTreeChange={applyTreeChange}
               tasks={tasks}
               bindings={bindings}
+              groupSessionsByTask={groupSessions.groupsByTask}
+              groupsReady={!groupSessions.loading}
               rememberedSessions={selection.sessions}
               orderedBindingsForTask={orderedBindingsForTask}
               awaitingSyncCountForTask={awaitingSyncCountForTask}
@@ -979,6 +1103,12 @@ function Workbench({ workspaces, updates, updateSafetyError, repositorySetupOpen
               restoredDrafts={restoredDrafts}
               onTitles={sessionTitles.remember}
               onRenameSession={sessionTitles.rename}
+              onCreateGroupSession={groupSessions.available ? openCreateGroupDialog : undefined}
+              onManageGroupMembers={groupSessions.available ? openManageGroupDialog : undefined}
+              onRenameGroupSession={groupSessions.available ? groupSessions.rename : undefined}
+              onDeleteGroupSession={groupSessions.available ? deleteGroupSession : undefined}
+              onSendGroupMessage={groupSessions.available ? groupSessions.sendMessage : undefined}
+              onResumeGroupDelivery={groupSessions.available ? groupSessions.resumeDelivery : undefined}
               onDraftSnapshot={handleDraftSnapshot}
               onBusyChange={reportPanelBusy}
               onPopOutTaskPage={popOutTaskPage}
@@ -1021,13 +1151,40 @@ function Workbench({ workspaces, updates, updateSafetyError, repositorySetupOpen
 
     {dialog === 'remote-devices' && workspace && <RemoteDevicesDialog onClose={() => setDialog(null)} />}
 
+    {groupDialogState && workspace && (
+      <div className="repository-dialog-theme" data-theme={layout.theme}>
+        <GroupSessionDialog
+          state={groupDialogState}
+          tasks={tasks}
+          bindings={bindings}
+          cachedTitles={sessionTitles.titles}
+          customTitles={sessionTitles.customTitles}
+          busy={groupSessions.busy}
+          onCreate={async (request) => {
+            const created = await groupSessions.create(request)
+            selectGroupSession(created.taskId, created.id)
+            return created
+          }}
+          onUpdateParticipants={async (groupId, participants, nextTitle) => {
+            if (nextTitle) await groupSessions.rename(groupId, nextTitle)
+            return groupSessions.updateParticipants(groupId, participants)
+          }}
+          onOpenSessionsSidebar={() => openAgentHostSessions()}
+          onClose={() => setGroupDialogState(null)}
+        />
+      </div>
+    )}
+
     {sidebarContextMenu && <SessionContextMenu
       target={sidebarContextMenu}
       theme={layout.theme}
       splitActive={Boolean(sidebarParentSplit)}
       splitOrientation={sidebarParentSplit?.orientation ?? 'horizontal'}
       canSwap={Boolean(sidebarParentSplit)}
-      allowOpenWindow={true}
+      allowOpenWindow={!sidebarContextMenu.groupSession}
+      onCreateGroupSession={groupSessions.available ? () => openCreateGroupDialog(sidebarContextMenu.taskId, sidebarContextMenu.binding) : undefined}
+      onManageGroupMembers={sidebarContextMenu.manageMembers}
+      onDeleteGroupSession={sidebarContextMenu.deleteGroup}
       onRename={sidebarContextMenu.beginRename}
       onResetName={sidebarContextMenu.binding && sessionTitles.customTitles[agentHostKey(sidebarContextMenu.binding.agentHost)]
         ? () => sessionTitles.rename(sidebarContextMenu.binding!.agentHost, null)
@@ -1035,8 +1192,17 @@ function Workbench({ workspaces, updates, updateSafetyError, repositorySetupOpen
       onToggleDetails={sidebarContextMenu.toggleDetails}
       onUnlink={sidebarContextMenu.unlink}
       onSplit={(direction) => {
-        if (sidebarContextMenu.binding) splitFromSidebarSession(direction, sidebarContextMenu.taskId, sidebarContextMenu.binding)
-        else applyTreeChange((current) => splitPaneGroup(current, sidebarContextMenu.groupId, direction, { taskId: sidebarContextMenu.taskId }))
+        if (sidebarContextMenu.groupSession) {
+          applyTreeChange((current) => splitPaneGroup(current, sidebarContextMenu.groupId, direction, {
+            taskId: sidebarContextMenu.taskId,
+            sessionKey: sidebarContextMenu.groupSession!.id,
+          }))
+          showTaskChat()
+        } else if (sidebarContextMenu.binding) {
+          splitFromSidebarSession(direction, sidebarContextMenu.taskId, sidebarContextMenu.binding)
+        } else {
+          applyTreeChange((current) => splitPaneGroup(current, sidebarContextMenu.groupId, direction, { taskId: sidebarContextMenu.taskId }))
+        }
       }}
       onToggleOrientation={() => applyTreeChange((current) => toggleParentSplitOrientation(current, sidebarContextMenu.groupId))}
       onSwap={() => applyTreeChange((current) => swapParentSplitChildren(current, sidebarContextMenu.groupId))}

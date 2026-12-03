@@ -42,6 +42,7 @@ interface Props {
   onSelect?(binding: SessionBinding): void
   onSplit?(binding: SessionBinding, direction?: 'right' | 'down'): void
   onPopOut?(binding: SessionBinding): void
+  onCreateGroupSession?(seedBinding?: SessionBinding): void
   onSessionContextMenu?(binding: SessionBinding, anchor: SessionRowContextAnchor): void
   onRenameSession?(binding: SessionBinding, nextName: string | null): void
   onLayoutChange?(layout: SessionGroupLayout, makeManual: boolean): void
@@ -87,7 +88,7 @@ function InlineNameEditor({ title, label, maxLength, className, onFinish }: {
     }} />
 }
 
-export function LinkedSessionTree({ taskId, entries, manualLayout, activeKey, popoutKeys, expandSession, renameSession, sessions, cachedTitles, historyTransfers, unlinkDisabled, onSelect, onSplit, onSessionContextMenu, onRenameSession, onLayoutChange, onUnlink }: Props) {
+export function LinkedSessionTree({ taskId, entries, manualLayout, activeKey, popoutKeys, expandSession, renameSession, sessions, cachedTitles, historyTransfers, unlinkDisabled, onSelect, onSplit, onCreateGroupSession, onSessionContextMenu, onRenameSession, onLayoutChange, onUnlink }: Props) {
   const aliases = useMachineAliases()
   const [expansion, setExpansion] = useState(() => ({ keys: new Set(expandSession ? [expandSession.key] : []), request: expandSession?.id }))
   if (expandSession && expandSession.id !== expansion.request) {
@@ -475,6 +476,7 @@ export function LinkedSessionTree({ taskId, entries, manualLayout, activeKey, po
       splitOrientation="horizontal"
       canSwap={false}
       allowOpenWindow={false}
+      onCreateGroupSession={onCreateGroupSession ? () => onCreateGroupSession(localMenu.binding) : undefined}
       onRename={localMenu.beginRename}
       onToggleDetails={localMenu.toggleDetails}
       onUnlink={localMenu.unlink}

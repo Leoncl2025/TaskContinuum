@@ -2,10 +2,11 @@ import { Server } from '@modelcontextprotocol/sdk/server/index.js'
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js'
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js'
 import { TASKCONTINUUM_TOOL_NAMESPACE } from '../../shared/taskContinuumTools'
-import { invokeTaskContinuumTool, taskContinuumToolFailure, taskContinuumTools } from '../taskContinuumTools'
+import { getAvailableTaskContinuumTools, invokeTaskContinuumTool, taskContinuumToolFailure } from '../taskContinuumTools'
 import type { TaskContinuumToolServices } from '../taskContinuumTools'
 
 export function createTaskContinuumMcpServer(services: TaskContinuumToolServices, legacyNames = false): Server {
+  const availableTools = getAvailableTaskContinuumTools(Boolean(services.groupSessions))
   const server = new Server({
     name: legacyNames ? 'taskcontinuum-collaboration' : TASKCONTINUUM_TOOL_NAMESPACE,
     title: 'TaskContinuum', version: '1.0.0',
@@ -15,7 +16,7 @@ export function createTaskContinuumMcpServer(services: TaskContinuumToolServices
   })
 
   server.setRequestHandler(ListToolsRequestSchema, async () => ({
-    tools: taskContinuumTools.map(({ definition, legacyName }) => ({
+    tools: availableTools.map(({ definition, legacyName }) => ({
       ...definition, name: legacyNames ? legacyName : definition.name,
     })),
   }))

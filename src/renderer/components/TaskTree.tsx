@@ -17,7 +17,17 @@ function flatten(nodes: TaskTreeNode[], collapsed: ReadonlySet<string>, level = 
   ])
 }
 
-export function TaskTree({ nodes, selectedId, onSelect }: { nodes: TaskTreeNode[]; selectedId: string | null; onSelect(id: string): void }) {
+export function TaskTree({
+  nodes,
+  selectedId,
+  onSelect,
+  onTaskContextMenu,
+}: {
+  nodes: TaskTreeNode[]
+  selectedId: string | null
+  onSelect(id: string): void
+  onTaskContextMenu?(taskId: string, anchor: { x: number; y: number }): void
+}) {
   const [expansion, setExpansion] = useState({ selectedId, collapsed: new Set<string>() })
   const [focusedId, setFocusedId] = useState(selectedId)
   const elements = useRef(new Map<string, HTMLLIElement>())
@@ -67,6 +77,19 @@ export function TaskTree({ nodes, selectedId, onSelect }: { nodes: TaskTreeNode[
         break
       case 'Enter':
       case ' ': onSelect(node.task.id); break
+      case 'ContextMenu':
+      case 'F10':
+        if (event.key === 'F10' && !event.shiftKey) return
+        if (onTaskContextMenu) {
+          event.preventDefault()
+          event.stopPropagation()
+          const rect = elements.current.get(node.task.id)?.firstElementChild?.getBoundingClientRect()
+          onTaskContextMenu(node.task.id, {
+            x: rect ? Math.round(rect.left + Math.min(80, rect.width * 0.4)) : 120,
+            y: rect ? Math.round(rect.bottom - 4) : 120,
+          })
+        }
+        return
       default: return
     }
     event.preventDefault()
@@ -84,7 +107,13 @@ export function TaskTree({ nodes, selectedId, onSelect }: { nodes: TaskTreeNode[
         ref={(element) => { if (element) elements.current.set(task.id, element); else elements.current.delete(task.id) }}
         onFocus={(event) => { if (event.target === event.currentTarget) setFocusedId(task.id) }}
         onKeyDown={(event) => handleKey(event, node)}>
-        <div className={`tree-row ${selectedId === task.id ? 'is-selected' : ''} ${node.matches ? '' : 'is-context'}`}>
+        <div className={`tree-row ${selectedId === task.id ? 'is-selected' : ''} ${node.matches ? '' : 'is-context'}`}
+          onContextMenu={onTaskContextMenu ? (event) => {
+            event.preventDefault()
+            event.stopPropagation()
+            focus(task.id)
+            onTaskContextMenu(task.id, { x: event.clientX, y: event.clientY })
+          } : undefined}>
           {node.children.length ? <button type="button" className="tree-disclosure" tabIndex={-1}
             aria-label={`${expanded ? 'Collapse' : 'Expand'} ${task.id}`} title={`${expanded ? 'Collapse' : 'Expand'} ${task.title}`}
             aria-expanded={expanded} onClick={() => toggle(task.id)}><Icon name={expanded ? 'chevron-down' : 'chevron-right'} /></button>

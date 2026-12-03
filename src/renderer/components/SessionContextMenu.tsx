@@ -2,6 +2,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import type { KeyboardEvent as ReactKeyboardEvent } from 'react'
 import { createPortal } from 'react-dom'
 import type { SessionWindowMode } from '../../shared/desktop'
+import type { GroupSessionRecord } from '../../shared/groupSessions'
 import type { SessionBinding } from '../chat/sessionBindings'
 import type { SplitDirection, SplitOrientation } from '../layout'
 import { Icon } from './Primitives'
@@ -12,9 +13,12 @@ export interface SessionContextMenuTarget {
   readonly groupId: string
   readonly taskId: string
   readonly binding?: SessionBinding
+  readonly groupSession?: GroupSessionRecord
   readonly getDraft?: () => string
   readonly clearDraft?: (snapshot: string) => void
   readonly beginRename?: () => void
+  readonly manageMembers?: () => void
+  readonly deleteGroup?: () => void
   readonly detailsOpen?: boolean
   readonly toggleDetails?: () => void
   readonly unlink?: () => void
@@ -27,6 +31,9 @@ interface Props {
   readonly splitOrientation: SplitOrientation
   readonly canSwap: boolean
   readonly allowOpenWindow?: boolean
+  onCreateGroupSession?(): void
+  onManageGroupMembers?(): void
+  onDeleteGroupSession?(): void
   onRename?(): void
   onResetName?(): void
   onToggleDetails?(): void
@@ -53,6 +60,9 @@ export function SessionContextMenu({
   splitOrientation,
   canSwap,
   allowOpenWindow = true,
+  onCreateGroupSession,
+  onManageGroupMembers,
+  onDeleteGroupSession,
   onRename,
   onResetName,
   onToggleDetails,
@@ -202,10 +212,32 @@ export function SessionContextMenu({
         onContextMenu={(event) => event.preventDefault()}
         onKeyDown={onRootKeyDown}
       >
-        {(onRename || onResetName || onToggleDetails) && <>
+        {onCreateGroupSession && <>
+          <button
+            type="button"
+            role="menuitem"
+            className="session-context-item is-group-create-action"
+            onMouseEnter={() => scheduleSubmenu(false)}
+            onClick={() => run(onCreateGroupSession)}
+          >
+            <span className="session-context-item-label">
+              <Icon name="organization" />
+              <span>New Group Session...</span>
+            </span>
+          </button>
+          {(onManageGroupMembers || onRename || onResetName || onToggleDetails || onSplit || (allowOpenWindow && onOpenWindow) || onUnlink || onDeleteGroupSession) && (
+            <div className="session-context-separator" role="separator" />
+          )}
+        </>}
+        {(onManageGroupMembers || onRename || onResetName || onToggleDetails) && <>
+          {onManageGroupMembers && (
+            <button type="button" role="menuitem" className="session-context-item" onMouseEnter={() => scheduleSubmenu(false)} onClick={() => run(onManageGroupMembers)}>
+              <span>Manage Group Members...</span>
+            </button>
+          )}
           {onRename && (
             <button type="button" role="menuitem" className="session-context-item" onMouseEnter={() => scheduleSubmenu(false)} onClick={() => run(onRename)}>
-              <span>Rename Session...</span>
+              <span>{target.groupSession ? 'Rename Group Session...' : 'Rename Session...'}</span>
               <span className="session-context-shortcut">F2</span>
             </button>
           )}
@@ -216,10 +248,12 @@ export function SessionContextMenu({
           )}
           {onToggleDetails && (
             <button type="button" role="menuitem" className="session-context-item" onMouseEnter={() => scheduleSubmenu(false)} onClick={() => run(onToggleDetails)}>
-              <span>{target.detailsOpen ? 'Hide Session Details' : 'Session Details'}</span>
+              <span>{target.detailsOpen
+                ? (target.groupSession ? 'Hide Group Session Details' : 'Hide Session Details')
+                : (target.groupSession ? 'Group Session Details' : 'Session Details')}</span>
             </button>
           )}
-          {(onSplit || (allowOpenWindow && onOpenWindow) || onUnlink) && <div className="session-context-separator" role="separator" />}
+          {(onSplit || (allowOpenWindow && onOpenWindow) || onUnlink || onDeleteGroupSession) && <div className="session-context-separator" role="separator" />}
         </>}
         {onSplit && <>
           <button type="button" role="menuitem" className="session-context-item" onMouseEnter={() => scheduleSubmenu(false)} onClick={() => run(() => onSplit('right', false))}>
@@ -284,11 +318,18 @@ export function SessionContextMenu({
           </button>
         </>}
 
-        {onUnlink && <>
+        {(onUnlink || onDeleteGroupSession) && <>
           {(onSplit || (allowOpenWindow && onOpenWindow)) && <div className="session-context-separator" role="separator" />}
-          <button type="button" role="menuitem" className="session-context-item" onMouseEnter={() => scheduleSubmenu(false)} onClick={() => run(onUnlink)}>
-            <span>Unlink Session</span>
-          </button>
+          {onUnlink && (
+            <button type="button" role="menuitem" className="session-context-item" onMouseEnter={() => scheduleSubmenu(false)} onClick={() => run(onUnlink)}>
+              <span>Unlink Session</span>
+            </button>
+          )}
+          {onDeleteGroupSession && (
+            <button type="button" role="menuitem" className="session-context-item is-danger" onMouseEnter={() => scheduleSubmenu(false)} onClick={() => run(onDeleteGroupSession)}>
+              <span>Delete Group Session...</span>
+            </button>
+          )}
         </>}
       </div>
 

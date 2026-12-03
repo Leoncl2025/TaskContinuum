@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { z } from 'zod'
-import { persistedPaneTreeSchema } from '../../shared/paneTreeSchema'
+import { persistedPaneTreeSchema, workbenchSessionKeySchema } from '../../shared/paneTreeSchema'
 import type { PersistedPaneTreeNode, PersistedPaneTreeState } from '../../shared/paneTreeSchema'
 import { DEFAULT_SESSION_SORT_MODE, sessionSortModes } from './sessionBindings'
 import type { SessionSortMode } from './sessionBindings'
@@ -13,7 +13,7 @@ const sessionKeySchema = z.string().startsWith('ahp:').max(2048)
 const sessionSortSchema = z.enum(sessionSortModes)
 const sessionsSchema = z.unknown().refine((value) => value !== null && typeof value === 'object' && !Array.isArray(value)
   && Object.keys(value).length <= sessionLimit && Object.keys(value).every((key) => taskIdSchema.safeParse(key).success), 'Invalid remembered task sessions.')
-  .pipe(z.record(taskIdSchema, sessionKeySchema.nullable()))
+  .pipe(z.record(taskIdSchema, workbenchSessionKeySchema.nullable()))
 const sessionOrderListSchema = z.array(sessionKeySchema).min(1).max(sessionLimit)
   .refine((keys) => new Set(keys).size === keys.length, 'Duplicate ordered sessions.')
 const sessionOrdersSchema = z.unknown().refine((value) => value !== null && typeof value === 'object' && !Array.isArray(value)

@@ -3,6 +3,7 @@ import type { DesktopBridge, DesktopInfo, SessionWindowActivatedEvent, SessionWi
 import type { WorkspaceBridge } from '../shared/workspace'
 import type { RemoteVSCodeBridge } from '../shared/remoteVSCode'
 import type { AgentHostBridge, AgentHostView } from '../shared/agentHost'
+import type { GroupSessionBridge } from '../shared/groupSessions'
 import type { UpdateBridge, UpdateState } from '../shared/updates'
 
 const bridge: DesktopBridge = {
@@ -190,3 +191,20 @@ const workspace: WorkspaceBridge = {
   updateSessionLink: (request) => ipcRenderer.invoke('workspace:update-session-link', request),
 }
 contextBridge.exposeInMainWorld('workspace', workspace)
+
+const groupSessions: GroupSessionBridge = {
+  list: (taskId) => taskId === undefined ? ipcRenderer.invoke('group-sessions:list') : ipcRenderer.invoke('group-sessions:list', taskId),
+  get: (groupId) => ipcRenderer.invoke('group-sessions:get', groupId),
+  create: (request) => ipcRenderer.invoke('group-sessions:create', request),
+  rename: (request) => ipcRenderer.invoke('group-sessions:rename', request),
+  updateParticipants: (request) => ipcRenderer.invoke('group-sessions:update-participants', request),
+  delete: (groupId) => ipcRenderer.invoke('group-sessions:delete', groupId),
+  sendMessage: (request) => ipcRenderer.invoke('group-sessions:send', request),
+  resumeDelivery: (request) => ipcRenderer.invoke('group-sessions:resume-delivery', request),
+  onChanged: (listener) => {
+    const receive = () => listener()
+    ipcRenderer.on('group-sessions:changed', receive)
+    return () => ipcRenderer.removeListener('group-sessions:changed', receive)
+  },
+}
+contextBridge.exposeInMainWorld('groupSessions', groupSessions)

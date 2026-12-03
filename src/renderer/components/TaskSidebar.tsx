@@ -14,6 +14,7 @@ interface Props {
   query: string
   onQuery(value: string): void
   onSelect(id: string): void
+  onTaskContextMenu?(taskId: string, anchor: { x: number; y: number }): void
   onCreate(): void
   onCreateTask(mode: TaskCreationMode): void
   creationDisabled?: boolean
@@ -22,7 +23,7 @@ interface Props {
   workspaceControls?: ReactNode
 }
 
-export function TaskSidebar({ tasks, selectedId, query, onQuery, onSelect, onCreate, onCreateTask, creationDisabled, onClose, workspace, workspaceControls }: Props) {
+export function TaskSidebar({ tasks, selectedId, query, onQuery, onSelect, onTaskContextMenu, onCreate, onCreateTask, creationDisabled, onClose, workspace, workspaceControls }: Props) {
   const [filter, setFilter] = useState<TaskFilter>('all')
   const matches = filterTasks(tasks, query, filter)
   const tree = buildTaskTree(tasks, query.trim() || filter !== 'all' ? new Set(matches.map((task) => task.id)) : undefined)
@@ -46,7 +47,7 @@ export function TaskSidebar({ tasks, selectedId, query, onQuery, onSelect, onCre
       </div>
       <div className="tree-heading"><span>TASKS</span><span>{matches.length}</span></div>
       <div className="sidebar-scroll">
-        <TaskTree key={`${query.trim()}:${filter}`} nodes={tree} selectedId={selectedId} onSelect={onSelect} />
+        <TaskTree key={`${query.trim()}:${filter}`} nodes={tree} selectedId={selectedId} onSelect={onSelect} onTaskContextMenu={onTaskContextMenu} />
         {matches.length === 0 && <div className="empty-sidebar"><Icon name={tasks.length ? 'search-stop' : 'checklist'} /><strong>{!tasks.length ? 'No tasks found' : 'No matching tasks'}</strong>{tasks.length > 0 ? <><p>Try a different title, ID, or status.</p><button type="button" className="text-button" onClick={() => { onQuery(''); setFilter('all') }}>Clear filters</button></> : workspace && <div className="task-empty-actions"><button type="button" className="primary-button" disabled={creationDisabled} onClick={() => onCreateTask('form')}>Create first task</button><button type="button" className="secondary-button" disabled={creationDisabled} onClick={() => onCreateTask('agent')}>Ask an agent to create tasks</button></div>}</div>}
       </div>
       {Boolean(workspace?.warnings.length) && <details className="workspace-warning"><summary>{workspace!.warnings.length} workspace warnings</summary>{workspace!.warnings.map((warning, index) => <p key={index}>{warning}</p>)}</details>}

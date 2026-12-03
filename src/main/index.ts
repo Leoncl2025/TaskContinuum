@@ -337,6 +337,8 @@ void app.whenReady().then(async () => {
     sessionWindows?.broadcast('remote-vscode:git-status-changed')
   }, () => {
     sessionWindows?.broadcast('remote-vscode:git-bindings-changed')
+  }, () => {
+    sessionWindows?.broadcast('group-sessions:changed')
   })
   await remoteVSCode.filesReady
   if (quitting || cleanupComplete) return

@@ -5,7 +5,7 @@ import { agentHostKey } from '../shared/agentHost'
 import type { AgentHostTarget } from '../shared/agentHost'
 import { MAX_CHAT_TEXT_LENGTH } from '../shared/chatAttachments'
 import type { DesktopWindowContext, SessionWindowBounds, SessionWindowFocusSyncEvent, SessionWindowHandoffEvent, SessionWindowMode, SessionWindowNavigateEvent, SessionWindowSummary } from '../shared/desktop'
-import { persistedPaneTreeSchema } from '../shared/paneTreeSchema'
+import { persistedPaneTreeSchema, workbenchSessionKeySchema } from '../shared/paneTreeSchema'
 import type { PersistedPaneTreeNode, PersistedPaneTreeState } from '../shared/paneTreeSchema'
 import type { WorkspaceState } from '../shared/workspace'
 import { agentHostTargetSchema } from './agentHostProtocol'
@@ -16,7 +16,7 @@ export const MAX_SESSION_WINDOWS = 12
 const MAX_PERSISTED_WORKSPACES = 32
 
 const taskIdSchema = z.string().regex(/^T-[0-9]{4,}$/).max(128)
-const sessionKeySchema = z.string().startsWith('ahp:').max(2048).nullable().optional()
+const sessionKeySchema = workbenchSessionKeySchema.nullable().optional()
 const draftSchema = z.string().max(MAX_CHAT_TEXT_LENGTH).optional()
 
 const boundsSchema = z.object({

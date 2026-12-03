@@ -18,7 +18,7 @@ beforeEach(async () => {
   await import('../src/preload/index')
 })
 afterEach(() => {
-  for (const name of ['desktop', 'workspace', 'agentHost', 'remoteVSCode', 'updates', 'copilot', 'vscodeChat', 'sharedSessions']) Reflect.deleteProperty(window, name)
+  for (const name of ['desktop', 'workspace', 'agentHost', 'groupSessions', 'remoteVSCode', 'updates', 'copilot', 'vscodeChat', 'sharedSessions']) Reflect.deleteProperty(window, name)
 })
 
 describe('native-only preload boundary', () => {
@@ -92,8 +92,43 @@ describe('native-only preload boundary', () => {
     expect(ipc.removeListener).toHaveBeenCalledTimes(2)
   })
 
+  it('exposes scoped group session IPC without exposing filesystem paths or shell commands', async () => {
+    const groups = window.groupSessions
+    if (!groups) throw new Error('Group sessions preload API missing.')
+    const target = agentHostTargetFixture('group-member')
+    const groupId = `room:${crypto.randomUUID()}` as const
+    const messageId = crypto.randomUUID()
+    await groups.list()
+    await groups.list('T-0001')
+    await groups.get(groupId)
+    await groups.create({ taskId: 'T-0001', title: 'Sync Room', participants: [{ handle: 'dev', taskId: 'T-0001', target }] })
+    await groups.rename({ groupId, title: 'Updated Room' })
+    await groups.updateParticipants({ groupId, participants: [{ handle: 'dev', taskId: 'T-0001', target }] })
+    await groups.sendMessage({ groupId, messageId, text: '@dev check build' })
+    await groups.resumeDelivery({ groupId, messageId, handle: 'dev' })
+    await groups.delete(groupId)
+    expect(ipc.invoke.mock.calls).toEqual([
+      ['group-sessions:list'],
+      ['group-sessions:list', 'T-0001'],
+      ['group-sessions:get', groupId],
+      ['group-sessions:create', { taskId: 'T-0001', title: 'Sync Room', participants: [{ handle: 'dev', taskId: 'T-0001', target }] }],
+      ['group-sessions:rename', { groupId, title: 'Updated Room' }],
+      ['group-sessions:update-participants', { groupId, participants: [{ handle: 'dev', taskId: 'T-0001', target }] }],
+      ['group-sessions:send', { groupId, messageId, text: '@dev check build' }],
+      ['group-sessions:resume-delivery', { groupId, messageId, handle: 'dev' }],
+      ['group-sessions:delete', groupId],
+    ])
+    const listener = vi.fn()
+    const dispose = groups.onChanged(listener)
+    const receive = ipc.on.mock.calls.find(([channel]) => channel === 'group-sessions:changed')![1]
+    receive({})
+    expect(listener).toHaveBeenCalledOnce()
+    dispose()
+    expect(ipc.removeListener).toHaveBeenCalledWith('group-sessions:changed', receive)
+  })
+
   it('exposes only native sessions, workspace metadata and retained desktop/device APIs', () => {
-    expect(ipc.expose.mock.calls.map(([name]) => name).sort()).toEqual(['agentHost', 'desktop', 'remoteVSCode', 'updates', 'workspace'])
+    expect(ipc.expose.mock.calls.map(([name]) => name).sort()).toEqual(['agentHost', 'desktop', 'groupSessions', 'remoteVSCode', 'updates', 'workspace'])
     for (const name of ['copilot', 'vscodeChat', 'sharedSessions']) expect(Reflect.has(window, name)).toBe(false)
     expect(window.workspace).not.toHaveProperty('migrateSessionLinks')
     expect(window.workspace).not.toHaveProperty('useDemo')

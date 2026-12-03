@@ -1,5 +1,7 @@
 import { clampSplitRatio, defaultLayout } from './layout'
 import type { SplitDirection, SplitOrientation } from './layout'
+import { isGroupSessionKey } from '../shared/groupSessions'
+import type { GroupSessionRecord } from '../shared/groupSessions'
 import { sessionBindingKey } from './chat/sessionBindings'
 import type { SessionBinding } from './chat/sessionBindings'
 
@@ -476,12 +478,15 @@ export function resolveGroupActiveBinding(
   orderedTaskBindings: readonly SessionBinding[],
   rememberedSessions?: Readonly<Record<string, string | null>>,
   linksReady = true,
+  taskGroupSessions: readonly GroupSessionRecord[] = [],
+  groupsReady = true,
 ): {
   readonly sessionKey: string | undefined
   readonly binding: SessionBinding | undefined
+  readonly groupSession: GroupSessionRecord | undefined
   readonly missingSelectedSession: boolean
 } {
-  if (!taskId) return { sessionKey: undefined, binding: undefined, missingSelectedSession: false }
+  if (!taskId) return { sessionKey: undefined, binding: undefined, groupSession: undefined, missingSelectedSession: false }
   const hasGroupExplicit = Object.hasOwn(group.sessions, taskId)
   const hasRemembered = !hasGroupExplicit && Boolean(rememberedSessions && Object.hasOwn(rememberedSessions, taskId))
   const explicit = hasGroupExplicit
@@ -493,12 +498,22 @@ export function resolveGroupActiveBinding(
     ? explicit ?? undefined
     : orderedTaskBindings[0]
       ? sessionBindingKey(orderedTaskBindings[0])
-      : undefined
-  const binding = sessionKey
+      : taskGroupSessions[0]?.id
+  const isRoomKey = isGroupSessionKey(sessionKey)
+  const groupSession = isRoomKey
+    ? taskGroupSessions.find((entry) => entry.id === sessionKey)
+    : undefined
+  const binding = sessionKey && !isRoomKey
     ? orderedTaskBindings.find((entry) => sessionBindingKey(entry) === sessionKey)
     : undefined
-  const missingSelectedSession = Boolean(linksReady && (hasGroupExplicit || hasRemembered) && typeof explicit === 'string' && !binding)
-  return { sessionKey, binding, missingSelectedSession }
+  const missingSelectedSession = Boolean(
+    (hasGroupExplicit || hasRemembered)
+      && typeof explicit === 'string'
+      && (isGroupSessionKey(explicit)
+        ? groupsReady && !groupSession
+        : linksReady && !binding),
+  )
+  return { sessionKey, binding, groupSession, missingSelectedSession }
 }
 
 export function findParentSplit(root: PaneTreeNode, groupId: string): PaneSplit | undefined {

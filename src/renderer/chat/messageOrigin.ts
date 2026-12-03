@@ -1,8 +1,10 @@
 import type { Message, ResponsePart } from '@microsoft/agent-host-protocol'
 import { agentHostKey } from '../../shared/agentHost'
 import type { AgentHostTarget } from '../../shared/agentHost'
+import { parseGroupSingleTrackEnvelope } from '../../shared/groupSessions'
+import type { GroupSessionId, ParsedGroupSingleTrackEnvelope } from '../../shared/groupSessions'
 import { readNativeDelegationMeta, readTaskContinuumCollaborationMeta } from '../../shared/sessionCollaboration'
-import { collaborationToolIds, collaborationToolMatches } from '../../shared/taskContinuumTools'
+import { collaborationToolIds, collaborationToolMatches, groupSessionToolIds, groupSessionToolMatches } from '../../shared/taskContinuumTools'
 import { machineLabel } from '../machineAliases'
 import type { SessionBinding } from './sessionBindings'
 
@@ -12,15 +14,23 @@ export interface LinkedSessionReference {
   label: string
 }
 
+export interface GroupSessionJumpReference {
+  taskId: string
+  groupId: GroupSessionId
+  title: string
+}
+
 export interface MessageOriginPresentation {
-  kind: 'user' | 'agent' | 'collaboration' | 'tool' | 'automation' | 'systemNotification'
+  kind: 'user' | 'agent' | 'collaboration' | 'groupSession' | 'tool' | 'automation' | 'systemNotification'
   isNonUserOrigin: boolean
   icon: string
   senderLabel: string
   machineBadge?: { label: string; title: string }
+  groupEnvelope?: ParsedGroupSingleTrackEnvelope
   provenance?: {
     label: string
     jumpTarget?: LinkedSessionReference
+    jumpGroup?: GroupSessionJumpReference
   }
 }
 
@@ -46,7 +56,30 @@ export function describeMessageOrigin(
   aliases: Readonly<Record<string, string>>,
   linkedSessions: readonly LinkedSessionReference[] = [],
 ): MessageOriginPresentation {
+  const groupEnvelope = parseGroupSingleTrackEnvelope(message.text)
   const collaboration = readTaskContinuumCollaborationMeta(message._meta)
+  if (groupEnvelope) {
+    const senderMachine = collaboration ? machineLabel(collaboration.senderDevice, aliases) : undefined
+    return {
+      kind: 'groupSession',
+      isNonUserOrigin: true,
+      icon: 'organization',
+      senderLabel: `Group · ${groupEnvelope.groupTitle}`,
+      ...(collaboration && senderMachine ? {
+        machineBadge: { label: senderMachine, title: collaboration.senderDevice.machineName },
+      } : {}),
+      groupEnvelope,
+      provenance: {
+        label: `Open group: ${groupEnvelope.groupTitle} · #${groupEnvelope.seq} from ${groupEnvelope.senderLabel}`,
+        jumpGroup: {
+          taskId: groupEnvelope.taskId,
+          groupId: groupEnvelope.groupId,
+          title: groupEnvelope.groupTitle,
+        },
+      },
+    }
+  }
+
   if (collaboration) {
     const senderMachine = machineLabel(collaboration.senderDevice, aliases)
     const source = collaboration.sourceTarget ?? collaboration.relayedSourceTarget
@@ -158,7 +191,9 @@ const COLLABORATION_TOOL_NAMES = new Set([
 export function summarizeCollaborationTool(tool: ToolCall): string | undefined {
   const tcTool = (Object.keys(collaborationToolIds) as (keyof typeof collaborationToolIds)[])
     .find((id) => collaborationToolMatches(tool.toolName, id))
-  if (!tcTool && !COLLABORATION_TOOL_NAMES.has(tool.toolName)) return undefined
+  const groupTool = (Object.keys(groupSessionToolIds) as (keyof typeof groupSessionToolIds)[])
+    .find((id) => groupSessionToolMatches(tool.toolName, id))
+  if (!tcTool && !groupTool && !COLLABORATION_TOOL_NAMES.has(tool.toolName)) return undefined
   if (!('content' in tool) || !tool.content?.length) return undefined
   const firstText = tool.content.find((item): item is Extract<typeof item, { type: 'text' }> => item.type === 'text')?.text
   if (!firstText || firstText.length > 65_536) return undefined
@@ -209,6 +244,16 @@ export function summarizeCollaborationTool(tool: ToolCall): string | undefined {
     if (result.state === 'uncertain') return `Uncertain delivery — manual check required${taskSuffix}`
     if (result.state === 'expired') return `Expired in queue${taskSuffix}`
     if (result.state === 'failed') return `Delivery failed${taskSuffix}`
+  }
+  if (groupTool === 'listGroups' && Array.isArray(result.groups)) {
+    return `${result.groups.length} group session${result.groups.length === 1 ? '' : 's'} in workspace`
+  }
+  if (groupTool === 'readGroup' && Array.isArray(result.messages)) {
+    return `Read ${result.messages.length} group message${result.messages.length === 1 ? '' : 's'}`
+  }
+  if (groupTool === 'postToGroup' && typeof result.seq === 'number') {
+    const count = Array.isArray(result.notifiedHandles) ? result.notifiedHandles.length : 0
+    return count > 0 ? `Posted #${result.seq} to group (notified ${count})` : `Posted #${result.seq} to group`
   }
   return undefined
 }

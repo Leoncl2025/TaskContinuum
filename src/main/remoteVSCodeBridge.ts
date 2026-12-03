@@ -18,13 +18,15 @@ import { FileTransferService } from './fileTransferService'
 import { startFileTransferMcpBridge } from './fileTransferMcpBridge'
 import { FileTransferBudget } from './fileTransferBudget'
 import { ChatLinkService } from './chatLinkService'
+import { registerGroupSessionBridge } from './groupSessionBridge'
+import { GroupSessionService } from './groupSessionService'
 import { SessionCollaborationService } from './sessionCollaborationService'
 import { TaskContinuumAgentHostTools } from './taskContinuumAgentHostTools'
 import { startSessionCollaborationMcpBridge } from './sessionCollaborationMcpBridge'
 import { desktopOperations, handleDesktopOperation } from './desktopOperations'
 
 export function registerRemoteVSCodeBridge(requireWindow: (event: IpcMainInvokeEvent) => BrowserWindow, currentRoot: () => Promise<string>,
-  onStatusChanged: () => void = () => {}, onBindingsChanged: () => void = () => {}) {
+  onStatusChanged: () => void = () => {}, onBindingsChanged: () => void = () => {}, onGroupSessionsChanged: () => void = () => {}) {
   const protector = {
     available: () => safeStorage.isEncryptionAvailable() && (process.platform !== 'linux' || safeStorage.getSelectedStorageBackend() !== 'basic_text'),
     encrypt: (value: string) => safeStorage.encryptString(value), decrypt: (value: Buffer) => safeStorage.decryptString(value),
@@ -62,9 +64,18 @@ export function registerRemoteVSCodeBridge(requireWindow: (event: IpcMainInvokeE
     devices,
     identity: clientIdentity,
   })
-  const nativeTools = new TaskContinuumAgentHostTools((root, target, beforeAccept) => ({
+  const groupSessions = new GroupSessionService({
+    directory: app.getPath('userData'),
+    collaboration,
+    agentHosts,
+    identity: clientIdentity,
+    onChange: () => onGroupSessionsChanged(),
+  })
+  registerGroupSessionBridge(requireWindow, currentRoot, groupSessions)
+  const nativeTools = new TaskContinuumAgentHostTools((root, target, beforeAccept, turnId) => ({
     collaboration: collaboration.forWorkspace(root, { target, beforeAccept }),
-  }))
+    groupSessions: groupSessions.forWorkspaceTools(root, { target, turnId, beforeAccept }),
+  }), { includeGroupTools: true })
   agentHosts.setToolRelay((root, target, request, verify) =>
     desktopOperations.runAsync(() => nativeTools.executeForCaller(root, target, request, verify)))
   const collaborationReady = startSessionCollaborationMcpBridge(
@@ -151,10 +162,11 @@ export function registerRemoteVSCodeBridge(requireWindow: (event: IpcMainInvokeE
     if (confirmation.response === 1) { await unchanged(root); await tunnels.stop() }
   })
   let closing: Promise<void> | undefined
-  return { agentHosts, gitSync, filesReady, chatLinks, nativeTools,
-    hasActiveWork: () => agentHosts.hasActiveWork || host.hasActiveWork || files.hasActiveWork || fileSource.hasActiveWork || collaboration.hasActiveWork,
+  return { agentHosts, gitSync, filesReady, chatLinks, nativeTools, groupSessions,
+    hasActiveWork: () => agentHosts.hasActiveWork || host.hasActiveWork || files.hasActiveWork || fileSource.hasActiveWork || collaboration.hasActiveWork || groupSessions.hasActiveWork,
     close: () => closing ??= (async () => {
     try { await (await collaborationReady)?.close() } catch { console.error('The local session collaboration MCP bridge could not close.') }
+    await groupSessions.close()
     await collaboration.close()
     try { await (await filesReady).close() } catch { console.error('Closing after file transfer MCP bridge failure.') }
     await files.close()

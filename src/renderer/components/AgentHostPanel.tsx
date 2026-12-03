@@ -5,6 +5,7 @@ import stripAnsi from 'strip-ansi'
 import type { PendingMessage, ResponsePart, TerminalState, Turn } from '@microsoft/agent-host-protocol'
 import { agentHostKey, MAX_QUEUED_CHAT_MESSAGES, MAX_SESSION_TITLE_LENGTH } from '../../shared/agentHost'
 import type { AgentHostBridge, AgentHostHistoryTransfer, AgentHostTarget, AgentHostView } from '../../shared/agentHost'
+import type { GroupSessionId } from '../../shared/groupSessions'
 import type { TaskRecord } from '../../shared/tasks'
 import type { WorkspaceSnapshot } from '../../shared/workspace'
 import { MAX_CHAT_TEXT_LENGTH } from '../../shared/chatAttachments'
@@ -838,6 +839,7 @@ const ChatTurnItem = memo(function ChatTurnItem({
   userProfile,
   linkedSessions,
   onSelectLinkedSession,
+  onSelectGroupSession,
   terminals,
   terminalStatus,
   owner,
@@ -854,6 +856,7 @@ const ChatTurnItem = memo(function ChatTurnItem({
   userProfile: UserProfileValue
   linkedSessions?: readonly LinkedSessionReference[]
   onSelectLinkedSession?(taskId: string, binding: SessionBinding): void
+  onSelectGroupSession?(taskId: string, groupId: GroupSessionId): void
 }) {
   const origin = useMemo(
     () => describeMessageOrigin(turn.message, currentTarget, aliases, linkedSessions),
@@ -868,10 +871,20 @@ const ChatTurnItem = memo(function ChatTurnItem({
   const images = useMemo(() => imagesFor(turn), [turn])
   const times = useMemo(() => formatTurnTimestamps(turn, isResponding), [turn, isResponding])
   return <div data-turn-id={turn.id}>
-    <article className={`message message-user${origin.isNonUserOrigin ? ' message-agent-origin' : ''}`} data-message-origin={origin.kind}>
+    <article className={`message message-user${origin.isNonUserOrigin ? ' message-agent-origin' : ''}${origin.groupEnvelope ? ' message-group-envelope' : ''}`} data-message-origin={origin.kind}>
       {origin.provenance && (
         <div className="message-origin-row">
-          {origin.provenance.jumpTarget && onSelectLinkedSession ? (
+          {origin.provenance.jumpGroup && onSelectGroupSession ? (
+            <button
+              type="button"
+              className="message-origin-link is-group-link"
+              onClick={() => onSelectGroupSession(origin.provenance!.jumpGroup!.taskId, origin.provenance!.jumpGroup!.groupId)}
+              title={`Open group session "${origin.provenance.jumpGroup.title}"`}
+            >
+              <Icon name="organization" />
+              <span>{origin.provenance.label}</span>
+            </button>
+          ) : origin.provenance.jumpTarget && onSelectLinkedSession ? (
             <button
               type="button"
               className="message-origin-link"
@@ -883,7 +896,7 @@ const ChatTurnItem = memo(function ChatTurnItem({
             </button>
           ) : (
             <span className="message-origin-label">
-              <Icon name="reply" />
+              <Icon name={origin.groupEnvelope ? 'organization' : 'reply'} />
               <span>{origin.provenance.label}</span>
             </span>
           )}
@@ -923,7 +936,30 @@ const ChatTurnItem = memo(function ChatTurnItem({
           </span>
         )}
       </header>
-      <div className="message-text">{turn.message.text}</div>
+      {origin.groupEnvelope ? (
+        <div className="group-envelope-body">
+          <div className="group-envelope-meta-bar">
+            <span className="group-envelope-tag">#{origin.groupEnvelope.seq}</span>
+            <span>From <strong>{origin.groupEnvelope.senderLabel}</strong></span>
+            <span aria-hidden="true">→</span>
+            <span className="group-mention-pill">@{origin.groupEnvelope.recipientHandle}</span>
+          </div>
+          <div className="message-text">{origin.groupEnvelope.currentMessageText}</div>
+          {(origin.groupEnvelope.unreadContextBlock || origin.groupEnvelope.participantsLine) && (
+            <details className="group-envelope-disclosure">
+              <summary>Single-track room context</summary>
+              {origin.groupEnvelope.participantsLine && (
+                <p className="group-envelope-roster">Participants: {origin.groupEnvelope.participantsLine}</p>
+              )}
+              {origin.groupEnvelope.unreadContextBlock && (
+                <pre className="group-envelope-context-pre">{origin.groupEnvelope.unreadContextBlock}</pre>
+              )}
+            </details>
+          )}
+        </div>
+      ) : (
+        <div className="message-text">{turn.message.text}</div>
+      )}
       <ChatImages images={images} />
     </article>
     {times.user && (
@@ -961,6 +997,7 @@ const ChatTurnItem = memo(function ChatTurnItem({
     || prev.userProfile !== next.userProfile
     || prev.linkedSessions !== next.linkedSessions
     || prev.onSelectLinkedSession !== next.onSelectLinkedSession
+    || prev.onSelectGroupSession !== next.onSelectGroupSession
     || prev.bridge !== next.bridge) {
     return false
   }
@@ -1059,6 +1096,7 @@ const ChatTranscript = memo(function ChatTranscript({
   userProfile,
   linkedSessions,
   onSelectLinkedSession,
+  onSelectGroupSession,
   canRemoveQueued = false,
   removingQueued,
   onRemoveQueued,
@@ -1073,6 +1111,7 @@ const ChatTranscript = memo(function ChatTranscript({
   userProfile: UserProfileValue
   linkedSessions?: readonly LinkedSessionReference[]
   onSelectLinkedSession?(taskId: string, binding: SessionBinding): void
+  onSelectGroupSession?(taskId: string, groupId: GroupSessionId): void
   canRemoveQueued?: boolean
   removingQueued?: Readonly<Record<string, boolean>>
   onRemoveQueued?(id: string): void
@@ -1099,6 +1138,7 @@ const ChatTranscript = memo(function ChatTranscript({
         userProfile={userProfile}
         linkedSessions={linkedSessions}
         onSelectLinkedSession={onSelectLinkedSession}
+        onSelectGroupSession={onSelectGroupSession}
         terminals={terminals}
         terminalStatus={terminalStatus}
         {...context}
@@ -1149,6 +1189,7 @@ type AgentHostPanelProps = {
   customTitle?: string
   linkedSessions?: readonly LinkedSessionReference[]
   onSelectLinkedSession?(taskId: string, binding: SessionBinding): void
+  onSelectGroupSession?(taskId: string, groupId: GroupSessionId): void
   onTitles?(sessions: readonly SessionTitleUpdate[]): void
   onRenameTitle?(nextName: string | null): void
   onDraftChange?(draft: string): void
@@ -1205,7 +1246,7 @@ function HeaderTitleInput({ value, onFinish }: { value: string; onFinish(next: s
   />
 }
 
-export const AgentHostPanel = memo(function AgentHostPanel({ task, workspace, target, connectionRevision = 0, active = true, visible = true, paneSlot, splitOrientation = 'horizontal', showTaskBadge = false, minimalHeader = false, closeLabel = 'Hide chat panel', hideClose = false, initialDraft, restoredDraft, headerTarget, sessionSwitcher, cachedTitle, customTitle, linkedSessions, onSelectLinkedSession, onTitles, onRenameTitle, onDraftChange, onActivatePane, onSplitRight, onSplitDown, onToggleSplitOrientation, onSwapSplit, onPopOut, onHeaderContextMenu, onDetach, onClose, onDevices, onSessions, onBusy, panelKey, beforeReconnect, prepareFirstMessage }: AgentHostPanelProps) {
+export const AgentHostPanel = memo(function AgentHostPanel({ task, workspace, target, connectionRevision = 0, active = true, visible = true, paneSlot, splitOrientation = 'horizontal', showTaskBadge = false, minimalHeader = false, closeLabel = 'Hide chat panel', hideClose = false, initialDraft, restoredDraft, headerTarget, sessionSwitcher, cachedTitle, customTitle, linkedSessions, onSelectLinkedSession, onSelectGroupSession, onTitles, onRenameTitle, onDraftChange, onActivatePane, onSplitRight, onSplitDown, onToggleSplitOrientation, onSwapSplit, onPopOut, onHeaderContextMenu, onDetach, onClose, onDevices, onSessions, onBusy, panelKey, beforeReconnect, prepareFirstMessage }: AgentHostPanelProps) {
   const bridge = window.agentHost
   const { sessionId, chatId } = target
   const { clientId, machineName } = target.owner
@@ -1731,6 +1772,7 @@ export const AgentHostPanel = memo(function AgentHostPanel({ task, workspace, ta
         userProfile={userProfile}
         linkedSessions={linkedSessions}
         onSelectLinkedSession={onSelectLinkedSession}
+        onSelectGroupSession={onSelectGroupSession}
         canRemoveQueued={canRemoveQueued}
         removingQueued={removingQueued}
         onRemoveQueued={hasRemoveQueued ? handleRemoveQueued : undefined}

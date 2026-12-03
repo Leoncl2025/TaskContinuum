@@ -6,7 +6,7 @@ import { logAgentHostDiagnostic } from './agentHostDiagnostics'
 import { canonicalPolicyRoot } from './linkedSessionPolicy'
 import { COLLABORATION_LIMITS, CollaborationError } from '../shared/sessionCollaboration'
 import type { AgentHostTarget } from '../shared/agentHost'
-import { invokeTaskContinuumTool, taskContinuumToolFailure, taskContinuumTools } from './taskContinuumTools'
+import { getAvailableTaskContinuumTools, invokeTaskContinuumTool, taskContinuumToolFailure } from './taskContinuumTools'
 import type { TaskContinuumToolServices } from './taskContinuumTools'
 import { toolRelayRequestSchema } from './taskContinuumToolRelay'
 import type { ToolRelayRequest, ToolRelayResult } from './taskContinuumToolRelay'
@@ -36,7 +36,7 @@ export interface NativeToolChannel {
   complete(request: ToolExecution, result: ToolCallResult): void
 }
 
-type WorkspaceTools = (root: string, source: AgentHostTarget, beforeAccept: () => Promise<void>) => TaskContinuumToolServices
+type WorkspaceTools = (root: string, source: AgentHostTarget, beforeAccept: () => Promise<void>, turnId?: string) => TaskContinuumToolServices
 type View = { root: string; connection: AgentHostConnection; authorize: (root: string) => Promise<void> }
 type RemoteView = { root?: never; connection: AgentHostConnection; authorize: () => Promise<void> }
 type Registration = {
@@ -46,7 +46,6 @@ type Registration = {
   pending: Map<string, ToolExecution>
 }
 
-const definitions = taskContinuumTools.map(({ definition }) => definition)
 const accessDenied = () => new CollaborationError('ACCESS_DENIED', '')
 
 function isOwnedToolExecution(request: unknown, clientId: string): request is ToolExecution {
@@ -65,9 +64,14 @@ function decodeArguments(input: unknown): unknown {
 
 export class TaskContinuumAgentHostTools {
   private readonly sessions = new Map<string, NativeSessionTools>()
+  private readonly definitions: ToolDefinition[]
+  private readonly includeGroupTools: boolean
   private running = 0
 
-  constructor(private readonly tools: WorkspaceTools) {}
+  constructor(private readonly tools: WorkspaceTools, options: { includeGroupTools?: boolean } = {}) {
+    this.includeGroupTools = Boolean(options.includeGroupTools)
+    this.definitions = getAvailableTaskContinuumTools(this.includeGroupTools).map(({ definition }) => definition)
+  }
 
   private acquireExecution = (): (() => void) | undefined => {
     if (this.running >= COLLABORATION_LIMITS.maxConcurrentOperations) return undefined
@@ -88,7 +92,7 @@ export class TaskContinuumAgentHostTools {
     const id = view.connection.target.sessionId
     let session = this.sessions.get(id)
     if (!session) {
-      session = new NativeSessionTools(this.tools, this.acquireExecution)
+      session = new NativeSessionTools(this.tools, this.acquireExecution, this.definitions, this.includeGroupTools)
       this.sessions.set(id, session)
     }
     const detach = session.attach(view)
@@ -101,7 +105,10 @@ export class TaskContinuumAgentHostTools {
 
   async executeForCaller(root: string, source: AgentHostTarget, request: ToolRelayRequest, verify: () => Promise<void>): Promise<ToolRelayResult> {
     await verify()
-    const result = await invokeTaskContinuumTool(this.tools(root, source, verify), request.toolName, request.arguments)
+    const services = this.includeGroupTools
+      ? this.tools(root, source, verify, request.turnId)
+      : this.tools(root, source, verify)
+    const result = await invokeTaskContinuumTool(services, request.toolName, request.arguments)
     await verify()
     return result
   }
@@ -115,7 +122,12 @@ class NativeSessionTools {
   private timer?: ReturnType<typeof setInterval>
   private readonly rejectedClients = new WeakMap<AgentHostConnection, string>()
 
-  constructor(private readonly tools: WorkspaceTools, private readonly acquireExecution: () => (() => void) | undefined) {}
+  constructor(
+    private readonly tools: WorkspaceTools,
+    private readonly acquireExecution: () => (() => void) | undefined,
+    private readonly definitions: ToolDefinition[],
+    private readonly includeGroupTools: boolean,
+  ) {}
 
   get empty(): boolean { return this.views.size === 0 }
   get publishing(): Promise<void> | undefined { return this.refreshing }
@@ -145,7 +157,7 @@ class NativeSessionTools {
         this.rejectedClients.set(connection, registration.channel.clientId)
         this.registration = undefined
         logAgentHostDiagnostic('connection.tools', { target: connection.target, status: 'error', step: 'dispatch' })
-      } else logAgentHostDiagnostic('connection.tools', { target: connection.target, status: 'ok', step: 'dispatch', count: definitions.length })
+      } else logAgentHostDiagnostic('connection.tools', { target: connection.target, status: 'ok', step: 'dispatch', count: this.definitions.length })
     } else if (action.type === 'session/activeClientRemoved' && action.clientId === registration.channel.clientId && rejectionReason === undefined) {
       this.rejectedClients.set(connection, registration.channel.clientId)
       this.registration = undefined
@@ -190,7 +202,7 @@ class NativeSessionTools {
     if (selected?.channel.clientId === this.registration?.channel.clientId) return
     this.unregister()
     if (selected) {
-      const clientSeq = selected.channel.publish(definitions)
+      const clientSeq = selected.channel.publish(this.definitions)
       this.registration = { ...selected, clientSeq, pending: new Map() }
     }
   }
@@ -268,7 +280,10 @@ class NativeSessionTools {
             && !roots.has(rootKey(entry.root)))) throw accessDenied()
       }
       await verify()
-      const result = await invokeTaskContinuumTool(this.tools(root, view.connection.target, verify), value.toolCall.toolName, args)
+      const services = this.includeGroupTools
+        ? this.tools(root, view.connection.target, verify, value.turnId)
+        : this.tools(root, view.connection.target, verify)
+      const result = await invokeTaskContinuumTool(services, value.toolCall.toolName, args)
       await verify()
       this.finish(registration, key, value, result)
     })().catch((error: unknown) => this.finish(registration, key, value, taskContinuumToolFailure(error))).finally(release)
