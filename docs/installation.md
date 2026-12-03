@@ -55,6 +55,8 @@ Replace `ALIAS` with your EMU work alias.
 
 Click **Get push commands**, then run the generated commands in PowerShell.
 
+> **Note:** Replace `ALIAS_microsoft` and `Q:\src\task-tc` with your own GitHub EMU account and local repository path.
+
 ```powershell
 git -C 'Q:\src\task-tc' remote add -- origin 'https://github.com/ALIAS_microsoft/task-tc'
 if ($LASTEXITCODE -eq 0) { git -C 'Q:\src\task-tc' push --no-follow-tags --recurse-submodules=no -u -- origin 'refs/heads/main:refs/heads/main' }
