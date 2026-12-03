@@ -1,9 +1,15 @@
 # Task Continuum Installation Guide
 
+Task Continuum connects your **local machine** to **VS Code Copilot** sessions running on your **Dev Box**, using a private **GitHub EMU** repository to sync task files and public SSH connection configuration.
+
+> **Where to run each step:** Complete **Steps 1–6** on your **Dev Box**, then complete **Step 7** on your **local machine**.
+
 ## Prerequisites
 
 - **Microsoft Dev Tunnel CLI** — used to establish SSH connections between your devices. Install via PowerShell (`winget install Microsoft.devtunnel`) or follow [Microsoft's installation guide](https://learn.microsoft.com/en-us/azure/developer/dev-tunnels/get-started).
 - **GitHub EMU account (`ALIAS_microsoft`)** — used to host your private repository for personal task configuration and public SSH connection configuration (do not use a personal GitHub account).
+- **Git** — installed and authenticated to push/pull your GitHub EMU repository on both machines.
+- **VS Code with GitHub Copilot** — installed and signed in on your Dev Box.
 
 ## Install Task Continuum
 
@@ -87,7 +93,9 @@ winget install Microsoft.devtunnel
 
 ![Install Dev Tunnel CLI](images/installation/install-dev-tunnel-cli.png)
 
-After installation, click **Refresh Dev Tunnel Status** (the refresh icon), then **Sign in with Microsoft**.
+After installation, click **Refresh Dev Tunnel Status** (the refresh icon), then **Sign in with Microsoft** using your Microsoft work account.
+
+> **Note:** If **Refresh Dev Tunnel Status** still does not detect `devtunnel` after installing via `winget`, restart Task Continuum so it picks up the updated `PATH`. If sign-in gets stuck, see [Windows Sign-in Recovery](remote-vscode.md#windows-sign-in-recovery).
 
 ![Sign in with Microsoft](images/installation/sign-in-microsoft.png)
 
@@ -129,14 +137,24 @@ With automatic links enabled for the same workspace, remote machines can see the
 
 ## 7. Connect your local machine to the Dev Box
 
-Clone the same task repo to `Q:\src\task-tc` if needed. For an existing checkout, pull the latest changes:
+On your **local machine**, clone the same task repository (replace `ALIAS_microsoft` and adjust the local path if your machine does not have a `Q:` drive—any local folder works):
+
+```powershell
+git clone 'https://github.com/ALIAS_microsoft/task-tc' 'Q:\src\task-tc'
+```
+
+If you already cloned it, pull the latest changes instead:
 
 ```powershell
 git -C 'Q:\src\task-tc' pull
 ```
 
-Open Task Continuum, click the folder icon, and select `Q:\src\task-tc`.
+Open Task Continuum, click the folder icon, and select your local `task-tc` folder.
 
 ![Open the task repo on your local machine](images/installation/open-local-repository.png)
 
-Follow [5. Set up connections](#5-set-up-connections) on this machine using the same Microsoft work account as the Dev Box. Wait for the devices to connect.
+Follow [5. Set up connections](#5-set-up-connections) on this machine using the **same Microsoft work account** as the Dev Box, and make sure **Enable automatic links** is turned on here as well. Wait for the devices to connect.
+
+### Verify the connection
+
+Select your task (e.g. `Test Task`) in Task Continuum on your local machine and open **Agent Host sessions**—the linked session from your Dev Box should appear and be ready to open. If the devices do not connect or sign-in stalls, see [Managed Dev Tunnel + SSH](remote-vscode.md#managed-dev-tunnel--ssh) and [Windows Sign-in Recovery](remote-vscode.md#windows-sign-in-recovery).
