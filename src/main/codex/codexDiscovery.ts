@@ -1,7 +1,11 @@
+import { execFile } from 'node:child_process'
 import { constants } from 'node:fs'
 import { access, lstat, readdir, realpath } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { delimiter, dirname, isAbsolute, join, resolve } from 'node:path'
+import { promisify } from 'node:util'
+
+const execFileAsync = promisify(execFile)
 
 export interface CodexLaunchTarget {
   readonly kind: 'socket' | 'stdio'
@@ -15,6 +19,7 @@ export interface CodexDiscoveryOptions {
   readonly env?: NodeJS.ProcessEnv
   readonly platform?: NodeJS.Platform
   readonly arch?: string
+  readonly lookupWindowsPackageRoots?: () => Promise<readonly string[]>
 }
 
 function codexPackageSuffix(platform: NodeJS.Platform, arch: string): string | undefined {
@@ -66,25 +71,24 @@ async function isUsableFile(filePath: string, platform: NodeJS.Platform): Promis
 
 async function isUsableSocketEndpoint(socketPath: string, platform: NodeJS.Platform): Promise<boolean> {
   if (!isAbsolute(socketPath)) return false
-  if (platform === 'win32' && socketPath.startsWith('\\\\.\\pipe\\')) {
-    return true
+  if (platform === 'win32') {
+    // Node's net.connect on Windows only supports Named Pipes (\\.\pipe\...), not WinSock AF_UNIX .sock reparse points.
+    return socketPath.startsWith('\\\\.\\pipe\\')
   }
   try {
     const parent = dirname(socketPath)
     const parentInfo = await lstat(parent)
     if (!parentInfo.isDirectory() || parentInfo.isSymbolicLink()) return false
-    if (platform !== 'win32') {
-      const uid = process.getuid?.()
-      if (uid !== undefined && parentInfo.uid !== 0 && parentInfo.uid !== uid) return false
-      if ((parentInfo.mode & 0o022) !== 0 && (parentInfo.mode & 0o1000) === 0) return false
-    }
+    const uid = process.getuid?.()
+    if (uid !== undefined && parentInfo.uid !== 0 && parentInfo.uid !== uid) return false
+    if ((parentInfo.mode & 0o022) !== 0 && (parentInfo.mode & 0o1000) === 0) return false
     const info = await lstat(socketPath)
     if (info.isSymbolicLink()) {
       const resolved = await realpath(socketPath)
       const resolvedInfo = await lstat(resolved)
-      return resolvedInfo.isSocket() || (platform === 'win32' && resolvedInfo.isFile())
+      return resolvedInfo.isSocket()
     }
-    return info.isSocket() || (platform === 'win32' && info.isFile())
+    return info.isSocket()
   } catch {
     return false
   }
@@ -157,13 +161,72 @@ async function findExecutableOnPath(
   return undefined
 }
 
+const WINDOWS_APPMODEL_PACKAGES_KEY = 'HKCU\\Software\\Classes\\Local Settings\\Software\\Microsoft\\Windows\\CurrentVersion\\AppModel\\Repository\\Packages'
+const WINDOWS_MSIX_CACHE_TTL_MS = 30_000
+let windowsMsixRootsCache: { expiresAt: number; roots: readonly string[] } | undefined
+
+async function defaultLookupWindowsCodexPackageRoots(): Promise<readonly string[]> {
+  if (windowsMsixRootsCache && windowsMsixRootsCache.expiresAt > Date.now()) {
+    return windowsMsixRootsCache.roots
+  }
+  const roots: string[] = []
+  try {
+    // Query per-user MSIX package registry keys (works without elevation and takes ~30ms).
+    const { stdout } = await execFileAsync(
+      'reg.exe',
+      ['query', WINDOWS_APPMODEL_PACKAGES_KEY, '/f', 'OpenAI.Codex', '/k'],
+      { timeout: 1500, windowsHide: true },
+    )
+    const keys = stdout
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter((line) => line.startsWith('HKEY_'))
+      .sort()
+      .reverse()
+    for (const key of keys.slice(0, 8)) {
+      try {
+        const { stdout: valOut } = await execFileAsync(
+          'reg.exe',
+          ['query', key, '/v', 'PackageRootFolder'],
+          { timeout: 1500, windowsHide: true },
+        )
+        const match = valOut.match(/PackageRootFolder\s+REG_SZ\s+(.+)/i)
+        const folder = match?.[1]?.trim()
+        if (folder) roots.push(folder)
+      } catch {
+        continue
+      }
+    }
+  } catch {
+    // Package not installed via Microsoft Store / MSIX, or reg.exe unavailable.
+  }
+  windowsMsixRootsCache = { expiresAt: Date.now() + WINDOWS_MSIX_CACHE_TTL_MS, roots }
+  return roots
+}
+
 async function findFallbackInstalledBinary(
   env: NodeJS.ProcessEnv,
   platform: NodeJS.Platform,
   arch: string,
+  codexHome: string,
+  lookupWindowsPackageRoots?: () => Promise<readonly string[]>,
 ): Promise<string | undefined> {
   const home = homedir()
   const binaryName = platform === 'win32' ? 'codex.exe' : 'codex'
+
+  // Managed daemon & standalone Codex installs under CODEX_HOME/packages/*
+  const managedCandidates = [
+    join(codexHome, 'packages', 'app-server-daemon', 'current', 'bin', binaryName),
+    join(codexHome, 'packages', 'app-server-daemon', 'current', binaryName),
+    join(codexHome, 'packages', 'standalone', 'current', 'bin', binaryName),
+    join(codexHome, 'packages', 'standalone', 'current', binaryName),
+    join(codexHome, 'app-server-daemon', 'bin', binaryName),
+  ]
+  for (const candidate of managedCandidates) {
+    if (await isUsableFile(candidate, platform)) {
+      return upgradeShimToNativeBinary(candidate, platform, arch)
+    }
+  }
 
   const npmScopes: string[] = []
   if (platform === 'win32') {
@@ -193,21 +256,35 @@ async function findFallbackInstalledBinary(
       join(home, '.cargo', 'bin', 'codex'),
     )
   } else if (platform === 'win32') {
+    const packageRoots = await (lookupWindowsPackageRoots ?? defaultLookupWindowsCodexPackageRoots)().catch(() => [] as readonly string[])
+    for (const root of packageRoots) {
+      directCandidates.push(
+        join(root, 'app', 'resources', 'codex.exe'),
+        join(root, 'app', 'resources', 'bin', 'codex.exe'),
+        join(root, 'resources', 'codex.exe'),
+        join(root, 'codex.exe'),
+      )
+    }
     if (env.LOCALAPPDATA) {
       directCandidates.push(
+        join(env.LOCALAPPDATA, 'Microsoft', 'WindowsApps', 'codex.exe'),
         join(env.LOCALAPPDATA, 'Programs', 'Codex', 'resources', 'codex.exe'),
         join(env.LOCALAPPDATA, 'Programs', 'Codex', 'resources', 'bin', 'codex.exe'),
         join(env.LOCALAPPDATA, 'Codex', 'codex.exe'),
       )
     }
+    if (env.ProgramFiles) {
+      directCandidates.push(
+        join(env.ProgramFiles, 'Codex', 'resources', 'codex.exe'),
+        join(env.ProgramFiles, 'Codex', 'resources', 'bin', 'codex.exe'),
+      )
+    }
     directCandidates.push(
-      join(home, '.codex', 'app-server-daemon', 'bin', 'codex.exe'),
       join(home, '.cargo', 'bin', 'codex.exe'),
       join(home, 'scoop', 'shims', 'codex.exe'),
     )
   } else {
     directCandidates.push(
-      join(home, '.codex', 'app-server-daemon', 'bin', 'codex'),
       join(home, '.local', 'bin', 'codex'),
       join(home, '.cargo', 'bin', 'codex'),
       '/usr/local/bin/codex',
@@ -288,7 +365,7 @@ export async function discoverCodexLaunchTargets(options: CodexDiscoveryOptions 
     return candidates
   }
 
-  const fallback = await findFallbackInstalledBinary(env, platform, arch)
+  const fallback = await findFallbackInstalledBinary(env, platform, arch, codexHome, options.lookupWindowsPackageRoots)
   if (fallback) {
     candidates.push({ kind: 'stdio', codexHome, executablePath: fallback })
   }

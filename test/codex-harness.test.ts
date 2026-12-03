@@ -1005,7 +1005,7 @@ describe('Path B native Codex app-server harness', () => {
       }),
     ).rejects.toThrow()
 
-    // E. Slow Codex availability/discovery never stalls registry.list() past the 3.5s budget!
+    // E. Slow Codex availability/discovery never stalls registry.list() past its isolated timeout budget!
     const hungHost = new CodexAhpHost({
       stateDirectory: join(root, 'hung-profile'),
       discovery: {
@@ -1013,13 +1013,56 @@ describe('Path B native Codex app-server harness', () => {
       },
       createAppServerClient: () => new Promise(() => {}),
     })
-    const hungRegistry = new AgentHostRegistry(join(root, 'hung-profile'), [], async () => owner, hungHost)
+    const hungRegistry = new AgentHostRegistry(join(root, 'hung-profile'), [], async () => owner, hungHost, 1500)
     cleanups.push(async () => { await hungRegistry.close() })
     const t0 = performance.now()
     const hungListed = await hungRegistry.list()
     const elapsed = performance.now() - t0
-    expect(elapsed).toBeLessThan(3400)
+    expect(elapsed).toBeLessThan(2800)
     expect(hungListed.warnings.length).toBeGreaterThan(0)
+
+    // E2. Windows Store MSIX OpenAI.Codex package + managed CODEX_HOME/packages discovery + warning when sessions exist without binary!
+    const { discoverCodexLaunchTargets } = await import('../src/main/codex/codexDiscovery')
+    const msixRoot = join(root, 'WindowsApps', 'OpenAI.Codex_26.901.2854.0_x64__2p2nqsd0c76g0')
+    await mkdir(join(msixRoot, 'app', 'resources'), { recursive: true })
+    const msixCodexExe = join(msixRoot, 'app', 'resources', 'codex.exe')
+    await writeFile(msixCodexExe, 'stub')
+    const msixTargets = await discoverCodexLaunchTargets({
+      platform: 'win32',
+      arch: 'x64',
+      env: { CODEX_HOME: join(root, 'empty-codex-home'), PATH: '' },
+      lookupWindowsPackageRoots: async () => [msixRoot],
+    })
+    expect(msixTargets).toEqual([{ kind: 'stdio', codexHome: join(root, 'empty-codex-home'), executablePath: msixCodexExe }])
+
+    const managedHome = join(root, 'managed-codex-home')
+    const managedBin = join(managedHome, 'packages', 'app-server-daemon', 'current', 'bin', 'codex.exe')
+    await mkdir(join(managedHome, 'packages', 'app-server-daemon', 'current', 'bin'), { recursive: true })
+    await writeFile(managedBin, 'stub')
+    const managedTargets = await discoverCodexLaunchTargets({
+      platform: 'win32',
+      arch: 'x64',
+      env: { CODEX_HOME: managedHome, PATH: '' },
+      lookupWindowsPackageRoots: async () => [],
+    })
+    expect(managedTargets).toEqual([{ kind: 'stdio', codexHome: managedHome, executablePath: managedBin }])
+
+    const orphanCodexHome = join(root, 'orphan-codex-home')
+    await mkdir(join(orphanCodexHome, 'sessions', '2026'), { recursive: true })
+    const orphanHost = new CodexAhpHost({
+      stateDirectory: join(root, 'orphan-profile'),
+      discovery: {
+        platform: 'win32',
+        arch: 'x64',
+        env: { CODEX_HOME: orphanCodexHome, PATH: '' },
+        lookupWindowsPackageRoots: async () => [],
+      },
+    })
+    const orphanRegistry = new AgentHostRegistry(join(root, 'orphan-profile'), [], async () => owner, orphanHost)
+    cleanups.push(async () => { await orphanRegistry.close() })
+    const orphanListed = await orphanRegistry.list()
+    expect(orphanListed.sessions).toEqual([])
+    expect(orphanListed.warnings).toContainEqual(expect.stringContaining('could not locate the codex executable'))
 
     // F. Backward compatibility: VSCodeDeviceHost filters out Codex sessions/hosts & strips provider fields when X-TaskContinuum-Agent-Providers header is omitted by an older client, and old gateways without taskcontinuumInteractiveActions fail fast on interactive actions!
     const { VSCodeDeviceHost } = await import('../src/main/vscodeDeviceHost')

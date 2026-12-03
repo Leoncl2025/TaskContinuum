@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { mkdir, realpath, rm, writeFile } from 'node:fs/promises'
+import { mkdir, readdir, realpath, rm, writeFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import {
@@ -62,7 +62,7 @@ import { canonicalPolicyRoot } from '../linkedSessionPolicy'
 import { abortable } from '../shared/abortable'
 import { CodexAppServerClient, CodexAppServerError, CodexRequestExternallyResolvedError } from './codexAppServerClient'
 import type { CodexNotificationMessage, CodexRequestId, CodexServerRequestMessage } from './codexAppServerClient'
-import { discoverCodexLaunchTargets } from './codexDiscovery'
+import { discoverCodexLaunchTargets, resolveCodexHome } from './codexDiscovery'
 import type { CodexDiscoveryOptions, CodexLaunchTarget } from './codexDiscovery'
 import { CodexSessionStore, codexCollaborationModeSchema, codexPermissionsPresetSchema } from './codexSessionStore'
 import type { CodexCollaborationMode, CodexPermissionsPreset } from './codexSessionStore'
@@ -434,6 +434,12 @@ export class CodexAhpHost {
       }
     }
     return { available: true, target: targets[0] }
+  }
+
+  async hasLocalSessionFiles(): Promise<boolean> {
+    const codexHome = resolveCodexHome(this.discoveryOptions.env)
+    const entries = await readdir(join(codexHome, 'sessions')).catch(() => [] as string[])
+    return entries.length > 0
   }
 
   connectClient(): AhpTransport {

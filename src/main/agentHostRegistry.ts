@@ -186,6 +186,7 @@ export class AgentHostRegistry {
     private readonly discovery: string[],
     private readonly owner: () => Promise<SessionOwner>,
     private readonly codexHost?: CodexAhpHost,
+    private readonly codexListTimeoutMs = 6000,
   ) {}
 
   get hasActiveWork(): boolean {
@@ -555,17 +556,25 @@ export class AgentHostRegistry {
 
   private async listCodexSessions(owner: SessionOwner): Promise<{ sessions: AgentHostSession[]; warnings: string[] }> {
     if (!this.codexHost) return { sessions: [], warnings: [] }
-    const deadline = AbortSignal.timeout(2500)
+    const deadline = AbortSignal.timeout(this.codexListTimeoutMs)
     const check = await abortable(this.codexHost.checkAvailability(), deadline).catch(() => undefined)
     if (!check) {
       return { sessions: [], warnings: ['Local Codex app-server sessions timed out while checking availability.'] }
     }
-    if (!check.available) return { sessions: [], warnings: [] }
+    if (!check.available) {
+      const hasLocalSessions = await this.codexHost.hasLocalSessionFiles().catch(() => false)
+      return {
+        sessions: [],
+        warnings: hasLocalSessions
+          ? ['Found local Codex sessions in ~/.codex, but could not locate the codex executable. Install @openai/codex or set TASKCONTINUUM_CODEX_PATH.']
+          : [],
+      }
+    }
     const sessions: AgentHostSession[] = []
     const warnings: string[] = []
     let client: AhpClient | undefined
     try {
-      client = new AhpClient(this.codexHost.connectClient(), { requestTimeoutMs: 2500 })
+      client = new AhpClient(this.codexHost.connectClient(), { requestTimeoutMs: this.codexListTimeoutMs })
       client.connect()
       const activeClient = client
       await abortable((async () => {
