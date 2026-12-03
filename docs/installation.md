@@ -10,7 +10,7 @@ Task Continuum connects your **local machine** to **VS Code Copilot** sessions r
 
 ## Prerequisites
 
-- **Microsoft Dev Tunnel CLI** — used to establish SSH connections between your devices. Install via PowerShell (`winget install Microsoft.devtunnel`) or follow [Microsoft's installation guide](https://learn.microsoft.com/en-us/azure/developer/dev-tunnels/get-started).
+- **Microsoft Dev Tunnel CLI** — **must be installed on both your Dev Box and your local machine** to establish SSH connections between devices. Install it via PowerShell (`winget install Microsoft.devtunnel`) or [Microsoft's installation guide](https://learn.microsoft.com/en-us/azure/developer/dev-tunnels/get-started) **before launching Task Continuum** (installing it while Task Continuum is already open will keep showing **Install Dev Tunnel CLI** until you restart Task Continuum).
 - **GitHub EMU account (`ALIAS_microsoft`)** — used to host your private repository for personal task configuration and public SSH connection configuration (do not use a personal GitHub account).
 - **Git** — installed and authenticated to push/pull your GitHub EMU repository on both machines.
 - **VS Code with GitHub Copilot** — installed and signed in on your Dev Box.
@@ -103,9 +103,9 @@ winget install Microsoft.devtunnel
 
 ![Install Dev Tunnel CLI](images/installation/install-dev-tunnel-cli.png)
 
-After installation, click **Refresh Dev Tunnel Status** (the refresh icon), then **Sign in with Microsoft** using your Microsoft work account.
+After installation, **restart Task Continuum** if it was already open—otherwise it will keep showing **Install Dev Tunnel CLI**. Then click **Refresh Dev Tunnel Status** (the refresh icon) and **Sign in with Microsoft** using your Microsoft work account.
 
-> **Note:** If **Refresh Dev Tunnel Status** still does not detect `devtunnel` after installing via `winget`, restart Task Continuum so it picks up the updated `PATH`. If sign-in gets stuck, see [Windows Sign-in Recovery](remote-vscode.md#windows-sign-in-recovery).
+> **Note:** If sign-in gets stuck, see [Windows Sign-in Recovery](remote-vscode.md#windows-sign-in-recovery).
 
 ![Sign in with Microsoft](images/installation/sign-in-microsoft.png)
 

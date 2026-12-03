@@ -10,7 +10,7 @@ Task Continuum 可以将你的**本机**连接到运行在 **Dev Box** 上的 **
 
 ## 前置准备
 
-- **Microsoft Dev Tunnel CLI** — 用于在设备之间建立 SSH 连接。可通过 PowerShell 安装（`winget install Microsoft.devtunnel`），或参考 [Microsoft Dev Tunnel 安装指南](https://learn.microsoft.com/en-us/azure/developer/dev-tunnels/get-started)。
+- **Microsoft Dev Tunnel CLI** — **Dev Box 和本机都必须安装**，用于在设备之间建立 SSH 连接。建议在**启动 Task Continuum 之前**通过 PowerShell 安装（`winget install Microsoft.devtunnel`），或参考 [Microsoft Dev Tunnel 安装指南](https://learn.microsoft.com/en-us/azure/developer/dev-tunnels/get-started)（若在打开 Task Continuum 后才安装，界面会一直提示 **Install Dev Tunnel CLI**，需要重启 Task Continuum）。
 - **GitHub EMU 账号（`ALIAS_microsoft`）** — 用于托管存放个人任务配置和公共 SSH 连接配置的私有仓库（请勿使用个人 GitHub 账号）。
 - **Git** — 两台机器上均需安装并配置好可推拉该 GitHub EMU 仓库的凭据。
 - **VS Code 及 GitHub Copilot** — 在 Dev Box 上安装并完成登录。
@@ -103,9 +103,9 @@ winget install Microsoft.devtunnel
 
 ![Install Dev Tunnel CLI](images/installation/install-dev-tunnel-cli.png)
 
-安装完成后，点击 **Refresh Dev Tunnel Status**（刷新图标），然后点击 **Sign in with Microsoft** 并使用你的 Microsoft 工作账号登录。
+安装完成后，如果是在打开 Task Continuum 后才安装的 Dev Tunnel，**必须先重启 Task Continuum**（否则会一直提示 **Install Dev Tunnel CLI**），然后点击 **Refresh Dev Tunnel Status**（刷新图标）并点击 **Sign in with Microsoft** 使用 Microsoft 工作账号登录。
 
-> **提示：** 如果通过 `winget` 安装后点击 **Refresh Dev Tunnel Status** 仍未检测到 `devtunnel`，请重启 Task Continuum 以加载更新后的 `PATH`。如果登录卡住，请参考 [Windows Sign-in Recovery](remote-vscode.md#windows-sign-in-recovery)。
+> **提示：** 如果登录卡住，请参考 [Windows Sign-in Recovery](remote-vscode.md#windows-sign-in-recovery)。
 
 ![Sign in with Microsoft](images/installation/sign-in-microsoft.png)
 
