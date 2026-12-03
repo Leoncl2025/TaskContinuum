@@ -74,6 +74,7 @@ export function registerRemoteVSCodeBridge(requireWindow: (event: IpcMainInvokeE
   const nativeTools = new TaskContinuumAgentHostTools((root, target, beforeAccept) => ({
     collaboration: collaboration.forWorkspace(root, { target, beforeAccept }),
   }))
+  collaboration.setNativeTools(nativeTools)
   agentHosts.setToolRelay((root, target, request, verify) =>
     desktopOperations.runAsync(() => nativeTools.executeForCaller(root, target, request, verify)))
   const collaborationReady = startSessionCollaborationMcpBridge(

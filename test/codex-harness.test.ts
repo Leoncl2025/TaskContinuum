@@ -1552,4 +1552,146 @@ describe('Path B native Codex app-server harness', () => {
     await v1Conn.cancel(v1Turn, async () => {})
     await expect.poll(() => v1Conn.view.chat?.activeTurn, { timeout: 5_000 }).toBeUndefined()
   }, 45_000)
+
+  it('supports bidirectional collaboration between GHC (copilotcli) and Codex (codex) sessions even without an open UI panel', async () => {
+    const { SessionCollaborationService } = await import('../src/main/sessionCollaborationService')
+    const { startAgentHostFixture } = await import('./agent-host-fixture')
+    const { canonicalPolicyRoot } = await import('../src/main/linkedSessionPolicy')
+
+    const root = await mkdtemp(join(tmpdir(), 'tc-ghc-codex-collab-'))
+    const codexHome = join(root, 'codex-home')
+    const controlDir = join(codexHome, 'app-server-control')
+    const workspace = join(root, 'workspace')
+    const profile = join(root, 'profile')
+    const vsDiscovery = join(root, 'vscode-discovery')
+    await Promise.all([
+      mkdir(controlDir, { recursive: true, mode: 0o700 }),
+      mkdir(workspace, { recursive: true }),
+      mkdir(profile, { recursive: true }),
+      mkdir(vsDiscovery, { recursive: true }),
+    ])
+
+    const pipeOrSock = process.platform === 'win32'
+      ? `\\\\.\\pipe\\tc-collab-codex-${randomUUID()}`
+      : join(controlDir, 'app-server-control.sock')
+    const daemon = await startMockCodexDaemon(pipeOrSock)
+    const ghcFixture = await startAgentHostFixture(undefined, '1.0.0')
+    cleanups.push(async () => {
+      await ghcFixture.close()
+      await daemon.close()
+      await rm(root, { recursive: true, force: true })
+    })
+    const { writeFile } = await import('node:fs/promises')
+    await writeFile(join(vsDiscovery, 'ghc.json'), JSON.stringify(ghcFixture.endpoint))
+
+    const owner = { clientId: randomUUID(), machineName: 'Collab-Workstation', username: 'leon' }
+    const codexHost = new CodexAhpHost({
+      stateDirectory: profile,
+      discovery: { env: { ...process.env, CODEX_HOME: codexHome, TASKCONTINUUM_CODEX_SOCKET: pipeOrSock } },
+    })
+    const registry = new AgentHostRegistry(profile, [vsDiscovery], async () => ({ clientId: owner.clientId, machineName: owner.machineName }), codexHost)
+    const devicesStub = {
+      list: async () => [],
+      agentHostSessions: vi.fn(async () => ({ sessions: [], warnings: [] })),
+      agentHostTransport: vi.fn(),
+    } as unknown as VSCodeDeviceClient
+    const manager = new AgentHostManager(profile, registry, devicesStub, async () => ({ clientId: owner.clientId, machineName: owner.machineName }))
+    await manager.allow(workspace)
+    cleanups.push(async () => { await manager.close(); await registry.close() })
+
+    // Create a new Codex session via TC (without opening an AgentHostPanel watch!)
+    const createReq = { operationId: randomUUID(), hostId: CODEX_LOCAL_HOST_ID, provider: 'codex' as const }
+    await manager.localCreations.create(workspace, createReq, async () => {})
+    await expect.poll(async () => (await manager.localCreations.status(workspace, createReq.operationId, async () => {})).state, { timeout: 5_000 }).toBe('ready')
+    const createdOp = await manager.localCreations.status(workspace, createReq.operationId, async () => {})
+
+    const codexTarget = {
+      sessionId: createdOp.session!.sessionId,
+      chatId: createdOp.session!.chatId,
+      owner: { clientId: owner.clientId, machineName: owner.machineName },
+    }
+    const ghcTarget = {
+      sessionId: ghcFixture.sessionId,
+      chatId: ghcFixture.chatId,
+      owner: { clientId: owner.clientId, machineName: owner.machineName },
+    }
+    const canonicalWs = await canonicalPolicyRoot(workspace)
+
+    const collab = new SessionCollaborationService({
+      directory: profile,
+      identity: async () => owner,
+      devices: { list: async () => [] },
+      agentHosts: {
+        hasConsent: async () => true,
+        authorize: async () => {},
+        connection: (_r, target) => registry.connection(target),
+        local: registry,
+      },
+      readWorkspace: async () => ({ tasks: [{ id: 'T-0072', title: 'GHC <-> Codex Collaboration' }] }),
+      readLinks: async (r) => ({
+        document: {
+          schemaVersion: '2.1' as const,
+          bindings: r === canonicalWs ? {
+            'T-0072': [
+              { ...ghcTarget, provider: 'agent-host' as const },
+              { ...codexTarget, provider: 'agent-host' as const },
+            ],
+          } : ({} as Record<string, Array<typeof ghcTarget & { provider: 'agent-host' }>>),
+        },
+        revision: 'rev-collab-1',
+        localOwner: { clientId: owner.clientId, machineName: owner.machineName },
+      }),
+    })
+    const nativeTools = new TaskContinuumAgentHostTools((r, target, beforeAccept) => ({
+      collaboration: collab.forWorkspace(r, { target, beforeAccept }),
+    }))
+    collab.setNativeTools(nativeTools)
+    cleanups.push(async () => { await collab.close() })
+
+    // 1. GHC -> Codex: GHC lists sessions on T-0072, sees Codex session, and sends a collaboration message!
+    const ghcApi = collab.forWorkspace(workspace, { target: ghcTarget, beforeAccept: async () => {} })
+    const listed = await ghcApi.listSessions({ taskId: 'T-0072' })
+    expect(listed.sessions.map((s) => s.sessionId).sort()).toEqual([ghcTarget.sessionId, codexTarget.sessionId].sort())
+    const codexEntry = listed.sessions.find((s) => s.sessionId === codexTarget.sessionId)!
+    const ghcEntry = listed.sessions.find((s) => s.sessionId === ghcTarget.sessionId)!
+
+    const msgToCodexId = randomUUID()
+    const sendToCodexStatus = await ghcApi.sendMessage({
+      targetRef: codexEntry.targetRef,
+      messageId: msgToCodexId,
+      text: 'Hi Codex, please inspect parser.ts and reply back to me!',
+    })
+    expect(sendToCodexStatus.state).toBe('delivered')
+
+    // Verify Codex received thread/start WITH dynamicTools attached automatically even though no UI panel was open!
+    await expect.poll(() => daemon.receivedRequests.some((r) => r.method === 'turn/start'), { timeout: 5_000 }).toBe(true)
+    const threadStart = daemon.receivedRequests.find((r) => r.method === 'thread/start')!
+    expect((threadStart.params.dynamicTools as Array<{ name: string }>).map((t) => t.name))
+      .toContain('taskcontinuum_collaboration_send_message')
+
+    // 2. Codex -> GHC: During its turn, Codex calls `item/tool/call` (`taskcontinuum_collaboration_send_message`) back to GHC!
+    const codexThreadId = String((daemon.receivedRequests.find((r) => r.method === 'turn/start')!.params).threadId)
+    const codexLiveTurnId = daemon.lastCodexTurnId
+    const msgToGhcId = randomUUID()
+    const toolReply = await daemon.sendServerRequest<{ contentItems: Array<{ text: string }>; success: boolean }>('item/tool/call', {
+      threadId: codexThreadId,
+      turnId: codexLiveTurnId,
+      callId: 'codex_collab_send_1',
+      tool: 'taskcontinuum_collaboration_send_message',
+      arguments: {
+        targetRef: ghcEntry.targetRef,
+        messageId: msgToGhcId,
+        text: 'Hello GHC! Parser review finished on Codex side.',
+      },
+    })
+    expect(toolReply.success).toBe(true)
+
+    // Verify GHC received the turn with collaboration provenance pointing to the Codex session!
+    const ghcTurnDispatch = ghcFixture.dispatches.find(
+      (d) => (d as { type?: string; turnId?: string }).type === 'chat/turnStarted'
+        && (d as { turnId?: string }).turnId === msgToGhcId,
+    ) as { message?: { text?: string; _meta?: { taskcontinuumCollaboration?: { sourceTarget?: { sessionId?: string } } } } } | undefined
+    expect(ghcTurnDispatch?.message?.text).toBe('Hello GHC! Parser review finished on Codex side.')
+    expect(ghcTurnDispatch?.message?._meta?.taskcontinuumCollaboration?.sourceTarget?.sessionId).toBe(codexTarget.sessionId)
+  }, 25_000)
 })
