@@ -33,6 +33,11 @@ export function registerGroupSessionBridge(
     return service.get(await currentRoot(), groupId)
   })
 
+  handle('sync-history', async (_window, rawGroupId) => {
+    const groupId = groupSessionIdSchema.parse(rawGroupId)
+    return service.syncHistory(await currentRoot(), groupId)
+  })
+
   handle('create', async (_window, rawRequest) => {
     const request = createGroupSessionRequestSchema.parse(rawRequest)
     return service.create(await currentRoot(), request)

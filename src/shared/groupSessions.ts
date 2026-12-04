@@ -190,6 +190,7 @@ export type ResumeGroupDeliveryRequest = z.infer<typeof resumeGroupDeliveryReque
 export interface GroupSessionBridge {
   list(taskId?: string): Promise<GroupSessionRecord[]>
   get(groupId: GroupSessionId): Promise<GroupSessionRecord | null>
+  syncHistory?(groupId: GroupSessionId): Promise<GroupSessionRecord | null>
   create(request: CreateGroupSessionRequest): Promise<GroupSessionRecord>
   rename(request: RenameGroupSessionRequest): Promise<GroupSessionRecord>
   updateParticipants(request: UpdateGroupParticipantsRequest): Promise<GroupSessionRecord>

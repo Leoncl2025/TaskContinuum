@@ -146,6 +146,7 @@ export interface PaneWorkspaceGridProps {
   readonly onManageGroupMembers?: (group: GroupSessionRecord) => void
   readonly onRenameGroupSession?: (groupId: GroupSessionId, title: string) => Promise<unknown>
   readonly onDeleteGroupSession?: (groupId: GroupSessionId) => Promise<void>
+  readonly onSyncGroupHistory?: (groupId: GroupSessionId) => Promise<GroupSessionRecord | null>
   readonly onSendGroupMessage?: (request: SendGroupMessageRequest) => Promise<GroupSessionRecord>
   readonly onResumeGroupDelivery?: (request: ResumeGroupDeliveryRequest) => Promise<GroupSessionRecord>
   readonly onDraftSnapshot?: (groupId: string, taskId: string, sessionKey: string, draft: string) => void
@@ -198,6 +199,7 @@ export function PaneWorkspaceGrid({
   onManageGroupMembers,
   onRenameGroupSession,
   onDeleteGroupSession,
+  onSyncGroupHistory,
   onSendGroupMessage,
   onResumeGroupDelivery,
   onDraftSnapshot,
@@ -379,6 +381,7 @@ export function PaneWorkspaceGrid({
         onManageGroupMembers={onManageGroupMembers}
         onRenameGroupSession={onRenameGroupSession}
         onDeleteGroupSession={onDeleteGroupSession}
+        onSyncGroupHistory={onSyncGroupHistory}
         onSendGroupMessage={onSendGroupMessage}
         onResumeGroupDelivery={onResumeGroupDelivery}
         onDraftSnapshot={onDraftSnapshot}
@@ -1043,6 +1046,7 @@ function PaneGroupBody({
   onManageGroupMembers,
   onRenameGroupSession,
   onDeleteGroupSession,
+  onSyncGroupHistory,
   onSendGroupMessage,
   onResumeGroupDelivery,
   onDraftSnapshot,
@@ -1091,6 +1095,7 @@ function PaneGroupBody({
   readonly onManageGroupMembers?: (group: GroupSessionRecord) => void
   readonly onRenameGroupSession?: (groupId: GroupSessionId, title: string) => Promise<unknown>
   readonly onDeleteGroupSession?: (groupId: GroupSessionId) => Promise<void>
+  readonly onSyncGroupHistory?: (groupId: GroupSessionId) => Promise<GroupSessionRecord | null>
   readonly onSendGroupMessage?: (request: SendGroupMessageRequest) => Promise<GroupSessionRecord>
   readonly onResumeGroupDelivery?: (request: ResumeGroupDeliveryRequest) => Promise<GroupSessionRecord>
   readonly onDraftSnapshot?: (groupId: string, taskId: string, sessionKey: string, draft: string) => void
@@ -1199,8 +1204,10 @@ function PaneGroupBody({
             linkedSessions={linkedSessions}
             visible={visible}
             active={visible && groupFocused}
+            connectionRevision={connectionRevision}
             canSplitMore={canSplitMore}
             panelKey={panel.panelKey}
+            onSyncHistory={onSyncGroupHistory}
             onRename={onRenameGroupSession ? (title) => onRenameGroupSession(panel.groupSession.id, title) : undefined}
             onManageMembers={onManageGroupMembers ? () => onManageGroupMembers(panel.groupSession) : undefined}
             onDeleteGroup={onDeleteGroupSession ? () => { void onDeleteGroupSession(panel.groupSession.id) } : undefined}

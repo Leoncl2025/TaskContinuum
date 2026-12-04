@@ -77,8 +77,10 @@ export function registerRemoteVSCodeBridge(requireWindow: (event: IpcMainInvokeE
     collaboration,
     agentHosts,
     identity: clientIdentity,
+    peerMessages: (root, groupId) => devices.fetchGroupSessionMessages(root, groupId),
     onChange: () => onGroupSessionsChanged(),
   })
+  host.setGroupSessionReader((root, groupId) => groupSessions.readMessagesForPeer(root, groupId))
   registerGroupSessionBridge(requireWindow, currentRoot, groupSessions)
   const nativeTools = new TaskContinuumAgentHostTools((root, target, beforeAccept, turnId) => ({
     collaboration: collaboration.forWorkspace(root, { target, beforeAccept }),

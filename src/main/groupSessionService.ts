@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { join } from 'node:path'
 import { z } from 'zod'
-import type { ResponsePart, Turn, TurnState } from '@microsoft/agent-host-protocol'
+import type { Turn, TurnState } from '@microsoft/agent-host-protocol'
 import { agentHostKey } from '../shared/agentHost'
 import type { AgentHostTarget } from '../shared/agentHost'
 import type { ChatImageAttachment } from '../shared/chatAttachments'
@@ -54,6 +54,12 @@ import type { SessionCollaborationService } from './sessionCollaborationService'
 import { readJsonBounded, writeTextAtomic } from './shared/storage'
 import { readTaskWorkspaceMetadata } from './workspaceReader'
 import type { WorkspaceTaskMetadata } from './workspaceReader'
+import {
+  deterministicGroupUuid,
+  extractGroupTurnMarkdownReply,
+  reconcileGroupHistorySnapshot,
+} from './groupSessionHistorySync'
+import type { MemberChatHistorySnapshot } from './groupSessionHistorySync'
 
 const syncedConfigSchema = z.object({
   groupId: groupSessionIdSchema,
@@ -115,33 +121,8 @@ function sameGroupConfig(local: GroupSessionRecord, synced: SyncedGroupSessionCo
   return true
 }
 
-function deterministicUuid(seed: string): string {
-  const hex = createHash('sha256').update(seed).digest('hex')
-  return [
-    hex.slice(0, 8),
-    hex.slice(8, 12),
-    `4${hex.slice(13, 16)}`,
-    `8${hex.slice(17, 20)}`,
-    hex.slice(20, 32),
-  ].join('-')
-}
-
-function extractMarkdownReply(parts: readonly ResponsePart[]): string {
-  const chunks: string[] = []
-  for (const part of parts) {
-    if (part.kind !== 'markdown') continue
-    const cleaned = normalizeGroupAgentReply(part.content)
-    if (!cleaned) continue
-    if (chunks.length > 0 && isSilentGroupAck(cleaned)) continue
-    if (chunks.at(-1) === cleaned) continue
-    chunks.push(cleaned)
-  }
-  if (chunks.length > 1) {
-    const nonSilent = chunks.filter((chunk) => !isSilentGroupAck(chunk))
-    if (nonSilent.length > 0) return nonSilent.join('\n\n').trim()
-  }
-  return chunks.join('\n\n').trim()
-}
+const deterministicUuid = deterministicGroupUuid
+const extractMarkdownReply = extractGroupTurnMarkdownReply
 
 function isActiveDeliveryState(state: GroupDeliveryState): boolean {
   return state === 'queued' || state === 'dispatching' || state === 'delivered'
@@ -171,6 +152,7 @@ export interface GroupSessionServiceDependencies {
   collaboration: Pick<SessionCollaborationService, 'forWorkspace'>
   agentHosts: Pick<AgentHostManager, 'authorize' | 'connection'>
   identity: () => Promise<{ clientId: string; machineName: string; username?: string; displayName?: string }>
+  peerMessages?: (root: string, groupId: GroupSessionId) => Promise<GroupSessionMessage[][]>
   readLinks?: (root: string) => Promise<SessionLinksSnapshot>
   readWorkspace?: (root: string) => Promise<{ tasks: readonly WorkspaceTaskMetadata[] }>
   onChange?: (canonicalRoot: string) => void
@@ -184,6 +166,8 @@ export class GroupSessionService {
   private readonly now: () => number
   private readonly workspaces = new Map<string, Promise<WorkspaceGroupState>>()
   private readonly targetWatchers = new Map<string, ActiveTargetWatcher>()
+  private readonly historySyncs = new Map<string, Promise<GroupSessionRecord | null>>()
+  private readonly closeAbort = new AbortController()
   private readonly pollTimer: ReturnType<typeof setInterval>
   private configSyncNotifier?: (canonicalRoot: string) => void
   private activeCount = 0
@@ -475,6 +459,100 @@ export class GroupSessionService {
     const state = await this.loadState(canonical)
     const found = state.groups.find((item) => item.id === validId)
     return found ? structuredClone(found) : null
+  }
+
+  async readMessagesForPeer(root: string, groupId: GroupSessionId): Promise<GroupSessionMessage[] | undefined> {
+    const validId = groupSessionIdSchema.parse(groupId)
+    const canonical = await this.canonicalRoot(root)
+    const state = await this.loadState(canonical)
+    const found = state.groups.find((item) => item.id === validId)
+    return found ? structuredClone(found.messages) : undefined
+  }
+
+  async syncHistory(root: string, groupId: GroupSessionId): Promise<GroupSessionRecord | null> {
+    const validId = groupSessionIdSchema.parse(groupId)
+    const canonical = await this.canonicalRoot(root)
+    const syncKey = `${canonical}::${validId}`
+    const existingSync = this.historySyncs.get(syncKey)
+    if (existingSync) return existingSync
+
+    const operation = (async (): Promise<GroupSessionRecord | null> => {
+      const initial = await this.get(canonical, validId)
+      if (!initial || this.closed) return initial
+
+      const [peerBatches, memberSnapshots] = await Promise.all([
+        this.deps.peerMessages
+          ? this.deps.peerMessages(canonical, validId).catch(() => [] as GroupSessionMessage[][])
+          : Promise.resolve([] as GroupSessionMessage[][]),
+        Promise.all(initial.participants.map(async (participant): Promise<MemberChatHistorySnapshot | null> => {
+          let release: (() => void) | undefined
+          let timer: ReturnType<typeof setTimeout> | undefined
+          let onCloseAbort: (() => void) | undefined
+          try {
+            const connection = await this.deps.agentHosts.connection(canonical, participant.target)
+            if (this.closed) return null
+            release = connection.retain()
+            await Promise.race([
+              connection.open(),
+              new Promise<never>((_, reject) => {
+                onCloseAbort = () => reject(new Error('Group session service closed.'))
+                if (this.closeAbort.signal.aborted) {
+                  onCloseAbort()
+                  return
+                }
+                this.closeAbort.signal.addEventListener('abort', onCloseAbort, { once: true })
+                timer = setTimeout(() => reject(new Error('Member history open timed out.')), 6_000)
+                timer.unref?.()
+              }),
+            ])
+            const chat = connection.view.chat
+            if (!chat) return null
+            return {
+              participant: structuredClone(participant),
+              turns: structuredClone(chat.turns),
+              ...(chat.activeTurn ? { activeTurn: structuredClone(chat.activeTurn) } : {}),
+            }
+          } catch {
+            return null
+          } finally {
+            if (timer) clearTimeout(timer)
+            if (onCloseAbort) this.closeAbort.signal.removeEventListener('abort', onCloseAbort)
+            release?.()
+          }
+        })),
+      ])
+
+      if (this.closed) return null
+      const validSnapshots = memberSnapshots.filter((item): item is MemberChatHistorySnapshot => item !== null)
+      if (peerBatches.length === 0 && validSnapshots.length === 0) {
+        return this.get(canonical, validId)
+      }
+
+      const outcome = await this.runWorkspaceMutation(canonical, async (state) => {
+        const group = state.groups.find((item) => item.id === validId)
+        if (!group) return null
+        const reconciled = reconcileGroupHistorySnapshot(group, peerBatches, validSnapshots, this.isoNow())
+        if (reconciled.changed) {
+          await this.persistState(state)
+          this.notifyChanged(canonical)
+        }
+        return {
+          snapshot: structuredClone(group),
+          activeTargets: reconciled.activeTargets,
+        }
+      })
+
+      if (!outcome) return null
+      for (const target of outcome.activeTargets) {
+        void this.ensureWatcher(canonical, target).catch(() => {})
+      }
+      return outcome.snapshot
+    })().finally(() => {
+      this.historySyncs.delete(syncKey)
+    })
+
+    this.historySyncs.set(syncKey, operation)
+    return operation
   }
 
   async create(root: string, rawRequest: CreateGroupSessionRequest): Promise<GroupSessionRecord> {
@@ -1394,8 +1472,11 @@ export class GroupSessionService {
       readGroup: async (raw) => {
         const request = groupToolReadRequestSchema.parse(raw)
         await caller?.beforeAccept()
-        const group = await this.get(root, request.groupId)
+        let group = await this.get(root, request.groupId)
         if (!group) throw new CollaborationError('NOT_FOUND', 'Group session was not found.')
+        if (group.messages.length === 0) {
+          group = (await this.syncHistory(root, request.groupId)) ?? group
+        }
         const limit = request.limit ?? 15
         const recent = group.messages.slice(-limit)
         return {
@@ -1447,6 +1528,7 @@ export class GroupSessionService {
 
   async close(): Promise<void> {
     this.closed = true
+    this.closeAbort.abort()
     clearInterval(this.pollTimer)
     for (const key of [...this.targetWatchers.keys()]) {
       this.disposeWatcher(key)

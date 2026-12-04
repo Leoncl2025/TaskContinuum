@@ -200,6 +200,7 @@ contextBridge.exposeInMainWorld('workspace', workspace)
 const groupSessions: GroupSessionBridge = {
   list: (taskId) => taskId === undefined ? ipcRenderer.invoke('group-sessions:list') : ipcRenderer.invoke('group-sessions:list', taskId),
   get: (groupId) => ipcRenderer.invoke('group-sessions:get', groupId),
+  syncHistory: (groupId) => ipcRenderer.invoke('group-sessions:sync-history', groupId),
   create: (request) => ipcRenderer.invoke('group-sessions:create', request),
   rename: (request) => ipcRenderer.invoke('group-sessions:rename', request),
   updateParticipants: (request) => ipcRenderer.invoke('group-sessions:update-participants', request),

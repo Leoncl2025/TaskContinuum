@@ -18,6 +18,7 @@ export interface GroupSessionsController {
   readonly error: string | null
   dismissError(): void
   reload(): Promise<GroupSessionRecord[]>
+  syncHistory(groupId: GroupSessionId): Promise<GroupSessionRecord | null>
   create(request: CreateGroupSessionRequest): Promise<GroupSessionRecord>
   rename(groupId: GroupSessionId, title: string): Promise<GroupSessionRecord>
   updateParticipants(groupId: GroupSessionId, participants: readonly GroupParticipantInput[]): Promise<GroupSessionRecord>
@@ -201,6 +202,15 @@ export function useGroupSessions(workspaceId: string | null | undefined): GroupS
     return updated
   }, [bridge, upsertLocal])
 
+  const syncHistory = useCallback(async (groupId: GroupSessionId): Promise<GroupSessionRecord | null> => {
+    if (!bridge?.syncHistory) return null
+    const synced = await bridge.syncHistory(groupId)
+    if (synced && mountedRef.current) {
+      upsertLocal(synced)
+    }
+    return synced
+  }, [bridge, upsertLocal])
+
   const groups = scopedState.workspaceId === workspaceId ? scopedState.groups : EMPTY_GROUPS
   const loading = Boolean(workspaceId && bridge && (scopedState.workspaceId !== workspaceId || !scopedState.loaded))
   const error = scopedState.workspaceId === workspaceId ? scopedState.error : null
@@ -230,6 +240,7 @@ export function useGroupSessions(workspaceId: string | null | undefined): GroupS
     error,
     dismissError: useCallback(() => setLocalError(null), [setLocalError]),
     reload,
+    syncHistory,
     create,
     rename,
     updateParticipants,

@@ -627,4 +627,107 @@ describe('Group Sessions UI: right-click creation, visual distinction, and singl
     const log = screen.getByRole('log', { name: 'Messages in Design Sync' })
     expect(await within(log).findByRole('button', { name: 'Preview ui-mockup.png' })).toBeInTheDocument()
   })
+
+  it('automatically syncs room history on open when another desktop views a Group Session and refreshes on F5', async () => {
+    const { devBinding } = createMockBindings()
+    const groupId: GroupSessionId = `room:${crypto.randomUUID()}`
+    const emptyGroup: GroupSessionRecord = {
+      id: groupId,
+      taskId: 'T-0002',
+      title: '发版Session Group+Codex',
+      createdAt: '2026-04-18T10:00:00.000Z',
+      updatedAt: '2026-04-18T10:00:00.000Z',
+      nextSeq: 1,
+      participants: [
+        { handle: 'dev', taskId: 'T-0002', target: devBinding.agentHost, labelSnapshot: 'Dev', lastDeliveredSeq: 0 },
+      ],
+      messages: [],
+    }
+    const hydratedGroup: GroupSessionRecord = {
+      ...emptyGroup,
+      nextSeq: 3,
+      updatedAt: '2026-04-18T10:05:00.000Z',
+      messages: [
+        {
+          id: crypto.randomUUID(),
+          seq: 1,
+          createdAt: '2026-04-18T10:02:00.000Z',
+          sender: { kind: 'user', displayName: 'Liang Chen', machineName: 'Desktop-A' },
+          text: '新的功能，新建group sessions 并把config git push 上去',
+          mentions: ['dev'],
+          hop: 0,
+          deliveries: [{
+            handle: 'dev',
+            taskId: 'T-0002',
+            target: devBinding.agentHost,
+            messageId: crypto.randomUUID(),
+            state: 'replied',
+            updatedAt: '2026-04-18T10:03:00.000Z',
+          }],
+        },
+        {
+          id: crypto.randomUUID(),
+          seq: 2,
+          createdAt: '2026-04-18T10:03:00.000Z',
+          sender: {
+            kind: 'session',
+            handle: 'dev',
+            label: 'Dev',
+            taskId: 'T-0002',
+            target: devBinding.agentHost,
+          },
+          text: '已完成异步非阻塞 Git Push 同步。',
+          mentions: [],
+          hop: 1,
+          deliveries: [],
+        },
+      ],
+    }
+
+    let resolveSync!: (value: GroupSessionRecord) => void
+    const onSyncHistory = vi.fn<(id: GroupSessionId) => Promise<GroupSessionRecord>>(
+      () => new Promise<GroupSessionRecord>((resolve) => {
+        resolveSync = resolve
+      }),
+    )
+
+    function CrossDeviceHistoryHarness() {
+      const [groupState, setGroupState] = useState(emptyGroup)
+      return (
+        <GroupSessionPanel
+          task={fixtureTasks[1]}
+          group={groupState}
+          onSyncHistory={async (id) => {
+            const synced = await onSyncHistory(id)
+            setGroupState(synced)
+            return synced
+          }}
+          onSendMessage={vi.fn(async () => groupState)}
+          onResumeDelivery={vi.fn(async () => groupState)}
+          onClose={() => {}}
+        />
+      )
+    }
+
+    render(<CrossDeviceHistoryHarness />)
+
+    // Immediately calls syncHistory on mount and displays syncing status instead of "No messages yet"
+    expect(onSyncHistory).toHaveBeenCalledTimes(1)
+    expect(onSyncHistory).toHaveBeenCalledWith(groupId)
+    expect(screen.getByText('Syncing room history from connected sessions…')).toBeInTheDocument()
+
+    await act(async () => {
+      resolveSync(hydratedGroup)
+    })
+
+    expect(await screen.findByText('新的功能，新建group sessions 并把config git push 上去')).toBeInTheDocument()
+    expect(screen.getByText('已完成异步非阻塞 Git Push 同步。')).toBeInTheDocument()
+
+    // Pressing F5 triggers a fresh history sync
+    onSyncHistory.mockImplementationOnce(async () => hydratedGroup)
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'F5' }))
+    })
+    expect(onSyncHistory).toHaveBeenCalledTimes(2)
+  })
 })

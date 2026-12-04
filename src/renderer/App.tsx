@@ -1125,6 +1125,7 @@ function Workbench({ workspaces, updates, updateSafetyError, repositorySetupOpen
                   onManageGroupMembers={groupSessions.available ? openManageGroupDialog : undefined}
                   onRenameGroupSession={groupSessions.available ? groupSessions.rename : undefined}
                   onDeleteGroupSession={groupSessions.available ? deleteGroupSession : undefined}
+                  onSyncGroupHistory={groupSessions.available ? groupSessions.syncHistory : undefined}
                   onSendGroupMessage={groupSessions.available ? groupSessions.sendMessage : undefined}
                   onResumeGroupDelivery={groupSessions.available ? groupSessions.resumeDelivery : undefined}
                   onDraftSnapshot={handleDraftSnapshot}

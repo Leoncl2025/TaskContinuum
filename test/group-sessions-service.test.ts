@@ -1,13 +1,19 @@
 // @vitest-environment node
 import { randomUUID } from 'node:crypto'
 import { mkdir, rm, writeFile } from 'node:fs/promises'
+import { createConnection } from 'node:net'
 import { join, resolve } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { AgentHostConnection } from '../src/main/agentHostConnection'
 import { connectLocalAgentHost } from '../src/main/agentHostTransport'
+import { newSshKeyPair, openSessionSshBridge, startSessionSshHost } from '../src/main/devTunnel/sessionSsh'
 import { GroupSessionService } from '../src/main/groupSessionService'
 import { canonicalPolicyRoot } from '../src/main/linkedSessionPolicy'
 import { SessionCollaborationService } from '../src/main/sessionCollaborationService'
+import { VSCodeDeviceClient } from '../src/main/vscodeDeviceClient'
+import { VSCodeDeviceHost } from '../src/main/vscodeDeviceHost'
+import { deviceInvitationSchema } from '../src/main/vscodeDeviceProtocol'
+import type { DeviceInvitation } from '../src/main/vscodeDeviceProtocol'
 import type { WorkspaceTaskMetadata } from '../src/main/workspaceReader'
 import { agentHostKey } from '../src/shared/agentHost'
 import type { AgentHostTarget } from '../src/shared/agentHost'
@@ -154,6 +160,7 @@ async function createMultiSessionGroupFixture() {
     devTarget,
     testTarget,
     buildTarget,
+    agentHosts,
     onChange,
     createService,
   }
@@ -528,5 +535,324 @@ describe('Single-Track Envelope Group Sessions service', () => {
       label: 'bug-screenshot.png',
       data: validPng,
     })
+  })
+
+  it('rehydrates full Group Session history (prompts, screenshots, listened status, and agent replies) on a second machine from member AHP turns even when the sending machine is offline', async () => {
+    const f = await createMultiSessionGroupFixture()
+    const computerA = f.createService()
+    const validPng = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jMpoAAAAASUVORK5CYII='
+
+    const room = await computerA.create(f.workspaceRoot, {
+      taskId: 'T-0002',
+      title: '发版Session Group+Codex',
+      participants: [
+        { handle: 'dev', taskId: 'T-0002', target: f.devTarget, label: 'Dev Session' },
+        { handle: 'test', taskId: 'T-0003', target: f.testTarget, label: 'Test Session' },
+      ],
+    })
+
+    // 1. Computer A sends a room broadcast with an image + text; @dev replies, @test stays silent ([NO_REPLY])
+    const sent1 = await computerA.sendMessage(f.workspaceRoot, {
+      groupId: room.id,
+      messageId: randomUUID(),
+      text: '看看最新截图效果如何？',
+      images: [{ id: randomUUID(), name: 'ui-preview.png', mimeType: 'image/png', data: validPng }],
+      senderDisplayName: 'Liang Chen',
+    })
+    const devTurn1 = sent1.messages[0].deliveries.find((d) => d.handle === 'dev')!.turnId!
+    const testTurn1 = sent1.messages[0].deliveries.find((d) => d.handle === 'test')!.turnId!
+
+    f.hostTest.action({
+      type: 'chat/responsePart',
+      turnId: testTurn1,
+      part: { id: 'silent', kind: 'markdown', content: '[NO_REPLY]' },
+    })
+    f.hostTest.action({ type: 'chat/turnComplete', turnId: testTurn1, duration: 15 })
+
+    f.hostDev.action({
+      type: 'chat/responsePart',
+      turnId: devTurn1,
+      part: { id: 'r1', kind: 'markdown', content: 'UI 布局已经统一对齐了。' },
+    })
+    f.hostDev.action({ type: 'chat/turnComplete', turnId: devTurn1, duration: 40 })
+
+    await vi.waitFor(async () => {
+      const stateA = (await computerA.get(f.workspaceRoot, room.id))!
+      expect(stateA.messages).toHaveLength(2)
+    })
+
+    // 2. Computer A sends a targeted follow-up to @test, and @test replies without mentioning anyone
+    const sent2 = await computerA.sendMessage(f.workspaceRoot, {
+      groupId: room.id,
+      messageId: randomUUID(),
+      text: '@test 帮忙做一下回归检查',
+      senderDisplayName: 'Liang Chen',
+    })
+    const testTurn2 = sent2.messages[2].deliveries.find((d) => d.handle === 'test')!.turnId!
+    f.hostTest.action({
+      type: 'chat/responsePart',
+      turnId: testTurn2,
+      part: { id: 'r2', kind: 'markdown', content: '回归检查全部通过，可以合入。' },
+    })
+    f.hostTest.action({ type: 'chat/turnComplete', turnId: testTurn2, duration: 50 })
+
+    await vi.waitFor(async () => {
+      const stateA = (await computerA.get(f.workspaceRoot, room.id))!
+      expect(stateA.messages).toHaveLength(4)
+    })
+
+    // 3. Spin up Computer B with a completely separate, empty profile directory (Computer A offline: no peerMessages!)
+    const dataDirB = join(f.workspaceRoot, '..', 'profile-computer-b')
+    await mkdir(dataDirB, { recursive: true })
+    const connectionsB = new Map<string, AgentHostConnection>()
+    const endpointByKey = new Map([
+      [agentHostKey(f.devTarget), f.hostDev.endpoint],
+      [agentHostKey(f.testTarget), f.hostTest.endpoint],
+      [agentHostKey(f.buildTarget), f.hostBuild.endpoint],
+    ])
+    const agentHostsB = {
+      authorize: vi.fn(async () => {}),
+      connection: async (_wsRoot: string, target: AgentHostTarget) => {
+        const key = agentHostKey(target)
+        let conn = connectionsB.get(key)
+        if (!conn) {
+          conn = new AgentHostConnection(
+            target,
+            join(dataDirB, `conn-${connectionsB.size}`),
+            (signal) => connectLocalAgentHost(endpointByKey.get(key)!, signal),
+            true,
+          )
+          connectionsB.set(key, conn)
+          cleanups.push(() => conn!.close())
+        }
+        return conn
+      },
+    }
+    const collabB = new SessionCollaborationService({
+      directory: dataDirB,
+      agentHosts: {
+        ...agentHostsB,
+        hasConsent: async () => true,
+        local: { list: async () => ({ sessions: [], warnings: [] }) },
+      },
+      devices: { list: async () => [] },
+      identity: async () => ({ clientId: randomUUID(), machineName: 'Laptop-B', username: 'liang', displayName: 'Liang Chen' }),
+    })
+    cleanups.push(() => collabB.close())
+
+    const computerB = new GroupSessionService({
+      directory: dataDirB,
+      collaboration: collabB,
+      agentHosts: agentHostsB,
+      identity: async () => ({ clientId: randomUUID(), machineName: 'Laptop-B', username: 'liang', displayName: 'Liang Chen' }),
+    })
+    cleanups.push(() => computerB.close())
+
+    // Computer B receives ONLY the Git-synced group config (0 local messages initially)
+    await computerB.applySyncedConfigs(f.workspaceRoot, {
+      active: {
+        [room.id]: {
+          groupId: room.id,
+          taskId: room.taskId,
+          title: room.title,
+          createdAt: room.createdAt,
+          updatedAt: room.updatedAt,
+          participants: room.participants.map((p) => ({
+            handle: p.handle,
+            taskId: p.taskId,
+            target: p.target,
+            labelSnapshot: p.labelSnapshot,
+          })),
+        },
+      },
+      deleted: new Set(),
+      heads: {},
+      records: [],
+    })
+
+    const recovered = (await computerB.syncHistory(f.workspaceRoot, room.id))!
+    expect(recovered.messages).toHaveLength(4)
+    expect(recovered.messages[0]).toMatchObject({
+      seq: 1,
+      sender: { kind: 'user', displayName: 'Liang Chen' },
+      text: '看看最新截图效果如何？',
+    })
+    expect(recovered.messages[0].images).toHaveLength(1)
+    expect(recovered.messages[0].images?.[0]).toMatchObject({
+      name: 'ui-preview.png',
+      data: validPng,
+    })
+    expect(recovered.messages[0].deliveries.find((d) => d.handle === 'dev')?.state).toBe('replied')
+    expect(recovered.messages[0].deliveries.find((d) => d.handle === 'test')?.state).toBe('listened')
+
+    expect(recovered.messages[1]).toMatchObject({
+      seq: 2,
+      sender: { kind: 'session', handle: 'dev' },
+      text: 'UI 布局已经统一对齐了。',
+    })
+    expect(recovered.messages[2]).toMatchObject({
+      seq: 3,
+      sender: { kind: 'user', displayName: 'Liang Chen' },
+      text: '@test 帮忙做一下回归检查',
+    })
+    expect(recovered.messages[3]).toMatchObject({
+      seq: 4,
+      sender: { kind: 'session', handle: 'test' },
+      text: '回归检查全部通过，可以合入。',
+    })
+
+    // Syncing chat history must NOT enqueue spurious Git config mutations
+    const pendingGitMutations = await computerB.collectConfigMutationsForSync(f.workspaceRoot, new Set([room.id]))
+    expect(pendingGitMutations).toHaveLength(0)
+  })
+
+  it('syncs canonical Group Session messages over paired VSCodeDeviceHost <-> VSCodeDeviceClient tunnel and upgrades Layer 1 entries without duplicates', async () => {
+    const f = await createMultiSessionGroupFixture()
+    const protector = {
+      available: () => true,
+      encrypt: (value: string) => Buffer.from(value),
+      decrypt: (value: Buffer) => value.toString(),
+    }
+
+    const computerA = f.createService()
+    const room = await computerA.create(f.workspaceRoot, {
+      taskId: 'T-0002',
+      title: 'Cross-Device Tunnel Room',
+      participants: [
+        { handle: 'dev', taskId: 'T-0002', target: f.devTarget, label: 'Dev Session' },
+      ],
+    })
+    const msgIdA = randomUUID()
+    const sentA = await computerA.sendMessage(f.workspaceRoot, {
+      groupId: room.id,
+      messageId: msgIdA,
+      text: '@dev deploy canary',
+      senderDisplayName: 'Liang Chen',
+    })
+    const turnId = sentA.messages[0].deliveries[0].turnId!
+    f.hostDev.action({
+      type: 'chat/responsePart',
+      turnId,
+      part: { id: 'p1', kind: 'markdown', content: 'Canary deployed successfully.' },
+    })
+    f.hostDev.action({ type: 'chat/turnComplete', turnId, duration: 25 })
+    await vi.waitFor(async () => {
+      expect((await computerA.get(f.workspaceRoot, room.id))!.messages).toHaveLength(2)
+    })
+
+    // Set up Computer A's VSCodeDeviceHost serving readMessagesForPeer over an authenticated SSH bridge
+    const hostDirA = join(f.workspaceRoot, '..', 'device-host-a')
+    const clientDirB = join(f.workspaceRoot, '..', 'device-client-b')
+    const dataDirB = join(f.workspaceRoot, '..', 'group-data-b')
+    await Promise.all([
+      mkdir(hostDirA, { recursive: true }),
+      mkdir(clientDirB, { recursive: true }),
+      mkdir(dataDirB, { recursive: true }),
+    ])
+
+    const deviceHostA = new VSCodeDeviceHost(hostDirA, protector)
+    cleanups.push(() => deviceHostA.close())
+    deviceHostA.setGroupSessionReader((wsRoot, groupId) => computerA.readMessagesForPeer(wsRoot, groupId))
+
+    const clientKeyB = newSshKeyPair()
+    const participantB = { clientId: randomUUID(), username: 'liang', machineName: 'Desktop-B' }
+    const pair = await deviceHostA.pair(participantB, clientKeyB.publicKey)
+    await deviceHostA.setWorkspace(pair.id, f.workspaceRoot, true)
+    const hostPort = await deviceHostA.start()
+    const ssh = await startSessionSshHost(newSshKeyPair())
+    cleanups.push(() => ssh.close())
+    ssh.allow(pair.id, clientKeyB.publicKey, hostPort, pair.expiresAt)
+
+    const invitation = deviceInvitationSchema.parse({
+      schemaVersion: 2,
+      provider: 'vscode-copilot-device',
+      id: pair.id,
+      ownerId: await deviceHostA.ownerId(),
+      ownerClientId: f.devTarget.owner.clientId,
+      machineName: f.devTarget.owner.machineName,
+      participant: participantB,
+      token: pair.token,
+      expiresAt: pair.expiresAt,
+      port: hostPort,
+      devTunnel: {
+        kind: 'dev-tunnel',
+        tunnelId: `taskcontinuum-${'b'.repeat(32)}.jpe1`,
+        sshPort: ssh.port,
+        hostPublicKey: ssh.publicKey,
+        clientPublicKey: clientKeyB.publicKey,
+      },
+    })
+
+    const deviceClientB = new VSCodeDeviceClient(
+      clientDirB,
+      protector,
+      (inv: DeviceInvitation, signal: AbortSignal) => openSessionSshBridge(createConnection(ssh.port, '127.0.0.1'), {
+        key: clientKeyB,
+        hostPublicKey: inv.devTunnel.hostPublicKey,
+        grantId: inv.id,
+        targetPort: inv.port,
+        signal,
+      }),
+      async () => {},
+    )
+    cleanups.push(() => deviceClientB.close())
+    await deviceClientB.import(f.workspaceRoot, invitation, true)
+
+    let peerTunnelOnline = false
+    const collabB = new SessionCollaborationService({
+      directory: dataDirB,
+      agentHosts: f.agentHosts,
+      devices: { list: async () => [] },
+      identity: async () => participantB,
+    })
+    cleanups.push(() => collabB.close())
+
+    const computerB = new GroupSessionService({
+      directory: dataDirB,
+      collaboration: collabB,
+      agentHosts: f.agentHosts,
+      identity: async () => participantB,
+      peerMessages: async (wsRoot, groupId) => peerTunnelOnline
+        ? deviceClientB.fetchGroupSessionMessages(wsRoot, groupId)
+        : [],
+    })
+    cleanups.push(() => computerB.close())
+
+    await computerB.applySyncedConfigs(f.workspaceRoot, {
+      active: {
+        [room.id]: {
+          groupId: room.id,
+          taskId: room.taskId,
+          title: room.title,
+          createdAt: room.createdAt,
+          updatedAt: room.updatedAt,
+          participants: room.participants.map((p) => ({
+            handle: p.handle,
+            taskId: p.taskId,
+            target: p.target,
+            labelSnapshot: p.labelSnapshot,
+          })),
+        },
+      },
+      deleted: new Set(),
+      heads: {},
+      records: [],
+    })
+
+    // First sync with peer tunnel offline -> Layer 1 hydrates 2 messages from @dev's AHP turns
+    const layer1Only = (await computerB.syncHistory(f.workspaceRoot, room.id))!
+    expect(layer1Only.messages).toHaveLength(2)
+
+    // Now peer tunnel comes online -> Layer 2 syncs Computer A's canonical messages and upgrades the prompt UUID in-place without duplicating!
+    peerTunnelOnline = true
+    const upgraded = (await computerB.syncHistory(f.workspaceRoot, room.id))!
+    expect(upgraded.messages).toHaveLength(2)
+    expect(upgraded.messages[0].id).toBe(msgIdA)
+    expect(upgraded.messages[0].sender).toMatchObject({
+      kind: 'user',
+      displayName: 'Liang Chen',
+      machineName: 'Studio-Local',
+    })
+    expect(upgraded.messages[1].text).toBe('Canary deployed successfully.')
   })
 })

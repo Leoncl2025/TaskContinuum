@@ -20,6 +20,15 @@ import type { FileRoute } from './fileTransferHttp'
 import { FileTransferError, transferFailure } from '../shared/fileTransfer'
 import { abortable } from './shared/abortable'
 import type { TransferDevice } from '../shared/fileTransfer'
+import { GROUP_SESSION_LIMITS, groupSessionIdSchema, groupSessionMessageSchema } from '../shared/groupSessions'
+import type { GroupSessionId, GroupSessionMessage } from '../shared/groupSessions'
+
+const peerGroupSessionMessagesResponseSchema = z.object({
+  ownerId: z.uuid(),
+  deviceId: z.uuid(),
+  groupId: groupSessionIdSchema,
+  messages: z.array(groupSessionMessageSchema).max(GROUP_SESSION_LIMITS.maxMessagesPerGroup),
+}).strict()
 
 const peerSchema = z.object({ id: z.uuid(), root: z.string().min(1), invitation: deviceInvitationSchema,
   enabled: z.boolean(),
@@ -292,6 +301,47 @@ export class VSCodeDeviceClient {
       if (result.warning) warnings.push(result.warning)
     }
     return { sessions, warnings }
+  }
+
+  async fetchGroupSessionMessages(root: string, groupId: GroupSessionId): Promise<GroupSessionMessage[][]> {
+    const validGroupId = groupSessionIdSchema.parse(groupId)
+    await this.load()
+    const canonical = await this.root(root)
+    const enabledPeers = this.peers.filter((item) => item.root === canonical && item.enabled)
+    if (!enabledPeers.length) return []
+    const batches = await Promise.all(enabledPeers.map(async (peer) => {
+      const deadline = AbortSignal.timeout(REMOTE_SESSION_DISCOVERY_TIMEOUT_MS)
+      try {
+        const pending = this.connecting.get(peer.id)
+        if (pending) await abortable(pending, deadline)
+        if (!this.active.has(peer.id)) {
+          const warming = this.ensure(peer)
+          void warming.catch(() => undefined)
+          await abortable(warming, deadline)
+        }
+        const active = this.active.get(peer.id)!
+        this.currentPeer(peer, active)
+        const signal = AbortSignal.any([active.abort.signal, deadline])
+        const response = peerGroupSessionMessagesResponseSchema.parse(
+          await deviceRequest(
+            active.tunnel.port,
+            peer.invitation.port,
+            peer.invitation.token,
+            '/device/group-sessions/messages',
+            { groupId: validGroupId },
+            signal,
+          ),
+        )
+        this.currentPeer(peer, active)
+        if (response.ownerId !== peer.invitation.ownerId || response.deviceId !== peer.invitation.id || response.groupId !== validGroupId) {
+          throw new Error('Device identity changed.')
+        }
+        return response.messages
+      } catch {
+        return []
+      }
+    }))
+    return batches.filter((messages) => messages.length > 0)
   }
 
   async fileDevices(root: string): Promise<TransferDevice[]> {

@@ -25,6 +25,8 @@ import { DEVICE_TRUST_LIMITS, PRIVATE_DEVICE_LIFETIME_MS, PRIVATE_DEVICE_RENEWAL
 import type { AgentHostAuthorizationLease } from './agentHostAuthorization'
 import type { DesktopOperations } from './desktopOperations'
 import { DesktopOperationUnavailableError } from './desktopOperations'
+import { groupSessionIdSchema } from '../shared/groupSessions'
+import type { GroupSessionId, GroupSessionMessage } from '../shared/groupSessions'
 
 const workspacePolicySchema = z.object({ root: z.string().min(1), canSend: z.boolean() }).strict()
 const pairingSchema = z.object({ id: z.uuid(), participant: remoteClientSchema, publicKey: sshPublicKeySchema,
@@ -56,10 +58,15 @@ export class VSCodeDeviceHost {
   private agentHostCreations?: AgentHostCreationService
   private fileSource?: FileTransferSource
   private fileBudget = new FileTransferBudget()
+  private groupSessionReader?: (root: string, groupId: GroupSessionId) => Promise<GroupSessionMessage[] | undefined>
 
   constructor(private readonly directory: string, private readonly protector: DeviceProtector, private readonly operations?: DesktopOperations) {}
 
   get hasActiveWork(): boolean { return !!this.agentHostCreations?.hasActiveWork || !!this.agentHostGateway?.hasActiveWork() }
+
+  setGroupSessionReader(reader: (root: string, groupId: GroupSessionId) => Promise<GroupSessionMessage[] | undefined>): void {
+    this.groupSessionReader = reader
+  }
 
   setFileTransferSource(source: FileTransferSource, budget = new FileTransferBudget()): void {
     if (this.server) throw new Error('File transfers must be configured before device publication.')
@@ -291,6 +298,54 @@ export class VSCodeDeviceHost {
     return !this.closed && !!pair && Date.parse(pair.expiresAt) > Date.now()
   }
 
+  private async peerGroupSessionMessages(pair: Pairing, groupId: GroupSessionId): Promise<{
+    ownerId: string
+    deviceId: string
+    groupId: GroupSessionId
+    messages: GroupSessionMessage[]
+  }> {
+    const empty = { ownerId: this.state!.ownerId, deviceId: pair.id, groupId, messages: [] as GroupSessionMessage[] }
+    if (!this.groupSessionReader || !pair.workspaces.length) return empty
+    for (const workspace of pair.workspaces) {
+      let found: GroupSessionMessage[] | undefined
+      try {
+        found = await this.groupSessionReader(workspace.root, groupId)
+      } catch {
+        continue
+      }
+      if (!found?.length) continue
+      await this.writing
+      const current = this.state?.pairs.find((item) => item.id === pair.id)
+      if (this.closed || !current || !this.permitted(pair.id) || !current.workspaces.some((item) => item.root === workspace.root)) {
+        throw new DeviceRequestError(403)
+      }
+      const messages = structuredClone(found)
+      const maxPayloadBytes = 3_500_000
+      const buildResponse = (items: GroupSessionMessage[]) => ({
+        ownerId: this.state!.ownerId,
+        deviceId: pair.id,
+        groupId,
+        messages: items,
+      })
+      if (Buffer.byteLength(JSON.stringify(buildResponse(messages)), 'utf8') > maxPayloadBytes) {
+        for (let i = 0; i < messages.length; i++) {
+          const msg = messages[i]
+          if (!msg.images?.length) continue
+          if (!msg.text.trim()) {
+            msg.text = `[Attached ${msg.images.length} image${msg.images.length === 1 ? '' : 's'}: ${msg.images.map((img) => img.name).join(', ')}]`
+          }
+          delete msg.images
+          if (Buffer.byteLength(JSON.stringify(buildResponse(messages)), 'utf8') <= maxPayloadBytes) break
+        }
+      }
+      while (messages.length > 1 && Buffer.byteLength(JSON.stringify(buildResponse(messages)), 'utf8') > maxPayloadBytes) {
+        messages.shift()
+      }
+      return buildResponse(messages)
+    }
+    return empty
+  }
+
   private async fileRequest(request: IncomingMessage, response: ServerResponse, pair: Pairing): Promise<void> {
     if (!this.fileSource) throw new FileTransferError('UNSUPPORTED', 'Update Task Continuum on the source device to enable file transfers.')
     const source = this.fileSource
@@ -379,6 +434,9 @@ export class VSCodeDeviceHost {
           } else if (request.url === '/device/agent-host/sessions') {
             z.object({}).strict().parse(body)
             result = await this.agentHostCatalog(pair, callerProviders)
+          } else if (request.url === '/device/group-sessions/messages') {
+            const { groupId } = z.object({ groupId: groupSessionIdSchema }).strict().parse(body)
+            result = await this.peerGroupSessionMessages(pair, groupId)
           } else {
             response.writeHead(404).end()
             return

@@ -47,8 +47,10 @@ interface GroupSessionPanelProps {
   readonly linkedSessions?: readonly LinkedSessionReference[]
   readonly visible?: boolean
   readonly active?: boolean
+  readonly connectionRevision?: number
   readonly canSplitMore?: boolean
   readonly panelKey?: string
+  onSyncHistory?(groupId: GroupSessionId): Promise<GroupSessionRecord | null>
   onRename?(title: string): Promise<unknown>
   onManageMembers?(): void
   onDeleteGroup?(): void
@@ -280,8 +282,10 @@ export function GroupSessionPanel({
   linkedSessions = [],
   visible = true,
   active = true,
+  connectionRevision = 0,
   canSplitMore = false,
   panelKey,
+  onSyncHistory,
   onRename,
   onManageMembers,
   onDeleteGroup,
@@ -321,6 +325,7 @@ export function GroupSessionPanel({
   }
   const imageInput = useChatImageInput(group.id, images, setImages, sending || group.participants.length === 0)
   const [resumingKey, setResumingKey] = useState<string | null>(null)
+  const [syncingHistory, setSyncingHistory] = useState(false)
   const [sendError, setSendError] = useState<string | null>(null)
   const [unseenBelow, setUnseenBelow] = useState(false)
   const [caretOffset, setCaretOffset] = useState(0)
@@ -350,6 +355,57 @@ export function GroupSessionPanel({
     onBusy?.(sending, panelKey)
     return () => { onBusy?.(false, panelKey) }
   }, [sending, onBusy, panelKey])
+
+  const onSyncHistoryRef = useRef(onSyncHistory)
+  useEffect(() => {
+    onSyncHistoryRef.current = onSyncHistory
+  }, [onSyncHistory])
+
+  const triggerHistorySync = useCallback(async () => {
+    const syncFn = onSyncHistoryRef.current ?? window.groupSessions?.syncHistory
+    if (!syncFn) return
+    setSyncingHistory(true)
+    try {
+      await syncFn(group.id)
+    } catch {
+      // Best-effort history sync; keep existing local transcript intact.
+    } finally {
+      setSyncingHistory(false)
+    }
+  }, [group.id])
+
+  useEffect(() => {
+    if (!visible) return
+    void triggerHistorySync()
+  }, [visible, group.id, connectionRevision, triggerHistorySync])
+
+  useEffect(() => {
+    const onStatusChanged = window.remoteVSCode?.gitSync?.onStatusChanged
+    if (!visible || !onStatusChanged) return
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const unlisten = onStatusChanged(() => {
+      if (timer) clearTimeout(timer)
+      timer = setTimeout(() => {
+        void triggerHistorySync()
+      }, 1_200)
+    })
+    return () => {
+      if (timer) clearTimeout(timer)
+      unlisten()
+    }
+  }, [visible, triggerHistorySync])
+
+  useEffect(() => {
+    if (!visible || !active) return
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'F5' && !event.ctrlKey && !event.metaKey && !event.altKey) {
+        event.preventDefault()
+        void triggerHistorySync()
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [visible, active, triggerHistorySync])
 
   useEffect(() => {
     const el = logRef.current
@@ -602,6 +658,13 @@ export function GroupSessionPanel({
 
   const chatActions = (
     <>
+      <IconButton
+        icon="refresh"
+        label="Sync room history"
+        title="Sync room history from connected devices and member sessions (F5)"
+        disabled={syncingHistory}
+        onClick={() => { setDetailsOpen(false); void triggerHistorySync() }}
+      />
       {onManageMembers && (
         <IconButton icon="person-add" label="Manage group members" title="Add or remove member sessions" onClick={() => { setDetailsOpen(false); onManageMembers() }} />
       )}
@@ -797,7 +860,9 @@ export function GroupSessionPanel({
       >
         {group.messages.length === 0 ? (
           <p className="ahp-chat-placeholder muted">
-            No messages yet. Without @mention, all {group.participants.length} sessions listen and choose whether to reply; use @handle to address specific sessions.
+            {syncingHistory
+              ? 'Syncing room history from connected sessions…'
+              : `No messages yet. Without @mention, all ${group.participants.length} sessions listen and choose whether to reply; use @handle to address specific sessions.`}
           </p>
         ) : (
           group.messages.map((message) => (
