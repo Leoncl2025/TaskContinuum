@@ -625,7 +625,7 @@ a.chat-image-reference { color: var(--link); }
 .group-mention-option:hover, .group-mention-option.is-active { background: var(--hover); }
 
 /* Group Envelope inside 1-on-1 AgentHostPanel */
-.ahp-panel .message-user.message-group-envelope { border: 1px solid var(--group-border); border-left: 3px solid var(--group-accent); background: var(--group-surface); }
+.ahp-panel .message-user.message-group-envelope { border: 1px solid var(--group-border); background: var(--group-surface); }
 .message-origin-link.is-group-link { color: var(--group-badge-fg); font-weight: 500; }
 .group-envelope-body { display: grid; gap: 8px; }
 .group-envelope-meta-bar { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; color: var(--muted); font-size: 11px; }
