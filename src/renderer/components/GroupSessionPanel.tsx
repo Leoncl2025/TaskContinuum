@@ -608,7 +608,6 @@ export function GroupSessionPanel({
     >
       <div className="ahp-chat-title">
         {!minimalHeader && <Icon name="organization" />}
-        <span className="group-kind-badge">GROUP</span>
         {renaming ? (
           <input
             className="ahp-chat-title-input"
@@ -645,8 +644,8 @@ export function GroupSessionPanel({
           <span className="ahp-chat-state-label">{stateLabel}</span>
         </span>
         <span className="ahp-chat-machine" title={membersSummary}>
-          {!minimalHeader && <Icon name="comment-discussion" />}
-          <span>{minimalHeader ? `${group.participants.length}` : `${group.participants.length} ${group.participants.length === 1 ? 'session' : 'sessions'}`}</span>
+          {!minimalHeader && <Icon name="organization" />}
+          <span>{minimalHeader ? `${group.participants.length}` : `Group · ${group.participants.length} ${group.participants.length === 1 ? 'session' : 'sessions'}`}</span>
         </span>
       </div>
 

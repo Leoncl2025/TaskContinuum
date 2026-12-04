@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, within } from '@testing-library/react'
+import { act, fireEvent, render, renderHook, screen, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { useState } from 'react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -8,6 +8,9 @@ import { formatGroupSingleTrackEnvelope } from '../src/shared/groupSessions'
 import type { GroupSessionBridge, GroupSessionId, GroupSessionRecord } from '../src/shared/groupSessions'
 import { sessionBindingKey } from '../src/renderer/chat/sessionBindings'
 import type { SessionBinding, SessionBindings } from '../src/renderer/chat/sessionBindings'
+import { buildSessionTree, moveSessionNode, treeSessionKeys, ungroupSessions } from '../src/renderer/chat/sessionGroups'
+import type { SessionGroupLayout } from '../src/renderer/chat/sessionGroups'
+import { useWorkbenchSelection } from '../src/renderer/chat/useWorkbenchSelection'
 import { AgentHostPanel } from '../src/renderer/components/AgentHostPanel'
 import { AgentHostSessionsSidebar } from '../src/renderer/components/AgentHostSessionsSidebar'
 import { GroupSessionDialog } from '../src/renderer/components/GroupSessionDialog'
@@ -307,9 +310,21 @@ describe('Group Sessions UI: right-click creation, visual distinction, and singl
     }
     window.groupSessions = mockGroupBridge
 
+    const folderId = `grp:${crypto.randomUUID()}`
+    const initialSessionLayout: SessionGroupLayout = {
+      order: [folderId],
+      groups: [{
+        id: folderId,
+        title: 'Group session+codex',
+        collapsed: false,
+        memberKeys: [groupId, sessionBindingKey(devBinding), sessionBindingKey(testBinding)],
+      }],
+    }
+
     function GridAndSidebarHarness() {
       const [tree, setTree] = useState(() => createInitialPaneTree(['T-0002'], 'T-0002', { 'T-0002': groupId }))
       const [groupState, setGroupState] = useState(initialGroup)
+      const [layout, setLayout] = useState(initialSessionLayout)
       const [headerSlot, setHeaderSlot] = useState<HTMLDivElement | null>(null)
       return (
         <div>
@@ -320,9 +335,12 @@ describe('Group Sessions UI: right-click creation, visual distinction, and singl
             taskReady={true}
             bindings={bindings}
             groupSessions={[groupState]}
+            sessionLayout={layout}
+            sortMode="manual"
             activeKey={tree.root.kind === 'group' ? tree.root.sessions['T-0002'] ?? undefined : undefined}
             onSelect={(b) => setTree((cur) => createInitialPaneTree(['T-0002'], 'T-0002', { 'T-0002': sessionBindingKey(b) }, cur.activeGroupId))}
             onSelectGroupSession={(g) => setTree((cur) => createInitialPaneTree(['T-0002'], 'T-0002', { 'T-0002': g.id }, cur.activeGroupId))}
+            onLayoutChange={(next) => setLayout(next)}
             onLink={async () => {}}
             onDevices={() => {}}
             onClose={() => {}}
@@ -351,15 +369,21 @@ describe('Group Sessions UI: right-click creation, visual distinction, and singl
     render(<GridAndSidebarHarness />)
     const titlebarSlot = screen.getByTestId('unified-titlebar-slot')
 
-    // 1. Sidebar distinctly renders GROUP SESSIONS vs INDIVIDUAL SESSIONS
-    const groupSection = screen.getByRole('region', { name: 'Group sessions for T-0002' })
-    expect(within(groupSection).getByText('GROUP · 2')).toBeInTheDocument()
-    expect(within(groupSection).getByText('@dev · @test')).toBeInTheDocument()
-    expect(screen.getByText('INDIVIDUAL SESSIONS')).toBeInTheDocument()
+    // 1. Unified session tree: NO separate GROUP SESSIONS / INDIVIDUAL SESSIONS headers;
+    //    the Group Session lives directly inside the organizational folder "Group session+codex" alongside Copilot & Codex sessions!
+    expect(screen.queryByText('GROUP SESSIONS')).not.toBeInTheDocument()
+    expect(screen.queryByText('INDIVIDUAL SESSIONS')).not.toBeInTheDocument()
+    const unifiedTree = screen.getByRole('tree', { name: 'Sessions for T-0002' })
+    const folderItem = within(unifiedTree).getByRole('treeitem', { name: 'Group session+codex' })
+    expect(within(folderItem).getByText('3')).toBeInTheDocument()
+    const roomItem = within(folderItem).getByRole('treeitem', { name: 'API Contract Room' })
+    expect(roomItem.querySelector('.codicon-organization')).not.toBeNull()
+    expect(within(roomItem).getByText('Group')).toBeInTheDocument()
+    expect(within(roomItem).getByText('2 sessions')).toBeInTheDocument()
 
-    // 2. Unified titlebar slot contains ONLY the active Group Session header (no stacked headers)
+    // 2. Unified titlebar slot contains ONLY the active Group Session header (with organization icon, no neon GROUP pill)
     expect(titlebarSlot.querySelectorAll('.ahp-chat-header')).toHaveLength(1)
-    expect(within(titlebarSlot).getByText('GROUP')).toBeInTheDocument()
+    expect(titlebarSlot.querySelector('.codicon-organization')).not.toBeNull()
     expect(within(titlebarSlot).getByText('API Contract Room')).toBeInTheDocument()
 
     // 3. GroupSessionPanel uses scrollable `.chat-log` and personal-chat `.message-assistant` / `.send-button` layout
@@ -382,7 +406,7 @@ describe('Group Sessions UI: right-click creation, visual distinction, and singl
     await user.click(within(groupPanel).getByRole('button', { name: /Open session/i }))
     const singlePanel = await screen.findByRole('complementary', { name: 'Agent Host task chat' })
     expect(titlebarSlot.querySelectorAll('.ahp-chat-header')).toHaveLength(1)
-    expect(within(titlebarSlot).queryByText('GROUP')).not.toBeInTheDocument()
+    expect(within(titlebarSlot).queryByText('API Contract Room')).not.toBeInTheDocument()
 
     // 5. Inside Dev Session's 1-on-1 chat, the single-track envelope turn shows Group provenance + jumps back to the room on click!
     expect(await within(singlePanel).findByText('Group · API Contract Room')).toBeInTheDocument()
@@ -392,7 +416,7 @@ describe('Group Sessions UI: right-click creation, visual distinction, and singl
 
     expect(await screen.findByRole('complementary', { name: 'Group session API Contract Room' })).toBeVisible()
     expect(titlebarSlot.querySelectorAll('.ahp-chat-header')).toHaveLength(1)
-    expect(within(titlebarSlot).getByText('GROUP')).toBeInTheDocument()
+    expect(within(titlebarSlot).getByText('API Contract Room')).toBeInTheDocument()
   })
 
   it('renders clean single-track group envelope context inside standalone AgentHostPanel', async () => {
@@ -447,5 +471,76 @@ describe('Group Sessions UI: right-click creation, visual distinction, and singl
     expect(await screen.findByText('Group · Incident War Room')).toBeInTheDocument()
     expect(screen.getByText('@dev inspect gateway queue')).toBeInTheDocument()
     expect(screen.getByText('Single-track room context')).toBeInTheDocument()
+  })
+
+  it('organizes Group Sessions and individual Copilot/Codex sessions into unified SessionGroups and persists across reloads', () => {
+    window.localStorage.clear()
+    const { devBinding, testBinding } = createMockBindings()
+    const devKey = sessionBindingKey(devBinding)
+    const testKey = sessionBindingKey(testBinding)
+    const roomId: GroupSessionId = `room:${crypto.randomUUID()}`
+    const roomRecord: GroupSessionRecord = {
+      id: roomId,
+      taskId: 'T-0002',
+      title: 'Groupchat1',
+      createdAt: '2026-04-18T10:00:00.000Z',
+      updatedAt: '2026-04-18T10:05:00.000Z',
+      nextSeq: 1,
+      participants: [
+        { handle: 'dev', taskId: 'T-0002', target: devBinding.agentHost, labelSnapshot: 'Dev Backend Session', lastDeliveredSeq: 0 },
+        { handle: 'test', taskId: 'T-0002', target: testBinding.agentHost, labelSnapshot: 'QA Test Session', lastDeliveredSeq: 0 },
+      ],
+      messages: [],
+    }
+
+    // 1. Initial unified tree puts both individual sessions and the Group Session as flat peers
+    const baseTree = buildSessionTree(
+      [devBinding, testBinding],
+      { mode: 'manual', titles: {}, timestamps: {} },
+      undefined,
+      [roomRecord],
+    )
+    expect(baseTree.entries.map((entry) => entry.kind)).toEqual(['session', 'session', 'room'])
+    expect(treeSessionKeys(baseTree.entries)).toEqual([devKey, testKey, roomId])
+
+    // 2. Dragging the Group Session onto an individual session creates an organizational SessionGroup (grp:...)!
+    const folderId = `grp:${crypto.randomUUID()}`
+    const groupedLayout = moveSessionNode(baseTree.manual, roomId, { key: devKey, position: 'group' }, folderId)!
+    expect(groupedLayout).toBeDefined()
+    expect(groupedLayout.groups).toHaveLength(1)
+    const createdFolder = groupedLayout.groups[0]
+    expect(createdFolder.memberKeys).toEqual([devKey, roomId])
+
+    // 3. Rebuilding the tree renders the folder containing both the individual session and the Group Session
+    const groupedTree = buildSessionTree(
+      [devBinding, testBinding],
+      { mode: 'manual', titles: {}, timestamps: {} },
+      groupedLayout,
+      [roomRecord],
+    )
+    expect(groupedTree.entries).toHaveLength(2)
+    expect(groupedTree.entries[0].kind).toBe('group')
+    if (groupedTree.entries[0].kind === 'group') {
+      expect(groupedTree.entries[0].members.map((member) => member.kind)).toEqual(['session', 'room'])
+      expect(groupedTree.entries[0].members.map((member) => member.key)).toEqual([devKey, roomId])
+    }
+
+    // 4. Persisting via useWorkbenchSelection keeps room:<uuid> inside sessionGroups and sessionOrders across reloads!
+    const workspaceRoot = 'Q:/src/github/TaskContinuum'
+    const firstMount = renderHook(() => useWorkbenchSelection(workspaceRoot))
+    act(() => {
+      firstMount.result.current.setSessionLayout('T-0002', groupedTree.manual, true)
+    })
+    firstMount.unmount()
+
+    const reloaded = renderHook(() => useWorkbenchSelection(workspaceRoot))
+    expect(reloaded.result.current.sessionOrders['T-0002']).toEqual([devKey, roomId, testKey])
+    expect(reloaded.result.current.sessionGroups['T-0002']?.groups[0]?.memberKeys).toEqual([devKey, roomId])
+
+    // 5. Ungrouping cleanly restores both individual and Group Session nodes as flat top-level items
+    const ungroupedLayout = ungroupSessions(groupedTree.manual, createdFolder.id)
+    expect(ungroupedLayout.groups).toHaveLength(0)
+    expect(ungroupedLayout.order).toEqual([devKey, roomId, testKey])
+    reloaded.unmount()
   })
 })

@@ -1,4 +1,7 @@
-import { compareSessionNames, moveSessionKey, orderSessionBindings, sessionBindingKey, sessionBindingTitle, sortSessionBindings } from './sessionBindings'
+import { agentHostKey } from '../../shared/agentHost'
+import type { GroupSessionId, GroupSessionRecord } from '../../shared/groupSessions'
+import { machineLabel } from '../machineAliases'
+import { compareSessionNames, moveSessionKey, sessionBindingKey, sessionBindingTitle } from './sessionBindings'
 import type { SessionBinding, SessionSortOptions } from './sessionBindings'
 
 export const DEFAULT_SESSION_GROUP_NAME = 'New group'
@@ -16,14 +19,129 @@ export interface SessionGroupLayout {
   groups: readonly SessionGroup[]
 }
 
-export type SessionTreeNode = { key: string; kind: 'session'; binding: SessionBinding }
+export type SessionBindingLeaf = { key: string; kind: 'session'; binding: SessionBinding }
+export type GroupSessionLeaf = { key: GroupSessionId; kind: 'room'; groupSession: GroupSessionRecord }
+export type SessionTreeNode = SessionBindingLeaf | GroupSessionLeaf
 export type SessionGroupNode = { key: string; kind: 'group'; group: SessionGroup; members: SessionTreeNode[] }
 export type SessionListEntry = SessionTreeNode | SessionGroupNode
 export type SessionDropTarget = { key: string; position: 'before' | 'after' | 'group' | 'into' }
 
+const naturalMachineCollator = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' })
+
 export function layoutSessionKeys({ order, groups }: SessionGroupLayout): string[] {
   const members = new Map(groups.map((group) => [group.id, group.memberKeys]))
   return order.flatMap((key) => members.get(key) ?? [key])
+}
+
+function orderLeafKeys(rawKeys: readonly string[], orderedKeys: readonly string[] | undefined): string[] {
+  if (!orderedKeys?.length || rawKeys.length <= 1) return [...rawKeys]
+  const valid = new Set(rawKeys)
+  const seen = new Set<string>()
+  const ordered: string[] = []
+  for (const key of orderedKeys) {
+    if (valid.has(key) && !seen.has(key)) {
+      seen.add(key)
+      ordered.push(key)
+    }
+  }
+  for (const key of rawKeys) {
+    if (!seen.has(key)) {
+      seen.add(key)
+      ordered.push(key)
+    }
+  }
+  return ordered
+}
+
+function sortLeafKeys(
+  bindings: readonly SessionBinding[],
+  groupSessions: readonly GroupSessionRecord[],
+  options: SessionSortOptions,
+): Map<string, number> {
+  interface DecoratedLeaf {
+    key: string
+    index: number
+    label: string
+    machine: string
+    updatedAt?: number
+    createdAt?: number
+  }
+  const decorated: DecoratedLeaf[] = []
+  let idx = 0
+  for (const binding of bindings) {
+    const hostKey = agentHostKey(binding.agentHost)
+    const time = options.timestamps?.[hostKey]
+    decorated.push({
+      key: sessionBindingKey(binding),
+      index: idx++,
+      label: sessionBindingTitle(binding, options.titles),
+      machine: machineLabel(binding.owner, options.aliases ?? {}),
+      updatedAt: time?.updatedAt,
+      createdAt: time?.createdAt,
+    })
+  }
+  for (const room of groupSessions) {
+    const parsedUpdated = Date.parse(room.updatedAt)
+    const parsedCreated = Date.parse(room.createdAt)
+    decorated.push({
+      key: room.id,
+      index: idx++,
+      label: room.title,
+      machine: 'Group',
+      updatedAt: Number.isFinite(parsedUpdated) && parsedUpdated >= 0 ? parsedUpdated : undefined,
+      createdAt: Number.isFinite(parsedCreated) && parsedCreated >= 0 ? parsedCreated : undefined,
+    })
+  }
+
+  const compareUpdatedDesc = (left: DecoratedLeaf, right: DecoratedLeaf): number => {
+    const leftMissing = left.updatedAt === undefined ? 1 : 0
+    const rightMissing = right.updatedAt === undefined ? 1 : 0
+    if (leftMissing !== rightMissing) return leftMissing - rightMissing
+    if (left.updatedAt !== undefined && right.updatedAt !== undefined && left.updatedAt !== right.updatedAt) {
+      return right.updatedAt - left.updatedAt
+    }
+    return left.index - right.index
+  }
+
+  decorated.sort((left, right) => {
+    switch (options.mode) {
+      case 'manual':
+      case 'updated-desc':
+        return compareUpdatedDesc(left, right)
+      case 'created-desc': {
+        const leftMissing = left.createdAt === undefined ? 1 : 0
+        const rightMissing = right.createdAt === undefined ? 1 : 0
+        if (leftMissing !== rightMissing) return leftMissing - rightMissing
+        if (left.createdAt !== undefined && right.createdAt !== undefined && left.createdAt !== right.createdAt) {
+          return right.createdAt - left.createdAt
+        }
+        return right.index - left.index
+      }
+      case 'created-asc': {
+        const leftMissing = left.createdAt === undefined ? 1 : 0
+        const rightMissing = right.createdAt === undefined ? 1 : 0
+        if (leftMissing !== rightMissing) return leftMissing - rightMissing
+        if (left.createdAt !== undefined && right.createdAt !== undefined && left.createdAt !== right.createdAt) {
+          return left.createdAt - right.createdAt
+        }
+        return left.index - right.index
+      }
+      case 'title-asc': {
+        const diff = compareSessionNames(left.label, right.label)
+        return diff !== 0 ? diff : left.index - right.index
+      }
+      case 'title-desc': {
+        const diff = compareSessionNames(right.label, left.label)
+        return diff !== 0 ? diff : left.index - right.index
+      }
+      case 'machine-asc': {
+        const diff = naturalMachineCollator.compare(left.machine, right.machine)
+        return diff !== 0 ? diff : compareUpdatedDesc(left, right)
+      }
+    }
+  })
+
+  return new Map(decorated.map((item, rankIndex) => [item.key, rankIndex]))
 }
 
 function reconcileLayout(keys: readonly string[], saved?: SessionGroupLayout): SessionGroupLayout {
@@ -47,23 +165,40 @@ function reconcileLayout(keys: readonly string[], saved?: SessionGroupLayout): S
   return { order: [...order], groups }
 }
 
-export function buildSessionTree(bindings: readonly SessionBinding[], options: SessionSortOptions, saved?: SessionGroupLayout) {
+export function buildSessionTree(
+  bindings: readonly SessionBinding[],
+  options: SessionSortOptions,
+  saved?: SessionGroupLayout,
+  groupSessions: readonly GroupSessionRecord[] = [],
+) {
   const byKey = new Map(bindings.map((binding) => [sessionBindingKey(binding), binding]))
-  const manual = reconcileLayout(orderSessionBindings(bindings, options.orderedKeys).map(sessionBindingKey), saved)
-  const sessionNode = (key: string): SessionTreeNode => ({ key, kind: 'session', binding: byKey.get(key)! })
+  const roomByKey = new Map(groupSessions.map((room) => [room.id, room]))
+  const rawKeys = [
+    ...bindings.map(sessionBindingKey),
+    ...groupSessions.map((room) => room.id),
+  ]
+  const manual = reconcileLayout(orderLeafKeys(rawKeys, options.orderedKeys), saved)
+  const leafNode = (key: string): SessionTreeNode => {
+    const room = roomByKey.get(key as GroupSessionId)
+    if (room) return { key: room.id, kind: 'room', groupSession: room }
+    return { key, kind: 'session', binding: byKey.get(key)! }
+  }
   const groups = new Map(manual.groups.map((group) => [group.id, group]))
-  const sorted = options.mode === 'manual' ? undefined
-    : new Map(sortSessionBindings(bindings, options).map((binding, index) => [sessionBindingKey(binding), index]))
+  const sorted = options.mode === 'manual' ? undefined : sortLeafKeys(bindings, groupSessions, options)
   const rank = (key: string) => sorted?.get(key) ?? 0
   const entries = manual.order.map((key): SessionListEntry => {
     const group = groups.get(key)
-    if (!group) return sessionNode(key)
-    const members = group.memberKeys.map(sessionNode)
+    if (!group) return leafNode(key)
+    const members = group.memberKeys.map(leafNode)
     if (sorted) members.sort((a, b) => rank(a.key) - rank(b.key))
     return { key, kind: 'group', group, members }
   })
   if (sorted) {
-    const label = (entry: SessionListEntry) => entry.kind === 'group' ? entry.group.title : sessionBindingTitle(entry.binding, options.titles)
+    const label = (entry: SessionListEntry) => entry.kind === 'group'
+      ? entry.group.title
+      : entry.kind === 'room'
+        ? entry.groupSession.title
+        : sessionBindingTitle(entry.binding, options.titles)
     const firstRank = (entry: SessionListEntry) => rank(entry.kind === 'group' ? entry.members[0].key : entry.key)
     entries.sort((a, b) => {
       if (options.mode === 'title-asc' || options.mode === 'title-desc') {
@@ -78,7 +213,12 @@ export function buildSessionTree(bindings: readonly SessionBinding[], options: S
 }
 
 export function treeSessionBindings(entries: readonly SessionListEntry[]): SessionBinding[] {
-  return entries.flatMap((entry) => entry.kind === 'group' ? entry.members.map((member) => member.binding) : [entry.binding])
+  const leafBindings = (node: SessionTreeNode): SessionBinding[] => node.kind === 'session' ? [node.binding] : []
+  return entries.flatMap((entry) => entry.kind === 'group' ? entry.members.flatMap(leafBindings) : leafBindings(entry))
+}
+
+export function treeSessionKeys(entries: readonly SessionListEntry[]): string[] {
+  return entries.flatMap((entry) => entry.kind === 'group' ? entry.members.map((member) => member.key) : [entry.key])
 }
 
 export function visibleSessionLayout(entries: readonly SessionListEntry[]): SessionGroupLayout {

@@ -10,7 +10,7 @@ import { sessionBindingKey } from './chat/sessionBindings'
 import type { SessionBinding } from './chat/sessionBindings'
 import { isGroupSessionKey } from '../shared/groupSessions'
 import type { GroupSessionId, GroupSessionRecord } from '../shared/groupSessions'
-import { buildSessionTree, treeSessionBindings } from './chat/sessionGroups'
+import { buildSessionTree, treeSessionBindings, treeSessionKeys } from './chat/sessionGroups'
 import { taskSessionLinks } from '../shared/sessionBindings'
 import { Dialog, Icon, IconButton } from './components/Primitives'
 import { TaskSidebar } from './components/TaskSidebar'
@@ -538,10 +538,13 @@ function Workbench({ workspaces, updates, updateSafetyError, repositorySetupOpen
   const switchSessionFromShortcut = useEffectEvent((event: KeyboardEvent) => {
     if (event.defaultPrevented || workspaces.busy || taskAgentOpen || !task
       || (!links.ready && groupSessions.loading) || document.querySelector('dialog[open]')) return
-    const cycleKeys = [
-      ...taskGroupSessions.map((item) => item.id),
-      ...taskBindings.map((binding) => sessionBindingKey(binding)),
-    ]
+    const cycleKeys = treeSessionKeys(buildSessionTree(bindings[task.id] ?? [], {
+      mode: taskSortMode(task.id),
+      orderedKeys: sessionOrders[task.id],
+      titles: sessionTitles.titles,
+      timestamps: sessionTitles.timestamps,
+      aliases,
+    }, sessionGroups[task.id], taskGroupSessions).entries)
     if (!cycleKeys.length) return
     event.preventDefault()
     if (cycleKeys.length === 1) return
@@ -1012,7 +1015,10 @@ function Workbench({ workspaces, updates, updateSafetyError, repositorySetupOpen
             groupSession: group,
             detailsOpen: anchor.detailsOpen,
             toggleDetails: anchor.toggleDetails,
-            beginRename: anchor.beginRename,
+            beginRename: () => {
+              selection.revealSessionGroup(sidebarTask.id, group.id)
+              setRenameSessionRequest((current) => ({ taskId: sidebarTask.id, key: group.id, id: (current?.id ?? 0) + 1 }))
+            },
             manageMembers: anchor.manageMembers,
             deleteGroup: anchor.deleteGroup,
           })

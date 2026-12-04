@@ -1,8 +1,6 @@
 import { Fragment, useEffect, useId, useMemo, useRef, useState } from 'react'
-import type { DragEvent as ReactDragEvent } from 'react'
 import { agentHostKey, agentProviderIcon, agentProviderLabel, inferAgentHostProvider } from '../../shared/agentHost'
 import type { AgentHostHistoryTransfer, AgentHostSession } from '../../shared/agentHost'
-import { GROUP_SESSION_LIMITS } from '../../shared/groupSessions'
 import type { GroupSessionId, GroupSessionRecord } from '../../shared/groupSessions'
 import { compareSessionNames, DEFAULT_SESSION_SORT_MODE, sessionBindingKey, sessionSortModes } from '../chat/sessionBindings'
 import type { SessionBinding, SessionBindings, SessionSortMode } from '../chat/sessionBindings'
@@ -10,7 +8,7 @@ import { buildSessionTree } from '../chat/sessionGroups'
 import type { SessionGroupLayout } from '../chat/sessionGroups'
 import { Icon, IconButton } from './Primitives'
 import { AgentHostCreationControls } from './AgentHostCreationControls'
-import { LinkedSessionTree, SESSION_BINDING_DRAG_MIME } from './LinkedSessionTree'
+import { LinkedSessionTree } from './LinkedSessionTree'
 import type { SessionExpandRequest, SessionRowContextAnchor } from './LinkedSessionTree'
 import type { SessionTimestamps, SessionTitleUpdate } from '../chat/useSessionTitles'
 import { machineLabel, useMachineAliases } from '../machineAliases'
@@ -157,28 +155,17 @@ function SessionSortMenu({ count, groupCount = 0, modes = sessionSortModes, valu
 export function AgentHostSessionsSidebar({ taskId, taskTitle, taskReady = false, bindings = {}, groupSessions = [], orderedKeys, sessionLayout, sortMode, activeKey, popoutKeys, provisional = false, awaitingSyncCount = 0, expandSession, renameSession, renameGroupSession, localOwnerId, busy = false, initialView = 'current', cachedTitles, sessionTimestamps, historyTransfers, titleCacheError, onTitles, onSelect, onSelectGroupSession, onSplit, onPopOut, onCreateGroupSession, onManageGroupMembers, onRenameGroupSession, onDeleteGroupSession, onGroupSessionContextMenu, onEmptyAreaContextMenu, onSessionContextMenu, onRenameSession, onLayoutChange, onSortMode, onSyncNow, onDetach, onLink, onCreated, onDevices, onClose }: Props) {
   const bridge = window.agentHost
   const aliases = useMachineAliases()
-  const [view, setView] = useState<SessionView>(() => expandSession || renameSession || renameGroupSession ? 'current' : initialView)
-  const [editingGroupId, setEditingGroupId] = useState<GroupSessionId | undefined>(() =>
-    renameGroupSession?.key.startsWith('room:') ? renameGroupSession.key as GroupSessionId : undefined,
-  )
-  const [seenRenameGroupId, setSeenRenameGroupId] = useState(renameGroupSession?.id)
-  if (renameGroupSession && renameGroupSession.id !== seenRenameGroupId) {
-    setSeenRenameGroupId(renameGroupSession.id)
-    if (renameGroupSession.key.startsWith('room:')) {
-      setEditingGroupId(renameGroupSession.key as GroupSessionId)
-      if (view !== 'current') setView('current')
-    }
-  }
-  const [expandedGroupDetails, setExpandedGroupDetails] = useState<Set<GroupSessionId>>(() => new Set())
+  const effectiveRenameRequest = renameGroupSession ?? renameSession
+  const [view, setView] = useState<SessionView>(() => expandSession || effectiveRenameRequest ? 'current' : initialView)
   const [confirmDeleteGroup, setConfirmDeleteGroup] = useState<GroupSessionRecord | undefined>()
   const [seenExpandId, setSeenExpandId] = useState(expandSession?.id)
   if (expandSession && expandSession.id !== seenExpandId) {
     setSeenExpandId(expandSession.id)
     if (view !== 'current') setView('current')
   }
-  const [seenRenameId, setSeenRenameId] = useState(renameSession?.id)
-  if (renameSession && renameSession.id !== seenRenameId) {
-    setSeenRenameId(renameSession.id)
+  const [seenRenameId, setSeenRenameId] = useState(effectiveRenameRequest?.id)
+  if (effectiveRenameRequest && effectiveRenameRequest.id !== seenRenameId) {
+    setSeenRenameId(effectiveRenameRequest.id)
     if (view !== 'current') setView('current')
   }
   const [localSortMode, setLocalSortMode] = useState<SessionSortMode>(DEFAULT_SESSION_SORT_MODE)
@@ -230,13 +217,14 @@ export function AgentHostSessionsSidebar({ taskId, taskTitle, taskReady = false,
     return result
   }, [sessions, sessionTimestamps])
   const linked = useMemo(() => (taskId ? bindings[taskId] ?? [] : []), [bindings, taskId])
+  const totalCount = linked.length + groupSessions.length
   const { entries, manual } = useMemo(() => buildSessionTree(linked, {
       mode: activeSortMode,
       orderedKeys,
       titles: mergedTitles,
       timestamps: mergedTimestamps,
       aliases,
-  }, sessionLayout), [linked, activeSortMode, orderedKeys, mergedTitles, mergedTimestamps, aliases, sessionLayout])
+  }, sessionLayout, groupSessions), [linked, groupSessions, activeSortMode, orderedKeys, mergedTitles, mergedTimestamps, aliases, sessionLayout])
   const detachmentChanged = Boolean(detach && !linked.some((item) => sessionBindingKey(item) === sessionBindingKey(detach)))
   useEffect(() => {
     let active = true
@@ -335,7 +323,7 @@ export function AgentHostSessionsSidebar({ taskId, taskTitle, taskReady = false,
     return decorated.map((item) => item.session)
   }, [view, sessions, location, localOwnerId, query, cachedTitles, aliases, mergedTimestamps, linkSortMode])
   return <aside className="sidebar session-sidebar" aria-label="Agent Host sessions">
-    <header className="panel-header"><div className="header-actions"><IconButton icon="refresh" label="Refresh Agent Host sessions" disabled={loading || operating} onClick={() => { setLoading(true); setSessions([]); setRevision((value) => value + 1) }} /><IconButton icon="layout-sidebar-left-off" label="Hide session sidebar" onClick={onClose} /></div></header>
+    <header className="panel-header"><div className="header-actions">{taskId && onCreateGroupSession && <IconButton icon="organization" label="New group session" title="New group session" disabled={busy || operating} onClick={() => onCreateGroupSession()} />}<IconButton icon="refresh" label="Refresh Agent Host sessions" disabled={loading || operating} onClick={() => { setLoading(true); setSessions([]); setRevision((value) => value + 1) }} /><IconButton icon="layout-sidebar-left-off" label="Hide session sidebar" onClick={onClose} /></div></header>
     <div className="session-task-context"><strong>{taskId ? `${taskId} - ${taskTitle ?? taskId}` : 'No task selected'}</strong></div>
     <div className="session-view-tabs" role="tablist" aria-label="Session management">
       {(['current', 'link', 'create'] as const).map((name, index) => <button type="button" key={name} role="tab" aria-selected={view === name} aria-controls="session-management-content" tabIndex={view === name ? 0 : -1} onClick={() => { setView(name); setError(undefined) }} onKeyDown={(event) => {
@@ -369,184 +357,38 @@ export function AgentHostSessionsSidebar({ taskId, taskTitle, taskReady = false,
       </section>}
       {view === 'current' && <>
         {taskId && !awaitingSyncCount && provisional && <p className="muted session-provisional-note" role="status"><Icon name="sync" /><span>Provisional session link — waiting for Git confirmation.</span></p>}
-        {taskId && onCreateGroupSession && (
-          <div className="group-sidebar-toolbar">
-            <button
-              type="button"
-              className="secondary-button group-create-sidebar-btn"
-              disabled={busy || operating}
-              onClick={() => onCreateGroupSession()}
-              title="Create a multi-session group chat room (or right-click any session)"
-            >
-              <Icon name="organization" />
-              <span>New Group Session</span>
-            </button>
-          </div>
-        )}
-        {taskId && groupSessions.length > 0 && (
-          <section className="group-sessions-section" aria-label={`Group sessions for ${taskId}`}>
-            <div className="group-sessions-section-header">
-              <span>GROUP SESSIONS</span>
-              <span className="group-sessions-count">{groupSessions.length}</span>
-            </div>
-            <ul role="tree" aria-label={`Group sessions list for ${taskId}`} className="task-list task-tree group-session-tree">
-              {groupSessions.map((group) => {
-                const isSelected = activeKey === group.id
-                const isEditing = editingGroupId === group.id
-                const detailsOpen = expandedGroupDetails.has(group.id)
-                const activeDeliveries = group.messages.reduce(
-                  (sum, msg) => sum + msg.deliveries.filter((d) => d.state === 'queued' || d.state === 'dispatching' || d.state === 'delivered').length,
-                  0,
-                )
-                const toggleDetails = () => {
-                  setExpandedGroupDetails((current) => {
-                    const next = new Set(current)
-                    if (next.has(group.id)) next.delete(group.id)
-                    else next.add(group.id)
-                    return next
-                  })
-                }
-                const startGroupDrag = (event: ReactDragEvent<HTMLElement>) => {
-                  if (isEditing || !event.dataTransfer) return
-                  event.dataTransfer.effectAllowed = 'move'
-                  event.dataTransfer.setData(SESSION_BINDING_DRAG_MIME, JSON.stringify({ taskId, key: group.id }))
-                }
-                return (
-                  <li
-                    key={group.id}
-                    role="treeitem"
-                    aria-label={`Group session ${group.title}`}
-                    aria-selected={isSelected}
-                    aria-expanded={detailsOpen}
-                    tabIndex={0}
-                    className="session-tree-item group-session-tree-item"
-                    onKeyDown={(event) => {
-                      if (event.target !== event.currentTarget) return
-                      if (event.key === 'Enter' || event.key === ' ') {
-                        event.preventDefault()
-                        onSelectGroupSession?.(group)
-                      } else if (event.key === 'F2' && onRenameGroupSession) {
-                        event.preventDefault()
-                        setEditingGroupId(group.id)
-                      } else if ((event.key === 'ContextMenu' || (event.key === 'F10' && event.shiftKey)) && onGroupSessionContextMenu) {
-                        event.preventDefault()
-                        const rect = event.currentTarget.getBoundingClientRect()
-                        onGroupSessionContextMenu(group, {
-                          x: Math.round(rect.left + 48),
-                          y: Math.round(rect.bottom - 4),
-                          detailsOpen,
-                          toggleDetails,
-                          beginRename: () => setEditingGroupId(group.id),
-                          manageMembers: onManageGroupMembers ? () => onManageGroupMembers(group) : undefined,
-                          deleteGroup: onDeleteGroupSession ? () => setConfirmDeleteGroup(group) : undefined,
-                        })
-                      }
-                    }}
-                  >
-                    <div
-                      className={`session-tree-row group-session-tree-row${isSelected ? ' is-selected' : ''}`}
-                      draggable={!isEditing || undefined}
-                      onDragStart={startGroupDrag}
-                      onContextMenu={!isEditing && onGroupSessionContextMenu ? (event) => {
-                        event.preventDefault()
-                        event.stopPropagation()
-                        onGroupSessionContextMenu(group, {
-                          x: event.clientX,
-                          y: event.clientY,
-                          detailsOpen,
-                          toggleDetails,
-                          beginRename: () => setEditingGroupId(group.id),
-                          manageMembers: onManageGroupMembers ? () => onManageGroupMembers(group) : undefined,
-                          deleteGroup: onDeleteGroupSession ? () => setConfirmDeleteGroup(group) : undefined,
-                        })
-                      } : undefined}
-                    >
-                      <span className="group-session-row-icon" aria-hidden="true">
-                        <Icon name="organization" />
-                      </span>
-                      {isEditing ? (
-                        <input
-                          type="text"
-                          className="session-name-input"
-                          aria-label="Group session name"
-                          maxLength={GROUP_SESSION_LIMITS.maxTitleLength}
-                          defaultValue={group.title}
-                          autoFocus
-                          onBlur={(event) => {
-                            const next = event.currentTarget.value.trim()
-                            setEditingGroupId(undefined)
-                            if (next && next !== group.title) void onRenameGroupSession?.(group.id, next)
-                          }}
-                          onKeyDown={(event) => {
-                            if (event.nativeEvent.isComposing) return
-                            if (event.key === 'Enter') {
-                              event.preventDefault()
-                              const next = event.currentTarget.value.trim()
-                              setEditingGroupId(undefined)
-                              if (next && next !== group.title) void onRenameGroupSession?.(group.id, next)
-                            } else if (event.key === 'Escape') {
-                              event.preventDefault()
-                              setEditingGroupId(undefined)
-                            }
-                          }}
-                        />
-                      ) : (
-                        <button
-                          type="button"
-                          tabIndex={-1}
-                          className="session-row group-session-row-btn"
-                          aria-label={`Open group session ${group.title}`}
-                          title={`${group.title} (${group.participants.map((p) => `@${p.handle}`).join(', ')})`}
-                          onClick={() => onSelectGroupSession?.(group)}
-                        >
-                          <div className="group-session-row-top">
-                            <strong>{group.title}</strong>
-                            <span className="group-row-pill">GROUP · {group.participants.length}</span>
-                          </div>
-                          <div className="group-session-row-sub">
-                            <span>{group.participants.map((p) => `@${p.handle}`).join(' · ')}</span>
-                            {activeDeliveries > 0 && (
-                              <span className="group-row-active-indicator">
-                                <Icon name="loading" className="codicon-modifier-spin" />
-                                <span>{activeDeliveries}</span>
-                              </span>
-                            )}
-                          </div>
-                        </button>
-                      )}
-                    </div>
-                    {detailsOpen && (
-                      <div className="session-details group-session-details" role="group" aria-label={`Details for ${group.title}`}>
-                        <dl>
-                          <dt>Type</dt><dd>Group Session (Single-track envelope)</dd>
-                          <dt>Room ID</dt><dd>{group.id}</dd>
-                          <dt>Members</dt><dd>{group.participants.map((p) => `@${p.handle} (${p.labelSnapshot})`).join(', ')}</dd>
-                          <dt>Messages</dt><dd>{group.messages.length}</dd>
-                        </dl>
-                        <div className="session-details-actions">
-                          {onManageGroupMembers && (
-                            <button type="button" className="secondary-button" onClick={() => onManageGroupMembers(group)}>
-                              <span>Members</span>
-                            </button>
-                          )}
-                          <button type="button" className="secondary-button" onClick={toggleDetails}>
-                            <span>Hide details</span>
-                          </button>
-                          {onDeleteGroupSession && (
-                            <button type="button" className="secondary-button session-unlink-button" onClick={() => setConfirmDeleteGroup(group)}>
-                              <Icon name="trash" />
-                              <span>Delete</span>
-                            </button>
-                          )}
-                        </div>
-                      </div>
-                    )}
-                  </li>
-                )
-              })}
-            </ul>
-          </section>
-        )}
+        {taskId && (totalCount > 1 || manual.groups.length > 0) && <SessionSortMenu count={totalCount} groupCount={manual.groups.length} value={activeSortMode} onChange={(next) => {
+          if (sortMode === undefined) setLocalSortMode(next)
+          onSortMode?.(next)
+        }} />}
+        {taskId && <LinkedSessionTree taskId={taskId} entries={entries} manualLayout={manual} activeKey={activeKey} popoutKeys={popoutKeys} expandSession={expandSession} renameSession={effectiveRenameRequest}
+          sessions={sessions} cachedTitles={cachedTitles} historyTransfers={historyTransfers} unlinkDisabled={!taskReady || awaitingSyncCount > 0 || busy || operating}
+          onSelect={onSelect}
+          onSelectGroupSession={onSelectGroupSession}
+          onSplit={onSplit}
+          onPopOut={onPopOut}
+          onCreateGroupSession={onCreateGroupSession}
+          onSessionContextMenu={onSessionContextMenu ? (binding, anchor) => onSessionContextMenu(binding, {
+            ...anchor,
+            unlink: onDetach && taskReady && awaitingSyncCount === 0 && !busy && !operating
+              ? () => { setDetach(binding); setError(undefined) }
+              : undefined,
+          }) : undefined}
+          onGroupSessionContextMenu={onGroupSessionContextMenu ? (group, anchor) => onGroupSessionContextMenu(group, {
+            ...anchor,
+            manageMembers: onManageGroupMembers ? () => onManageGroupMembers(group) : undefined,
+            deleteGroup: onDeleteGroupSession ? () => setConfirmDeleteGroup(group) : undefined,
+          }) : undefined}
+          onRenameSession={onRenameSession}
+          onRenameGroupSession={onRenameGroupSession}
+          onManageGroupMembers={onManageGroupMembers}
+          onDeleteGroupSession={onDeleteGroupSession ? (group) => setConfirmDeleteGroup(group) : undefined}
+          onLayoutChange={onLayoutChange ? (next, makeManual) => {
+            if (sortMode === undefined && makeManual) setLocalSortMode('manual')
+            onLayoutChange(next, makeManual)
+          } : undefined}
+          onUnlink={onDetach ? (binding) => { setDetach(binding); setError(undefined) } : undefined} />}
+        {!totalCount && !awaitingSyncCount && <p className="muted">{busy ? 'Loading task sessions...' : 'No sessions linked to this task.'}</p>}
         {confirmDeleteGroup && (
           <section className="session-inline-confirm" aria-label="Delete group session">
             <p>Delete group session &ldquo;{confirmDeleteGroup.title}&rdquo;? Member Agent Host sessions and their histories stay untouched.</p>
@@ -570,32 +412,6 @@ export function AgentHostSessionsSidebar({ taskId, taskTitle, taskReady = false,
             </div>
           </section>
         )}
-        {taskId && groupSessions.length > 0 && linked.length > 0 && (
-          <div className="group-sessions-section-header individual-sessions-header">
-            <span>INDIVIDUAL SESSIONS</span>
-            <span className="group-sessions-count">{linked.length}</span>
-          </div>
-        )}
-        {taskId && (linked.length > 1 || manual.groups.length > 0) && <SessionSortMenu count={linked.length} groupCount={manual.groups.length} value={activeSortMode} onChange={(next) => {
-          if (sortMode === undefined) setLocalSortMode(next)
-          onSortMode?.(next)
-        }} />}
-        {taskId && <LinkedSessionTree taskId={taskId} entries={entries} manualLayout={manual} activeKey={activeKey} popoutKeys={popoutKeys} expandSession={expandSession} renameSession={renameSession}
-          sessions={sessions} cachedTitles={cachedTitles} historyTransfers={historyTransfers} unlinkDisabled={!taskReady || awaitingSyncCount > 0 || busy || operating} onSelect={onSelect} onSplit={onSplit} onPopOut={onPopOut}
-          onCreateGroupSession={onCreateGroupSession}
-          onSessionContextMenu={onSessionContextMenu ? (binding, anchor) => onSessionContextMenu(binding, {
-            ...anchor,
-            unlink: onDetach && taskReady && awaitingSyncCount === 0 && !busy && !operating
-              ? () => { setDetach(binding); setError(undefined) }
-              : undefined,
-          }) : undefined}
-          onRenameSession={onRenameSession}
-          onLayoutChange={onLayoutChange ? (next, makeManual) => {
-            if (sortMode === undefined && makeManual) setLocalSortMode('manual')
-            onLayoutChange(next, makeManual)
-          } : undefined}
-          onUnlink={onDetach ? (binding) => { setDetach(binding); setError(undefined) } : undefined} />}
-        {!linked.length && !groupSessions.length && !awaitingSyncCount && <p className="muted">{busy ? 'Loading task sessions...' : 'No sessions linked to this task.'}</p>}
         {detach && <section className="session-inline-confirm" aria-label="Detach conversation"><p>Detach {detach.id} from {taskId}? Conversation history stays on its Host.</p>{detachmentChanged && <p role="alert">The task binding changed. Cancel and review the current sessions.</p>}<div className="session-sidebar-actions"><button type="button" className="secondary-button" disabled={operating} onClick={() => setDetach(undefined)}>Keep conversation</button><button type="button" className="primary-button" disabled={!taskReady || awaitingSyncCount > 0 || busy || operating || detachmentChanged} onClick={() => { void run(async () => { if (onDetach) await onDetach(detach); setDetach(undefined) }) }}>Detach session</button></div></section>}
       </>}
       {view === 'link' && <>

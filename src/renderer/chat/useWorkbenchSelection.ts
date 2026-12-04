@@ -9,12 +9,11 @@ import type { SessionGroupLayout } from './sessionGroups'
 
 const taskIdSchema = z.string().regex(/^T-[0-9]{4,}$/).max(128)
 const sessionLimit = 1000
-const sessionKeySchema = z.string().startsWith('ahp:').max(2048)
 const sessionSortSchema = z.enum(sessionSortModes)
 const sessionsSchema = z.unknown().refine((value) => value !== null && typeof value === 'object' && !Array.isArray(value)
   && Object.keys(value).length <= sessionLimit && Object.keys(value).every((key) => taskIdSchema.safeParse(key).success), 'Invalid remembered task sessions.')
   .pipe(z.record(taskIdSchema, workbenchSessionKeySchema.nullable()))
-const sessionOrderListSchema = z.array(sessionKeySchema).min(1).max(sessionLimit)
+const sessionOrderListSchema = z.array(workbenchSessionKeySchema).min(1).max(sessionLimit)
   .refine((keys) => new Set(keys).size === keys.length, 'Duplicate ordered sessions.')
 const sessionOrdersSchema = z.unknown().refine((value) => value !== null && typeof value === 'object' && !Array.isArray(value)
   && Object.keys(value).length <= sessionLimit && Object.keys(value).every((key) => taskIdSchema.safeParse(key).success), 'Invalid remembered session orders.')
@@ -24,7 +23,7 @@ const sessionSortsSchema = z.unknown().refine((value) => value !== null && typeo
   .pipe(z.record(taskIdSchema, sessionSortSchema))
 const groupIdSchema = z.templateLiteral(['grp:', z.uuid()])
 const sessionGroupLayoutSchema = z.object({
-  order: z.array(z.union([sessionKeySchema, groupIdSchema])).min(1).max(sessionLimit),
+  order: z.array(z.union([workbenchSessionKeySchema, groupIdSchema])).min(1).max(sessionLimit),
   groups: z.array(z.object({
     id: groupIdSchema, title: z.string().trim().min(1).max(MAX_SESSION_GROUP_NAME),
     collapsed: z.boolean(), memberKeys: sessionOrderListSchema,

@@ -2,10 +2,21 @@ import { useEffect, useId, useRef, useState } from 'react'
 import type { DragEvent, KeyboardEvent } from 'react'
 import { agentHostKey, agentProviderIcon, agentProviderLabel, inferAgentHostProvider, MAX_SESSION_TITLE_LENGTH } from '../../shared/agentHost'
 import type { AgentHostHistoryTransfer, AgentHostSession } from '../../shared/agentHost'
+import { GROUP_SESSION_LIMITS } from '../../shared/groupSessions'
+import type { GroupSessionId, GroupSessionRecord } from '../../shared/groupSessions'
 import { sessionBindingTitle } from '../chat/sessionBindings'
 import type { SessionBinding } from '../chat/sessionBindings'
 import { MAX_SESSION_GROUP_NAME, moveSessionNode, ungroupSessions, visibleSessionLayout } from '../chat/sessionGroups'
-import type { SessionDropTarget, SessionGroup, SessionGroupLayout, SessionGroupNode, SessionListEntry, SessionTreeNode } from '../chat/sessionGroups'
+import type {
+  GroupSessionLeaf,
+  SessionBindingLeaf,
+  SessionDropTarget,
+  SessionGroup,
+  SessionGroupLayout,
+  SessionGroupNode,
+  SessionListEntry,
+  SessionTreeNode,
+} from '../chat/sessionGroups'
 import { machineLabel, useMachineAliases } from '../machineAliases'
 import { readLayout } from '../layout'
 import { Icon, IconButton } from './Primitives'
@@ -40,11 +51,16 @@ interface Props {
   historyTransfers?: Readonly<Record<string, AgentHostHistoryTransfer>>
   unlinkDisabled: boolean
   onSelect?(binding: SessionBinding): void
+  onSelectGroupSession?(group: GroupSessionRecord): void
   onSplit?(binding: SessionBinding, direction?: 'right' | 'down'): void
   onPopOut?(binding: SessionBinding): void
   onCreateGroupSession?(seedBinding?: SessionBinding): void
   onSessionContextMenu?(binding: SessionBinding, anchor: SessionRowContextAnchor): void
+  onGroupSessionContextMenu?(group: GroupSessionRecord, anchor: SessionRowContextAnchor & { readonly beginRename: () => void }): void
   onRenameSession?(binding: SessionBinding, nextName: string | null): void
+  onRenameGroupSession?(groupId: GroupSessionId, nextName: string): Promise<void> | void
+  onManageGroupMembers?(group: GroupSessionRecord): void
+  onDeleteGroupSession?(group: GroupSessionRecord): void
   onLayoutChange?(layout: SessionGroupLayout, makeManual: boolean): void
   onUnlink?(binding: SessionBinding): void
 }
@@ -88,7 +104,31 @@ function InlineNameEditor({ title, label, maxLength, className, onFinish }: {
     }} />
 }
 
-export function LinkedSessionTree({ taskId, entries, manualLayout, activeKey, popoutKeys, expandSession, renameSession, sessions, cachedTitles, historyTransfers, unlinkDisabled, onSelect, onSplit, onCreateGroupSession, onSessionContextMenu, onRenameSession, onLayoutChange, onUnlink }: Props) {
+export function LinkedSessionTree({
+  taskId,
+  entries,
+  manualLayout,
+  activeKey,
+  popoutKeys,
+  expandSession,
+  renameSession,
+  sessions,
+  cachedTitles,
+  historyTransfers,
+  unlinkDisabled,
+  onSelect,
+  onSelectGroupSession,
+  onSplit,
+  onCreateGroupSession,
+  onSessionContextMenu,
+  onGroupSessionContextMenu,
+  onRenameSession,
+  onRenameGroupSession,
+  onManageGroupMembers,
+  onDeleteGroupSession,
+  onLayoutChange,
+  onUnlink,
+}: Props) {
   const aliases = useMachineAliases()
   const [expansion, setExpansion] = useState(() => ({ keys: new Set(expandSession ? [expandSession.key] : []), request: expandSession?.id }))
   if (expandSession && expandSession.id !== expansion.request) {
@@ -161,20 +201,20 @@ export function LinkedSessionTree({ taskId, entries, manualLayout, activeKey, po
     if (suppressClick.current) setTimeout(() => { if (!drag.current) suppressClick.current = false }, 0)
   }
   function startDrag(event: DragEvent<HTMLDivElement>, entry: SessionListEntry): void {
-    const canDragSessionToSplit = entry.kind === 'session' && Boolean(onSplit)
-    if ((!canArrange && !canDragSessionToSplit) || editing || !(event.target instanceof Element) || event.target.closest('.icon-button, input')) {
+    const canDragLeafToSplit = entry.kind !== 'group' && Boolean(onSplit)
+    if ((!canArrange && !canDragLeafToSplit) || editing || !(event.target instanceof Element) || event.target.closest('.icon-button, input')) {
       event.preventDefault()
       return
     }
     const { key } = entry
-    drag.current = { key, ...(entry.kind === 'session' ? { groupId: `grp:${crypto.randomUUID()}` } : {}) }
+    drag.current = { key, ...(entry.kind !== 'group' ? { groupId: `grp:${crypto.randomUUID()}` } : {}) }
     suppressClick.current = true
     setDragged(key)
     setMarker(undefined)
     if (event.dataTransfer) {
       event.dataTransfer.effectAllowed = 'move'
       if (canArrange) event.dataTransfer.setData(SESSION_DRAG_MIME, key)
-      if (entry.kind === 'session') {
+      if (entry.kind !== 'group') {
         event.dataTransfer.setData(SESSION_BINDING_DRAG_MIME, JSON.stringify({ taskId, key }))
       }
       const rect = event.currentTarget.getBoundingClientRect()
@@ -277,7 +317,7 @@ export function LinkedSessionTree({ taskId, entries, manualLayout, activeKey, po
       case 'Home': destination = rows[0]?.entry.key; break
       case 'End': destination = rows.at(-1)?.entry.key; break
       case 'ArrowRight':
-        if (entry.kind === 'session') showDetails(key, true)
+        if (entry.kind !== 'group') showDetails(key, true)
         else if (isOpen(entry.group)) destination = entry.members[0]?.key
         else toggleGroup(entry.group)
         break
@@ -287,7 +327,11 @@ export function LinkedSessionTree({ taskId, entries, manualLayout, activeKey, po
         else destination = parent?.key
         break
       case 'Enter':
-      case ' ': if (entry.kind === 'group') toggleGroup(entry.group); else onSelect?.(entry.binding); break
+      case ' ':
+        if (entry.kind === 'group') toggleGroup(entry.group)
+        else if (entry.kind === 'room') onSelectGroupSession?.(entry.groupSession)
+        else onSelect?.(entry.binding)
+        break
       case 'ContextMenu':
       case 'F10':
         if (event.key === 'F10' && !event.shiftKey) return
@@ -301,11 +345,22 @@ export function LinkedSessionTree({ taskId, entries, manualLayout, activeKey, po
             rect ? Math.round(rect.left + Math.min(80, rect.width * 0.4)) : 120,
             rect ? Math.round(rect.bottom - 4) : 120,
           )
+        } else if (entry.kind === 'room') {
+          event.preventDefault()
+          event.stopPropagation()
+          const rect = elements.current.get(key)?.firstElementChild?.getBoundingClientRect()
+          openRoomRowMenu(
+            key,
+            entry.groupSession,
+            rect ? Math.round(rect.left + Math.min(80, rect.width * 0.4)) : 120,
+            rect ? Math.round(rect.bottom - 4) : 120,
+          )
         }
         return
       case 'F2':
         if (entry.kind === 'group' && onLayoutChange) setEditing(key)
         else if (entry.kind === 'session' && onRenameSession) setEditing(key)
+        else if (entry.kind === 'room' && onRenameGroupSession) setEditing(key)
         else return
         break
       default: return
@@ -334,8 +389,30 @@ export function LinkedSessionTree({ taskId, entries, manualLayout, activeKey, po
       unlink: onUnlink && !unlinkDisabled ? () => onUnlink(binding) : undefined,
     })
   }
+
+  function openRoomRowMenu(key: string, groupSession: GroupSessionRecord, x: number, y: number): void {
+    const detailsOpen = expansion.keys.has(key)
+    const toggleDetails = () => showDetails(key, !detailsOpen)
+    const beginRename = () => setEditing(key)
+    if (onGroupSessionContextMenu) {
+      onGroupSessionContextMenu(groupSession, { x, y, detailsOpen, toggleDetails, beginRename })
+      return
+    }
+    setLocalMenu({
+      x,
+      y,
+      groupId: 'sidebar-local',
+      taskId,
+      groupSession,
+      detailsOpen,
+      toggleDetails,
+      beginRename: onRenameGroupSession ? beginRename : undefined,
+      manageMembers: onManageGroupMembers ? () => onManageGroupMembers(groupSession) : undefined,
+      deleteGroup: onDeleteGroupSession ? () => onDeleteGroupSession(groupSession) : undefined,
+    })
+  }
   function dropPosition(key: string) { return dragged && byKey.has(dragged) && marker?.key === key ? marker.position : undefined }
-  function renderSession(node: SessionTreeNode, parent?: SessionGroupNode) {
+  function renderSession(node: SessionBindingLeaf, parent?: SessionGroupNode) {
     const { key, binding } = node
     const hostKey = agentHostKey(binding.agentHost)
     const discovered = discoveredSessions.get(hostKey)
@@ -431,11 +508,107 @@ export function LinkedSessionTree({ taskId, entries, manualLayout, activeKey, po
       </div>}
     </li>
   }
+  function renderRoom(node: GroupSessionLeaf, parent?: SessionGroupNode) {
+    const { key, groupSession } = node
+    const label = groupSession.title
+    const open = expansion.keys.has(key)
+    const renaming = editing === key
+    const detailsId = `${detailsPrefix}-${rowIndices.get(key)}`
+    const position = dropPosition(key)
+    const dropHint = position === 'group' ? 'Create group' : position === 'into' ? 'Add to group' : undefined
+    const canDragRow = !renaming && (canArrange || Boolean(onSplit))
+    const activeDeliveries = groupSession.messages.reduce(
+      (sum, msg) => sum + msg.deliveries.filter((d) => d.state === 'queued' || d.state === 'dispatching' || d.state === 'delivered').length,
+      0,
+    )
+    const participantSummary = groupSession.participants.map((p) => `@${p.handle}`).join(', ')
+    const countLabel = `${groupSession.participants.length} ${groupSession.participants.length === 1 ? 'session' : 'sessions'}`
+    const metadataRow = (
+      <span className="session-machine" title={`Group · ${participantSummary}`}>
+        <span className="session-harness">
+          <Icon name="organization" />
+          <span>Group</span>
+        </span>
+        <span className="session-meta-sep" aria-hidden="true">·</span>
+        <span className="session-machine-name" title={participantSummary}>
+          {activeDeliveries > 0 ? `${activeDeliveries} responding` : countLabel}
+        </span>
+      </span>
+    )
+    return <li key={key} role="treeitem" className="session-tree-item" data-session-key={key} data-drop={position}
+      aria-label={label} aria-description={groupSession.id} aria-selected={key === activeKey} aria-expanded={open} aria-level={parent ? 2 : 1}
+      aria-keyshortcuts={onRenameGroupSession ? 'F2' : undefined}
+      tabIndex={tabStop === key ? 0 : -1} ref={refFor(key)}
+      onFocus={(event) => { if (event.target === event.currentTarget) setFocused(key) }} onKeyDown={(event) => navigate(event, byKey.get(key)!)}>
+      <div className={`session-tree-row ${key === activeKey ? 'is-selected' : ''}`}
+        data-dragging={dragged === key || undefined} draggable={canDragRow || undefined}
+        onDragStart={(event) => startDrag(event, node)} onDragEnd={clearDrag}
+        onContextMenu={!renaming ? (event) => {
+          event.preventDefault()
+          event.stopPropagation()
+          focus(key)
+          openRoomRowMenu(key, groupSession, event.clientX, event.clientY)
+        } : undefined}>
+        {canArrange && <span className="session-drag-grip" aria-hidden="true"><Icon name="gripper" /></span>}
+        {renaming ? <div className="session-row session-row-editing">
+          <InlineNameEditor
+            title={label}
+            label="Group session name"
+            maxLength={GROUP_SESSION_LIMITS.maxTitleLength}
+            className="session-name-input"
+            onFinish={(value, restoreFocus) => {
+              setEditing(undefined)
+              if (value !== undefined) {
+                const next = value.trim()
+                if (next && next !== label) void onRenameGroupSession?.(groupSession.id, next)
+              }
+              if (restoreFocus) requestAnimationFrame(() => focus(key))
+            }}
+          />
+          {metadataRow}
+        </div> : <button type="button" tabIndex={-1} className="session-row" draggable={canDragRow || undefined} aria-label={`Open ${label}`} title={label}
+          onClick={() => { if (suppressClick.current) return; focus(key); onSelectGroupSession?.(groupSession) }}>
+          <strong>{label}</strong>
+          {dropHint ? <span className="session-drop-hint"><Icon name="add" />{dropHint}</span> : metadataRow}
+        </button>}
+      </div>
+      {open && <div id={detailsId} className="session-details" role="group" aria-label={`Details for ${label}`}>
+        <dl>
+          <dt>Title</dt><dd>{label}</dd>
+          <dt>Harness</dt><dd>Group</dd>
+          <dt>Room</dt><dd>{groupSession.id}</dd>
+          <dt>Members</dt><dd>{groupSession.participants.map((p) => `@${p.handle} (${p.labelSnapshot})`).join(', ')}</dd>
+          <dt>Messages</dt><dd>{groupSession.messages.length}</dd>
+          {key === activeKey && <><dt>Selection</dt><dd>Current session</dd></>}
+        </dl>
+        <div className="session-details-actions">
+          {onManageGroupMembers && (
+            <button type="button" className="secondary-button" onClick={() => onManageGroupMembers(groupSession)}>
+              <span>Members</span>
+            </button>
+          )}
+          <button type="button" className="secondary-button" aria-label={`Hide details for ${label}`} onClick={() => showDetails(key, false)}>
+            <span>Hide details</span>
+          </button>
+          {onDeleteGroupSession && (
+            <button type="button" className="secondary-button session-unlink-button" aria-label={`Delete ${label}`} disabled={unlinkDisabled} onClick={() => onDeleteGroupSession(groupSession)}>
+              <Icon name="trash" /><span>Delete</span>
+            </button>
+          )}
+        </div>
+      </div>}
+    </li>
+  }
+
+  function renderLeaf(node: SessionTreeNode, parent?: SessionGroupNode) {
+    return node.kind === 'room' ? renderRoom(node, parent) : renderSession(node, parent)
+  }
+
   function renderGroup(node: SessionGroupNode) {
     const { key, group, members } = node
     const open = isOpen(group)
     const selected = !open && activeParent?.key === key
-    const syncing = !open && members.filter(({ binding }) => historyTransfers?.[agentHostKey(binding.agentHost)]).length
+    const syncing = !open && members.filter((member) => member.kind === 'session' && historyTransfers?.[agentHostKey(member.binding.agentHost)]).length
     const renaming = editing === key
     const drop = dropPosition(key)
     const showGrip = canArrange && entries.length > 1
@@ -471,14 +644,14 @@ export function LinkedSessionTree({ taskId, entries, manualLayout, activeKey, po
           <span className="session-group-count" aria-hidden="true">{members.length}</span>
         </>}
       </div>
-      {open && <ul role="group" className="session-group-members">{members.map((member) => renderSession(member, node))}</ul>}
+      {open && <ul role="group" className="session-group-members">{members.map((member) => renderLeaf(member, node))}</ul>}
     </li>
   }
 
   return <>
     <ul role="tree" aria-label={`Sessions for ${taskId}`} aria-keyshortcuts={canArrange ? 'Alt+ArrowUp Alt+ArrowDown' : undefined}
       className="task-list task-tree session-tree" onDragOver={dragOver} onDragLeave={dragLeave} onDrop={drop}>
-      {entries.map((entry) => entry.kind === 'group' ? renderGroup(entry) : renderSession(entry))}
+      {entries.map((entry) => entry.kind === 'group' ? renderGroup(entry) : renderLeaf(entry))}
     </ul>
     {localMenu && <SessionContextMenu
       target={localMenu}
@@ -488,6 +661,8 @@ export function LinkedSessionTree({ taskId, entries, manualLayout, activeKey, po
       canSwap={false}
       allowOpenWindow={false}
       onCreateGroupSession={onCreateGroupSession ? () => onCreateGroupSession(localMenu.binding) : undefined}
+      onManageGroupMembers={localMenu.manageMembers}
+      onDeleteGroupSession={localMenu.deleteGroup}
       onRename={localMenu.beginRename}
       onToggleDetails={localMenu.toggleDetails}
       onUnlink={localMenu.unlink}
