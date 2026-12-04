@@ -490,4 +490,43 @@ describe('Single-Track Envelope Group Sessions service', () => {
       expect(latest.messages[1].text).toBe('是我运行在 Runner4 上。')
     })
   })
+
+  it('delivers image-only and text+image messages in Group Sessions with native AHP image attachments to every target member', async () => {
+    const f = await createMultiSessionGroupFixture()
+    const service = f.createService()
+    const validPng = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jMpoAAAAASUVORK5CYII='
+
+    const room = await service.create(f.workspaceRoot, {
+      taskId: 'T-0002',
+      title: 'UI Screenshot Review',
+      participants: [
+        { handle: 'dev', taskId: 'T-0002', target: f.devTarget, label: 'Dev Session' },
+        { handle: 'test', taskId: 'T-0003', target: f.testTarget, label: 'Test Session' },
+      ],
+    })
+
+    const imageId = randomUUID()
+    const updated = await service.sendMessage(f.workspaceRoot, {
+      groupId: room.id,
+      messageId: randomUUID(),
+      text: '',
+      images: [{ id: imageId, name: 'bug-screenshot.png', mimeType: 'image/png', data: validPng }],
+    })
+
+    expect(updated.messages).toHaveLength(1)
+    expect(updated.messages[0].text).toBe('')
+    expect(updated.messages[0].images).toHaveLength(1)
+    expect(updated.messages[0].images?.[0].name).toBe('bug-screenshot.png')
+
+    // Both member sessions receive the single-track envelope AND the native embedded image attachment!
+    expect(f.hostDev.dispatches).toHaveLength(1)
+    expect(f.hostTest.dispatches).toHaveLength(1)
+    const devDispatch = f.hostDev.dispatches[0] as { message: { text: string; attachments?: Array<{ label?: string; data?: string }> } }
+    expect(devDispatch.message.text).toContain('[Attached 1 image: bug-screenshot.png]')
+    expect(devDispatch.message.attachments).toHaveLength(1)
+    expect(devDispatch.message.attachments?.[0]).toMatchObject({
+      label: 'bug-screenshot.png',
+      data: validPng,
+    })
+  })
 })

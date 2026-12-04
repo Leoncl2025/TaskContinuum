@@ -554,9 +554,14 @@ describe('SessionCollaborationService and gateway provenance', () => {
     const api = service.forWorkspace(f.workspaceRoot)
 
     f.remoteHost.historyText(1, 'Remote fixture response')
+    const localRef = formatCollaborationTargetRef(taskId, f.localTarget)
     const targetRef = formatCollaborationTargetRef(taskId, f.remoteTarget)
-    // The local binding has no owner receipt, even though it is in the repository.
-    const expected = { sessions: [{ targetRef, location: 'remote' }] }
+    const expected = {
+      sessions: [
+        { targetRef: localRef, location: 'local' },
+        { targetRef, location: 'remote' },
+      ],
+    }
     await expect(api.listSessions({ taskId })).resolves.toMatchObject(expected)
     await expect(api.listSessions({})).resolves.toMatchObject(expected)
     expect(transport).not.toHaveBeenCalled()
@@ -564,8 +569,11 @@ describe('SessionCollaborationService and gateway provenance', () => {
       targetRef, turns: [{ responseText: 'Remote fixture response' }],
     })
 
-    const unconfirmedRef = formatCollaborationTargetRef(taskId, f.localTarget)
-    await expect(api.readContext({ targetRef: unconfirmedRef, limit: 1, detail: 'summary' })).rejects.toMatchObject({ code: 'ACCESS_DENIED' })
+    const unlinkedRef = formatCollaborationTargetRef(taskId, {
+      ...f.localTarget,
+      sessionId: 'copilotcli:/unlinked-session',
+    })
+    await expect(api.readContext({ targetRef: unlinkedRef, limit: 1, detail: 'summary' })).rejects.toMatchObject({ code: 'NOT_FOUND' })
 
     const messageId = randomUUID()
     await expect(api.sendMessage({ targetRef, messageId, text: 'Hi' })).resolves.toMatchObject({

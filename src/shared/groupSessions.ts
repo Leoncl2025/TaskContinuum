@@ -1,5 +1,6 @@
 import { z } from 'zod'
-import { MAX_CHAT_TEXT_LENGTH } from './chatAttachments'
+import { chatImageAttachmentsSchema, MAX_CHAT_TEXT_LENGTH } from './chatAttachments'
+import type { ChatImageAttachment } from './chatAttachments'
 import {
   collaborationOwnerSchema,
   collaborationTargetSchema,
@@ -17,7 +18,7 @@ export const GROUP_SESSION_LIMITS = {
   maxContextDeltaChars: 12_000,
   maxInputMessageLength: 24_000,
   maxAgentHops: 4,
-  maxStorageBytes: 4 * 1024 * 1024,
+  maxStorageBytes: 32 * 1024 * 1024,
 } as const
 
 export const DEFAULT_GROUP_SESSION_TITLE = 'Group session'
@@ -130,11 +131,12 @@ export const groupSessionMessageSchema = z.object({
   seq: z.number().int().positive(),
   createdAt: z.iso.datetime(),
   sender: groupMessageSenderSchema,
-  text: z.string().min(1).max(MAX_CHAT_TEXT_LENGTH),
+  text: z.string().max(MAX_CHAT_TEXT_LENGTH),
+  images: chatImageAttachmentsSchema.optional(),
   mentions: z.array(groupParticipantHandleSchema).max(GROUP_SESSION_LIMITS.maxParticipants),
   hop: z.number().int().nonnegative().max(32),
   deliveries: z.array(groupMessageDeliverySchema).max(GROUP_SESSION_LIMITS.maxParticipants),
-}).strict()
+}).strict().refine((msg) => Boolean(msg.text.trim().length > 0 || msg.images?.length), 'Group message must contain text or at least one image.')
 export type GroupSessionMessage = z.infer<typeof groupSessionMessageSchema>
 
 export const groupSessionRecordSchema = z.object({
@@ -171,10 +173,11 @@ export type UpdateGroupParticipantsRequest = z.infer<typeof updateGroupParticipa
 export const sendGroupMessageRequestSchema = z.object({
   groupId: groupSessionIdSchema,
   messageId: z.uuid(),
-  text: z.string().trim().min(1).max(GROUP_SESSION_LIMITS.maxInputMessageLength),
+  text: z.string().trim().max(GROUP_SESSION_LIMITS.maxInputMessageLength),
+  images: chatImageAttachmentsSchema.optional(),
   senderDisplayName: z.string().trim().min(1).max(80).optional(),
   explicitRecipients: z.array(groupParticipantHandleSchema).min(1).max(GROUP_SESSION_LIMITS.maxParticipants).optional(),
-}).strict()
+}).strict().refine((req) => Boolean(req.text.length > 0 || req.images?.length), 'Enter a message or attach an image.')
 export type SendGroupMessageRequest = z.infer<typeof sendGroupMessageRequestSchema>
 
 export const resumeGroupDeliveryRequestSchema = z.object({
@@ -347,14 +350,20 @@ export function describeGroupSender(sender: GroupMessageSender): string {
 export interface GroupEnvelopeBuildInput {
   readonly group: Pick<GroupSessionRecord, 'id' | 'taskId' | 'title' | 'participants'>
   readonly recipient: Pick<GroupSessionParticipant, 'handle' | 'labelSnapshot'>
-  readonly unreadContext: readonly Pick<GroupSessionMessage, 'seq' | 'sender' | 'text'>[]
-  readonly currentMessage: Pick<GroupSessionMessage, 'seq' | 'sender' | 'text'>
+  readonly unreadContext: readonly Pick<GroupSessionMessage, 'seq' | 'sender' | 'text' | 'images'>[]
+  readonly currentMessage: Pick<GroupSessionMessage, 'seq' | 'sender' | 'text' | 'images'>
   readonly replyOptional?: boolean
 }
 
 const ENVELOPE_HEADER_PREFIX = '[TaskContinuum Group Session · '
 const ENVELOPE_CURRENT_HEADING_REGEX = /^Current message \(#(\d+) from ([^\n]+)\):\n/m
 const ENVELOPE_REPLY_FOOTER_MARKER = '\n\n---\nReply instructions (Group Session '
+
+function formatAttachmentNote(images: readonly ChatImageAttachment[] | undefined): string {
+  if (!images?.length) return ''
+  const names = images.map((img) => img.name).join(', ')
+  return `[Attached ${images.length} image${images.length === 1 ? '' : 's'}: ${names}]`
+}
 
 export function formatGroupSingleTrackEnvelope(input: GroupEnvelopeBuildInput): string {
   const safeTitle = sanitizeHeaderSegment(input.group.title)
@@ -373,7 +382,9 @@ export function formatGroupSingleTrackEnvelope(input: GroupEnvelopeBuildInput): 
     let usedChars = 0
     for (let index = selected.length - 1; index >= 0; index--) {
       const item = selected[index]
-      const condensed = item.text.length > 1_200 ? `${item.text.slice(0, 1_199)}…` : item.text
+      const imageNote = formatAttachmentNote(item.images)
+      const rawText = item.text && imageNote ? `${item.text} ${imageNote}` : (item.text || imageNote)
+      const condensed = rawText.length > 1_200 ? `${rawText.slice(0, 1_199)}…` : rawText
       const line = `- [#${item.seq} ${describeGroupSender(item.sender)}]: ${condensed}`
       if (lines.length > 0 && usedChars + line.length > GROUP_SESSION_LIMITS.maxContextDeltaChars) break
       usedChars += line.length
@@ -395,9 +406,12 @@ export function formatGroupSingleTrackEnvelope(input: GroupEnvelopeBuildInput): 
 
   const overhead = header.length + roster.length + contextBlock.length + footer.length + senderLabel.length + 120
   const maxBodyChars = Math.max(1_000, MAX_CHAT_TEXT_LENGTH - overhead)
-  const body = input.currentMessage.text.length > maxBodyChars
-    ? `${input.currentMessage.text.slice(0, maxBodyChars - 1)}…`
-    : input.currentMessage.text
+  const effectiveCurrentText = input.currentMessage.text.trim()
+    ? input.currentMessage.text
+    : (formatAttachmentNote(input.currentMessage.images) || '[Attached image]')
+  const body = effectiveCurrentText.length > maxBodyChars
+    ? `${effectiveCurrentText.slice(0, maxBodyChars - 1)}…`
+    : effectiveCurrentText
 
   return `${header}\nParticipants: ${roster}${contextBlock}\nCurrent message (#${input.currentMessage.seq} from ${senderLabel}):\n${body}${footer}`
 }

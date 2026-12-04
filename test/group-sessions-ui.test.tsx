@@ -14,6 +14,7 @@ import { useWorkbenchSelection } from '../src/renderer/chat/useWorkbenchSelectio
 import { AgentHostPanel } from '../src/renderer/components/AgentHostPanel'
 import { AgentHostSessionsSidebar } from '../src/renderer/components/AgentHostSessionsSidebar'
 import { GroupSessionDialog } from '../src/renderer/components/GroupSessionDialog'
+import { GroupSessionPanel } from '../src/renderer/components/GroupSessionPanel'
 import { PaneWorkspaceGrid } from '../src/renderer/components/PaneWorkspaceGrid'
 import { SessionContextMenu } from '../src/renderer/components/SessionContextMenu'
 import { TaskSidebar } from '../src/renderer/components/TaskSidebar'
@@ -542,5 +543,88 @@ describe('Group Sessions UI: right-click creation, visual distinction, and singl
     expect(ungroupedLayout.groups).toHaveLength(0)
     expect(ungroupedLayout.order).toEqual([devKey, roomId, testKey])
     reloaded.unmount()
+  })
+
+  it('attaches images via file picker in GroupSessionPanel, allows image-only send, and renders message thumbnails', async () => {
+    const user = userEvent.setup()
+    const { devBinding, testBinding } = createMockBindings()
+    const groupId: GroupSessionId = `room:${crypto.randomUUID()}`
+    const validPngBase64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jMpoAAAAASUVORK5CYII='
+    const pngBytes = Uint8Array.from(atob(validPngBase64), (ch) => ch.charCodeAt(0))
+    const pngFile = new File([pngBytes], 'ui-mockup.png', { type: 'image/png' })
+
+    const initialGroup: GroupSessionRecord = {
+      id: groupId,
+      taskId: 'T-0002',
+      title: 'Design Sync',
+      createdAt: '2026-04-18T10:00:00.000Z',
+      updatedAt: '2026-04-18T10:00:00.000Z',
+      nextSeq: 1,
+      participants: [
+        { handle: 'dev', taskId: 'T-0002', target: devBinding.agentHost, labelSnapshot: 'Dev', lastDeliveredSeq: 0 },
+        { handle: 'test', taskId: 'T-0002', target: testBinding.agentHost, labelSnapshot: 'Test', lastDeliveredSeq: 0 },
+      ],
+      messages: [],
+    }
+
+    const onSendMessage = vi.fn(async (req) => ({
+      ...initialGroup,
+      nextSeq: 2,
+      messages: [{
+        id: req.messageId,
+        seq: 1,
+        createdAt: '2026-04-18T10:01:00.000Z',
+        sender: { kind: 'user' as const, displayName: 'Leon' },
+        text: req.text,
+        images: req.images,
+        mentions: ['dev', 'test'],
+        hop: 0,
+        deliveries: [],
+      }],
+    }))
+
+    function ImageGroupHarness() {
+      const [groupState, setGroupState] = useState(initialGroup)
+      return (
+        <GroupSessionPanel
+          task={fixtureTasks[1]}
+          group={groupState}
+          onSendMessage={async (req) => {
+            const next = await onSendMessage(req)
+            setGroupState(next)
+            return next
+          }}
+          onResumeDelivery={vi.fn(async () => groupState)}
+          onClose={() => {}}
+        />
+      )
+    }
+
+    render(<ImageGroupHarness />)
+
+    // Attach image button & hidden file input are present in GroupSessionPanel composer
+    expect(screen.getByRole('button', { name: 'Attach images' })).toBeEnabled()
+    const sendBtn = screen.getByRole('button', { name: 'Send to Design Sync' })
+    expect(sendBtn).toBeDisabled()
+
+    await user.upload(screen.getByLabelText('Image files'), pngFile)
+    expect(await screen.findByRole('button', { name: 'Preview ui-mockup.png' })).toBeInTheDocument()
+
+    // Image-only send (with empty draft text) is enabled!
+    expect(sendBtn).toBeEnabled()
+    await user.click(sendBtn)
+
+    expect(onSendMessage).toHaveBeenCalledOnce()
+    expect(onSendMessage.mock.calls[0][0].text).toBe('')
+    expect(onSendMessage.mock.calls[0][0].images).toHaveLength(1)
+    expect(onSendMessage.mock.calls[0][0].images?.[0]).toMatchObject({
+      name: 'ui-mockup.png',
+      mimeType: 'image/png',
+      data: validPngBase64,
+    })
+
+    // Sent image renders inside the message bubble in the chat log
+    const log = screen.getByRole('log', { name: 'Messages in Design Sync' })
+    expect(await within(log).findByRole('button', { name: 'Preview ui-mockup.png' })).toBeInTheDocument()
   })
 })

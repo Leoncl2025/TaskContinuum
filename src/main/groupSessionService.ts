@@ -4,6 +4,7 @@ import { z } from 'zod'
 import type { ResponsePart, Turn, TurnState } from '@microsoft/agent-host-protocol'
 import { agentHostKey } from '../shared/agentHost'
 import type { AgentHostTarget } from '../shared/agentHost'
+import type { ChatImageAttachment } from '../shared/chatAttachments'
 import {
   createGroupSessionRequestSchema,
   DEFAULT_GROUP_SESSION_TITLE,
@@ -336,13 +337,28 @@ export class GroupSessionService {
     })
     const encoded = `${JSON.stringify(buildDocument(snapshot), null, 2)}\n`
     if (Buffer.byteLength(encoded, 'utf8') > GROUP_SESSION_LIMITS.maxStorageBytes) {
-      // Prune oldest messages from largest groups if needed to stay within bounded storage.
+      // Strip embedded image payloads from older messages first before pruning recent text messages.
       for (const group of snapshot) {
-        if (group.messages.length > 50) {
-          group.messages = group.messages.slice(-Math.max(50, Math.floor(group.messages.length * 0.7)))
+        for (let i = 0; i < Math.max(0, group.messages.length - 6); i++) {
+          const msg = group.messages[i]
+          if (msg.images?.length) {
+            if (!msg.text.trim()) {
+              msg.text = `[Attached ${msg.images.length} image${msg.images.length === 1 ? '' : 's'}: ${msg.images.map((img) => img.name).join(', ')}]`
+            }
+            delete msg.images
+          }
         }
       }
-      const trimmed = `${JSON.stringify(buildDocument(snapshot), null, 2)}\n`
+      let trimmed = `${JSON.stringify(buildDocument(snapshot), null, 2)}\n`
+      if (Buffer.byteLength(trimmed, 'utf8') > GROUP_SESSION_LIMITS.maxStorageBytes) {
+        // Prune oldest messages from largest groups if needed to stay within bounded storage.
+        for (const group of snapshot) {
+          if (group.messages.length > 50) {
+            group.messages = group.messages.slice(-Math.max(50, Math.floor(group.messages.length * 0.7)))
+          }
+        }
+        trimmed = `${JSON.stringify(buildDocument(snapshot), null, 2)}\n`
+      }
       if (Buffer.byteLength(trimmed, 'utf8') > GROUP_SESSION_LIMITS.maxStorageBytes) {
         throw new CollaborationError('BUSY', 'Group session storage limit reached for this workspace.')
       }
@@ -703,7 +719,10 @@ export class GroupSessionService {
       if (!group) throw new CollaborationError('NOT_FOUND', 'Group session was not found.')
       const existing = group.messages.find((msg) => msg.id === request.messageId)
       if (existing) {
-        return { snapshot: structuredClone(group), dispatchPlan: [] as { participant: GroupSessionParticipant; deliveryId: string; envelopeText: string }[] }
+        return {
+          snapshot: structuredClone(group),
+          dispatchPlan: [] as { participant: GroupSessionParticipant; deliveryId: string; envelopeText: string; images?: ChatImageAttachment[] }[],
+        }
       }
 
       const validParticipantHandles = new Set(group.participants.map((p) => p.handle))
@@ -740,6 +759,7 @@ export class GroupSessionService {
           clientId: identity.clientId,
         },
         text: request.text,
+        ...(request.images?.length ? { images: request.images } : {}),
         mentions: targetHandles,
         hop: 0,
         deliveries,
@@ -759,6 +779,7 @@ export class GroupSessionService {
           participant: structuredClone(participant),
           deliveryId: delivery.messageId,
           envelopeText,
+          ...(message.images?.length ? { images: structuredClone(message.images) } : {}),
         }
       })
 
@@ -775,7 +796,16 @@ export class GroupSessionService {
     if (dispatchPlan.length === 0) return snapshot
 
     await Promise.all(dispatchPlan.map((entry) =>
-      this.executeSingleTrackDelivery(canonical, request.groupId, request.messageId, entry.participant, entry.deliveryId, entry.envelopeText),
+      this.executeSingleTrackDelivery(
+        canonical,
+        request.groupId,
+        request.messageId,
+        entry.participant,
+        entry.deliveryId,
+        entry.envelopeText,
+        undefined,
+        entry.images,
+      ),
     ))
 
     return (await this.get(canonical, request.groupId)) ?? snapshot
@@ -827,6 +857,7 @@ export class GroupSessionService {
           participant: structuredClone(participant),
           deliveryId: freshDeliveryId,
           envelopeText,
+          ...(message.images?.length ? { images: structuredClone(message.images) } : {}),
         },
       }
     })
@@ -839,6 +870,8 @@ export class GroupSessionService {
       plan.dispatch.participant,
       plan.dispatch.deliveryId,
       plan.dispatch.envelopeText,
+      undefined,
+      plan.dispatch.images,
     )
     return (await this.get(canonical, request.groupId)) ?? plan.groupSnapshot
   }
@@ -1031,6 +1064,7 @@ export class GroupSessionService {
     deliveryMessageId: string,
     envelopeText: string,
     sourceSession?: AgentHostTarget,
+    images?: ChatImageAttachment[],
   ): Promise<void> {
     const targetRef = formatCollaborationTargetRef(participant.taskId, participant.target)
     const api = this.deps.collaboration.forWorkspace(
@@ -1053,6 +1087,7 @@ export class GroupSessionService {
         taskId: participant.taskId,
         messageId: deliveryMessageId,
         text: envelopeText,
+        ...(images?.length ? { images } : {}),
       })
       if (receipt.state === 'delivered') {
         mappedState = 'delivered'

@@ -4,6 +4,7 @@ import { z } from 'zod'
 import type { ChatState, ResponsePart, Turn, TurnState } from '@microsoft/agent-host-protocol'
 import { agentHostKey } from '../shared/agentHost'
 import type { AgentHostSession, AgentHostTarget } from '../shared/agentHost'
+import type { ChatImageAttachment } from '../shared/chatAttachments'
 import { taskSessionLinks } from '../shared/sessionBindings'
 import type { SessionLink, SessionLinksSnapshot } from '../shared/sessionBindings'
 import { tasksInSearchOrder } from '../shared/taskTree'
@@ -148,6 +149,7 @@ export class SessionCollaborationService {
   private writing: Promise<void> = Promise.resolve()
   private activeOperations = 0
   private readonly inFlightMessages = new Map<string, { taskId: string; requestHash: string; completion: Promise<CollaborationMessageStatus> }>()
+  private readonly queuedImages = new Map<string, ChatImageAttachment[]>()
   private readonly targetOperations = new Map<string, Promise<void>>()
   private readonly scheduledDrains = new Set<string>()
   private readonly watchers = new Map<string, { root: string; target: AgentHostTarget; connection: AgentHostConnection; unlisten: () => void }>()
@@ -596,7 +598,12 @@ export class SessionCollaborationService {
     const canonical = await this.canonicalRoot(root)
     const parsedTarget = parseCollaborationTargetRef(request.targetRef)
     const requestHash = createHash('sha256')
-      .update(JSON.stringify({ taskId: parsedTarget.taskId, targetRef: request.targetRef, text: request.text }))
+      .update(JSON.stringify({
+        taskId: parsedTarget.taskId,
+        targetRef: request.targetRef,
+        text: request.text,
+        ...(request.images?.length ? { images: request.images.map((img) => ({ id: img.id, mimeType: img.mimeType, len: img.data.length })) } : {}),
+      }))
       .digest('hex')
     const key = `${canonical}:${request.messageId}`
     const inFlight = this.inFlightMessages.get(key)
@@ -670,12 +677,16 @@ export class SessionCollaborationService {
         },
       }
       await this.admitMessage(record)
+      const imageQueueKey = `${canonical}:${request.messageId}`
       if (queued) {
+        if (request.images?.length) {
+          this.queuedImages.set(imageQueueKey, request.images.map((img) => ({ ...img })))
+        }
         this.watchTargetForQueue(targetKey, canonical, link, connection)
         this.scheduleDrainTarget(targetKey)
       }
       if (record.status.state !== 'dispatching') return this.enrichStatus(record)
-      return this.enrichStatus(await this.dispatchNow(canonical, record, request.text, link, connection, source?.beforeAccept))
+      return this.enrichStatus(await this.dispatchNow(canonical, record, request.text, request.images, link, connection, source?.beforeAccept))
     } finally { release() }
   }
 
@@ -687,7 +698,7 @@ export class SessionCollaborationService {
     }
   }
 
-  private async dispatchNow(canonicalRoot: string, record: SavedMessage, messageText: string, link: AgentHostTarget, connection: AgentHostConnection,
+  private async dispatchNow(canonicalRoot: string, record: SavedMessage, messageText: string, images: ChatImageAttachment[] | undefined, link: AgentHostTarget, connection: AgentHostConnection,
     beforeDispatch?: () => Promise<void>): Promise<SavedMessage> {
     let status: CollaborationMessageStatus
     try {
@@ -712,7 +723,7 @@ export class SessionCollaborationService {
       await connection.send(
         record.status.messageId,
         messageText,
-        undefined,
+        images?.length ? images : undefined,
         async () => {
           await this.resolveTargetLink(canonicalRoot, record.status.targetRef, record.status.taskId)
           if (record.sourceTarget) await this.authorizeSource(canonicalRoot, record.sourceTarget)
@@ -782,6 +793,7 @@ export class SessionCollaborationService {
   }
 
   private finishQueuedMessage(record: SavedMessage, state: 'blocked' | 'failed', reason: string): Promise<boolean> {
+    this.queuedImages.delete(`${record.root}:${record.status.messageId}`)
     return this.replaceMessage(record, {
       ...record, text: undefined,
       status: { ...record.status, state, reason, updatedAt: this.isoNow() },
@@ -799,6 +811,7 @@ export class SessionCollaborationService {
       }
       const expired = expiredMessage(next, this.now())
       if (expired !== next) {
+        this.queuedImages.delete(`${next.root}:${next.status.messageId}`)
         await this.replaceMessage(next, expired)
         continue
       }
@@ -847,7 +860,9 @@ export class SessionCollaborationService {
           messages[index] = expired === next ? dispatching : expired
           return expired === next
         })
-        if (claimed) await this.dispatchNow(root, dispatching, next.text, target, connection)
+        const pendingAttachments = this.queuedImages.get(`${next.root}:${next.status.messageId}`)
+        this.queuedImages.delete(`${next.root}:${next.status.messageId}`)
+        if (claimed) await this.dispatchNow(root, dispatching, next.text, pendingAttachments, target, connection)
       } finally {
         release?.()
       }

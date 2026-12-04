@@ -1,6 +1,6 @@
 import { z } from 'zod'
 import type { AgentHostTarget } from './agentHost'
-import { MAX_CHAT_TEXT_LENGTH } from './chatAttachments'
+import { chatImageAttachmentsSchema, MAX_CHAT_TEXT_LENGTH } from './chatAttachments'
 
 export const COLLABORATION_MCP_DESCRIPTOR = 'session-collaboration-mcp.json'
 
@@ -265,6 +265,7 @@ export const collaborationSendRequestSchema = z.object({
   taskId: collaborationTaskIdSchema.optional().describe('Optional caller task hint. The targetRef selects the destination.'),
   messageId: z.uuid(),
   text: z.string().max(COLLABORATION_LIMITS.maxMessageLength).refine((value) => value.trim().length > 0, 'Collaboration message text cannot be empty.'),
+  images: chatImageAttachmentsSchema.optional(),
 }).strict()
 export type CollaborationSendRequest = z.infer<typeof collaborationSendRequestSchema>
 

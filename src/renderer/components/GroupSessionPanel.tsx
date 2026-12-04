@@ -1,7 +1,8 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import type { KeyboardEvent as ReactKeyboardEvent, MouseEvent as ReactMouseEvent } from 'react'
+import type { DragEvent as ReactDragEvent, KeyboardEvent as ReactKeyboardEvent, MouseEvent as ReactMouseEvent } from 'react'
 import { createPortal } from 'react-dom'
 import { agentHostKey, agentProviderIcon, agentProviderLabel } from '../../shared/agentHost'
+import type { ChatImageAttachment } from '../../shared/chatAttachments'
 import {
   extractGroupMentions,
   GROUP_SESSION_LIMITS,
@@ -24,9 +25,11 @@ import type { LinkedSessionReference } from '../chat/messageOrigin'
 import { sessionBindingKey } from '../chat/sessionBindings'
 import type { SessionBinding } from '../chat/sessionBindings'
 import { formatChatTimestamp, formatExactTurnDateTime } from '../chat/turnTime'
+import { useChatImageInput } from '../chat/useChatImageInput'
 import type { SplitDirection } from '../layout'
 import { machineLabel, useMachineAliases } from '../machineAliases'
 import { useUserProfile } from '../userProfile'
+import { ChatImagePicker, ChatImages, ChatImageStatus } from './ChatImages'
 import { ChatMarkdown } from './ChatMarkdown'
 import { Dialog, Icon, IconButton } from './Primitives'
 
@@ -204,7 +207,8 @@ const GroupMessageItem = memo(function GroupMessageItem({
               )}
             </div>
           </header>
-          <div className="message-text">{message.text}</div>
+          {message.images && message.images.length > 0 && <ChatImages images={message.images} />}
+          {message.text && <div className="message-text">{message.text}</div>}
         </article>
         {(deliveryNodes || timestamp) && (
           <div className="message-turn-meta message-turn-meta-user group-turn-meta-user">
@@ -309,6 +313,13 @@ export function GroupSessionPanel({
   const [titleInput, setTitleInput] = useState(group.title)
   const [detailsOpen, setDetailsOpen] = useState(false)
   const [sending, setSending] = useState(false)
+  const [images, setImages] = useState<ChatImageAttachment[]>([])
+  const [imagesGroupId, setImagesGroupId] = useState(group.id)
+  if (imagesGroupId !== group.id) {
+    setImagesGroupId(group.id)
+    setImages([])
+  }
+  const imageInput = useChatImageInput(group.id, images, setImages, sending || group.participants.length === 0)
   const [resumingKey, setResumingKey] = useState<string | null>(null)
   const [sendError, setSendError] = useState<string | null>(null)
   const [unseenBelow, setUnseenBelow] = useState(false)
@@ -483,28 +494,46 @@ export function GroupSessionPanel({
 
   async function submitMessage(): Promise<void> {
     const trimmed = draft.trim()
-    if (!trimmed || sending || group.participants.length === 0) return
+    if ((!trimmed && images.length === 0) || sending || imageInput.isReading() || group.participants.length === 0) return
     setSendError(null)
     setSending(true)
     followingRef.current = true
     setUnseenBelow(false)
     const messageId = crypto.randomUUID()
     const snapshot = draft
+    const imagesSnapshot = images
     updateDraft('', 0)
+    setImages([])
     try {
       await onSendMessage({
         groupId: group.id,
         messageId,
         text: trimmed,
+        ...(imagesSnapshot.length > 0 ? { images: imagesSnapshot } : {}),
         ...(userProfile.effectiveDisplayName ? { senderDisplayName: userProfile.effectiveDisplayName } : {}),
       })
     } catch (failure) {
       updateDraft(snapshot, snapshot.length)
+      setImages(imagesSnapshot)
       setSendError(failure instanceof Error ? failure.message : 'Group message could not be sent.')
     } finally {
       setSending(false)
       requestAnimationFrame(() => textareaRef.current?.focus())
     }
+  }
+
+  function handleComposerDragOver(event: ReactDragEvent<HTMLDivElement>): void {
+    if (Array.from(event.dataTransfer.types).includes('Files')) {
+      event.preventDefault()
+      event.dataTransfer.dropEffect = 'copy'
+    }
+  }
+
+  function handleComposerDrop(event: ReactDragEvent<HTMLDivElement>): void {
+    const files = Array.from(event.dataTransfer.files ?? []).filter((file) => file.type.startsWith('image/'))
+    if (!files.length) return
+    event.preventDefault()
+    void imageInput.add(files)
   }
 
   async function handleResume(request: ResumeGroupDeliveryRequest): Promise<void> {
@@ -807,8 +836,13 @@ export function GroupSessionPanel({
       </div>
 
       <form className="composer-area" onSubmit={(event) => { event.preventDefault(); void submitMessage() }}>
+        <ChatImageStatus input={imageInput} />
         {sendError && <p className="copilot-error vscode-chat-notice" role="alert">{sendError}</p>}
-        <div className="composer group-composer">
+        <div
+          className="composer group-composer"
+          onDragOver={handleComposerDragOver}
+          onDrop={handleComposerDrop}
+        >
           {completionCandidates.length > 0 && activeCompletion && (
             <div className="group-mention-menu" role="listbox" aria-label="Mention group member">
               {completionCandidates.map((candidate, index) => (
@@ -830,6 +864,8 @@ export function GroupSessionPanel({
             </div>
           )}
 
+          <ChatImages images={images} onRemove={imageInput.remove} disabled={sending} />
+
           <textarea
             ref={textareaRef}
             id={active ? 'chat-composer' : undefined}
@@ -839,6 +875,7 @@ export function GroupSessionPanel({
             maxLength={GROUP_SESSION_LIMITS.maxInputMessageLength}
             value={draft}
             disabled={sending || group.participants.length === 0}
+            onPaste={imageInput.paste}
             onChange={(event) => updateDraft(event.target.value, event.target.selectionStart ?? event.target.value.length)}
             onClick={(event) => setCaretOffset(event.currentTarget.selectionStart ?? 0)}
             onKeyUp={(event) => setCaretOffset(event.currentTarget.selectionStart ?? 0)}
@@ -847,6 +884,7 @@ export function GroupSessionPanel({
 
           <div className="composer-toolbar group-composer-toolbar">
             <div className="group-composer-routing-bar" aria-label="Insert @mention">
+              <ChatImagePicker onFiles={imageInput.add} disabled={sending || group.participants.length === 0} />
               <button
                 type="button"
                 className="group-mention-chip is-all"
@@ -900,7 +938,7 @@ export function GroupSessionPanel({
                 className="send-button"
                 aria-label={`Send to ${group.title}`}
                 title={`Send to ${group.title} (Enter)`}
-                disabled={sending || !draft.trim() || resolvedRecipients.handles.length === 0}
+                disabled={sending || imageInput.reading || (!draft.trim() && images.length === 0) || resolvedRecipients.handles.length === 0}
               >
                 <Icon name="arrow-up" />
               </button>
