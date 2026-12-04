@@ -1,7 +1,7 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { KeyboardEvent as ReactKeyboardEvent, MouseEvent as ReactMouseEvent } from 'react'
 import { createPortal } from 'react-dom'
-import { agentHostKey } from '../../shared/agentHost'
+import { agentHostKey, agentProviderIcon, agentProviderLabel } from '../../shared/agentHost'
 import {
   extractGroupMentions,
   GROUP_SESSION_LIMITS,
@@ -219,6 +219,8 @@ const GroupMessageItem = memo(function GroupMessageItem({
   const senderSessionRef = linkedByTargetKey.get(agentHostKey(sender.target))
   const displayLabel = senderSessionRef?.label ?? sender.label
   const ownerDisplay = machineLabel(sender.target.owner, aliases)
+  const harnessIcon = agentProviderIcon(undefined, sender.target.sessionId)
+  const harnessLabel = agentProviderLabel(undefined, sender.target.sessionId)
 
   return (
     <ChatLinkTargetContext.Provider value={sender.target}>
@@ -227,11 +229,11 @@ const GroupMessageItem = memo(function GroupMessageItem({
           <article className="message message-assistant">
             <header className="turn-header turn-header-assistant group-assistant-header">
               <span className="turn-actor-avatar is-assistant" aria-hidden="true">
-                <Icon name="copilot" />
+                <Icon name={harnessIcon} />
               </span>
               <strong className="turn-actor-name">{displayLabel}</strong>
-              <span className="turn-machine-badge is-assistant" title={sender.target.owner.machineName}>
-                {ownerDisplay}
+              <span className="turn-machine-badge is-assistant" title={`${harnessLabel} @ ${sender.target.owner.machineName}`}>
+                {`${harnessLabel} · ${ownerDisplay}`}
               </span>
               <span className="group-assistant-handle-tag">@{sender.handle}</span>
               {senderSessionRef && onSelectLinkedSession && (
@@ -704,10 +706,14 @@ export function GroupSessionPanel({
                 const ref = linkedByTargetKey.get(agentHostKey(member.target))
                 const label = ref?.label ?? member.labelSnapshot
                 const memberSessionKey = ref ? sessionBindingKey(ref.binding) : `ahp:${agentHostKey(member.target)}`
+                const memberIcon = agentProviderIcon(undefined, member.target.sessionId)
+                const memberHarness = agentProviderLabel(undefined, member.target.sessionId)
                 return (
                   <div key={member.handle} className="group-details-member-row">
-                    <span>
-                      <strong>@{member.handle}</strong> · {label} <small className="muted">({machineLabel(member.target.owner, aliases)})</small>
+                    <span className="group-details-member-info">
+                      <Icon name={memberIcon} />
+                      <strong>@{member.handle}</strong> · {label}{' '}
+                      <small className="muted">({memberHarness} · {machineLabel(member.target.owner, aliases)})</small>
                     </span>
                     {ref && (
                       <span className="group-details-member-actions">

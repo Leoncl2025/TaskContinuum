@@ -9,6 +9,35 @@ export const agentHostProtocolVersions = ['1.0.0', '0.10.0', '0.9.0'] as const
 export type AgentHostProtocolVersion = typeof agentHostProtocolVersions[number]
 export const agentHostProtocolDescription = `AHP ${agentHostProtocolVersions.join(' / ')}`
 
+export const SUPPORTED_AGENT_HOST_PROVIDERS = ['copilotcli', 'codex'] as const
+export type SupportedAgentHostProvider = typeof SUPPORTED_AGENT_HOST_PROVIDERS[number]
+export const CODEX_LOCAL_HOST_ID = 'codex-app-server'
+
+export function isSupportedAgentHostProvider(value: unknown): value is SupportedAgentHostProvider {
+  return value === 'copilotcli' || value === 'codex'
+}
+
+export function inferAgentHostProvider(sessionId?: string, explicit?: string): SupportedAgentHostProvider {
+  if (explicit === 'codex') return 'codex'
+  if (explicit === 'copilotcli') return 'copilotcli'
+  if (sessionId?.startsWith('codex:/')) return 'codex'
+  return 'copilotcli'
+}
+
+export function agentProviderLabel(provider?: string, sessionId?: string): string {
+  return inferAgentHostProvider(sessionId, provider) === 'codex' ? 'Codex' : 'Copilot'
+}
+
+export function agentProviderIcon(provider?: string, sessionId?: string): 'codex' | 'copilot' {
+  return inferAgentHostProvider(sessionId, provider) === 'codex' ? 'codex' : 'copilot'
+}
+
+export function formatAgentHostProviders(host: { provider?: string; providers?: readonly string[] }): string {
+  const rawList = host.providers?.length ? host.providers : [host.provider ?? 'copilotcli']
+  const labels = [...new Set(rawList.map((prov) => agentProviderLabel(prov)))]
+  return labels.join(' / ')
+}
+
 export interface AgentHostTarget {
   sessionId: string
   chatId: string
@@ -47,9 +76,36 @@ export interface AgentHostHistoryTransferEvent {
 export const MAX_SESSION_TITLE_LENGTH = 200
 export const MAX_QUEUED_CHAT_MESSAGES = 20
 
+export interface AgentHostToolConfirmation {
+  turnId: string
+  toolCallId: string
+  approved: boolean
+  resultConfirmation?: boolean
+  selectedOptionId?: string
+  reasonMessage?: string
+}
+
+export type AgentHostInputAnswerValue =
+  | { kind: 'text'; value: string }
+  | { kind: 'number'; value: number }
+  | { kind: 'boolean'; value: boolean }
+  | { kind: 'selected'; value: string; freeformValues?: string[] }
+  | { kind: 'selected-many'; value: string[]; freeformValues?: string[] }
+
+export type AgentHostInputAnswer =
+  | { state: 'draft' | 'submitted'; value: AgentHostInputAnswerValue }
+  | { state: 'skipped'; freeformValues?: string[] }
+
+export interface AgentHostInputSubmission {
+  requestId: string
+  response: 'accept' | 'decline' | 'cancel'
+  answers?: Record<string, AgentHostInputAnswer>
+}
+
 export interface AgentHostView {
   target: AgentHostTarget
   state: 'connecting' | 'connected' | 'offline'
+  provider?: string
   protocolVersion?: AgentHostProtocolVersion
   sessionTitle?: string
   chat?: ChatState
@@ -87,6 +143,9 @@ export interface AgentHostBridge {
   send(target: AgentHostTarget, id: string, text: string, images?: ChatImageAttachment[], model?: ModelSelection): Promise<void>
   queue?(target: AgentHostTarget, id: string, text: string, images?: ChatImageAttachment[], model?: ModelSelection): Promise<void>
   removeQueued?(target: AgentHostTarget, id: string): Promise<void>
+  steer?(target: AgentHostTarget, id: string, text: string, images?: ChatImageAttachment[], expectedTurnId?: string): Promise<void>
+  confirmToolCall?(target: AgentHostTarget, confirmation: AgentHostToolConfirmation): Promise<void>
+  respondToInput?(target: AgentHostTarget, submission: AgentHostInputSubmission): Promise<void>
   resolveDelivery(target: AgentHostTarget, turnId: string, action: 'check' | 'abandon', acknowledged?: boolean): Promise<'confirmed' | 'not-found' | 'abandoned'>
   cancel(target: AgentHostTarget, turnId: string): Promise<void>
   rename?(target: AgentHostTarget, title: string): Promise<void>

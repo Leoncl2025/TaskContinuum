@@ -4,8 +4,8 @@ import { z } from 'zod'
 import { AhpClient, RpcError } from '@microsoft/agent-host-protocol/client'
 import type { AhpTransport, ServerRequestHandler, Subscription } from '@microsoft/agent-host-protocol/client'
 import { MessageKind, sessionReducer, terminalReducer } from '@microsoft/agent-host-protocol'
-import type { ActionEnvelope, ChatPendingMessageRemovedAction, ChatPendingMessageSetAction, ChatToolCallCompleteAction, ChatTurnStartedAction, ChatTurnCancelledAction, InitializeResult, MessageEmbeddedResourceAttachment, ModelSelection, PendingMessageKind, SessionActiveClientRemovedAction, SessionActiveClientSetAction, SessionModelInfo, SessionState, SessionTitleChangedAction, Snapshot, TerminalState } from '@microsoft/agent-host-protocol'
-import type { AgentHostHistoryTransfer, AgentHostProtocolVersion, AgentHostTarget, AgentHostView } from '../shared/agentHost'
+import type { ActionEnvelope, ChatAction, ChatInputCompletedAction, ChatPendingMessageRemovedAction, ChatPendingMessageSetAction, ChatToolCallCompleteAction, ChatToolCallConfirmedAction, ChatToolCallResultConfirmedAction, ChatTurnStartedAction, ChatTurnCancelledAction, InitializeResult, MessageEmbeddedResourceAttachment, ModelSelection, PendingMessageKind, SessionActiveClientRemovedAction, SessionActiveClientSetAction, SessionModelInfo, SessionState, SessionTitleChangedAction, Snapshot, TerminalState } from '@microsoft/agent-host-protocol'
+import type { AgentHostHistoryTransfer, AgentHostInputSubmission, AgentHostProtocolVersion, AgentHostTarget, AgentHostToolConfirmation, AgentHostView } from '../shared/agentHost'
 import { agentHostProtocolVersions, MAX_QUEUED_CHAT_MESSAGES, MAX_SESSION_TITLE_LENGTH } from '../shared/agentHost'
 import { chatSubmissionSchema } from '../shared/chatAttachments'
 import type { ChatImageAttachment } from '../shared/chatAttachments'
@@ -15,7 +15,7 @@ import { modelConfigErrors, sanitizeInheritedModelSelection } from '../shared/ag
 import { AgentHostChatState, AgentHostHistoryCursorError } from './agentHostState'
 import { agentHostDiagnosticChannel, logAgentHostDiagnostic } from './agentHostDiagnostics'
 import type { AgentHostDiagnosticDetails, AgentHostDiagnosticEvent } from './agentHostDiagnostics'
-import { agentHostKey, agentHostModelInfoSchema, agentHostModelSelectionSchema, agentHostTargetSchema, agentHostTerminalIdSchema, requireAgentHostProtocolVersion } from './agentHostProtocol'
+import { agentHostInputSubmissionSchema, agentHostKey, agentHostModelInfoSchema, agentHostModelSelectionSchema, agentHostTargetSchema, agentHostTerminalIdSchema, agentHostToolConfirmationSchema, requireAgentHostProtocolVersion } from './agentHostProtocol'
 import { JsonFileSizeError, readJsonBounded, writeJsonAtomic, writeTextAtomic } from './shared/storage'
 import { abortable } from './shared/abortable'
 import { AGENT_HOST_LIMITS, AgentHostSizeLimitError, agentHostSizeLimit } from './agentHostLimits'
@@ -27,11 +27,16 @@ import {
   AgentHostQueuedMessageNotFoundError,
   AgentHostTurnNotDispatchedError,
   BOUNDED_QUEUE_DEDUP_CAPABILITY,
+  INTERACTIVE_ACTIONS_CAPABILITY,
+  interactionReceiptSchema,
+  interactionRejectionMessage,
+  interactiveActionsVersion,
   QUEUE_DELIVERY_CAPABILITY,
   queueDeliveryReceiptSchema,
   REMOVE_QUEUE_METHOD,
   removeQueuedReceiptSchema,
   SUBMISSION_ID_META_KEY,
+  SUBMIT_INTERACTION_METHOD,
   SUBMIT_QUEUE_METHOD,
   SUBMIT_TURN_METHOD,
   TURN_DELIVERY_CAPABILITY,
@@ -123,6 +128,7 @@ export class AgentHostConnection {
   private chat: AgentHostChatState
   private readonly snapshots = new Map<string, Snapshot>()
   private readonly listeners = new Set<(event: AgentHostEvent) => void>()
+  private readonly dispatchWaiters = new Set<(envelope: ActionEnvelope, stateChanged: boolean) => void>()
   private retainers = 0
   private readonly subscribing = new Set<string>()
   private readonly terminalSubscriptions = new Map<string, Subscription>()
@@ -319,9 +325,11 @@ export class AgentHostConnection {
   get view(): AgentHostView {
     const chat = this.chat.value
     const sessionState = this.snapshots.get(this.target.sessionId)?.state as SessionState | undefined
+    const provider = sessionState?.provider ?? (this.target.sessionId.startsWith('codex:/') ? 'codex' : undefined)
     const pending = this.unresolvedCommand
     const readOnly = this.readOnly
-    return { target: this.target, state: this.state, protocolVersion: this.initialized?.protocolVersion,
+    const draftBlocksSend = provider !== 'codex' && Boolean(chat?.draft?.text || chat?.draft?.attachments?.length)
+    return { target: this.target, state: this.state, ...(provider ? { provider } : {}), protocolVersion: this.initialized?.protocolVersion,
       ...(sessionState?.title ? { sessionTitle: sessionState.title } : {}),
       chat,
       ...(this.historyTransfer ? { historyTransfer: { ...this.historyTransfer } } : {}),
@@ -334,7 +342,7 @@ export class AgentHostConnection {
       } } : {}),
       terminals: Object.fromEntries([...this.snapshots].filter(([resource]) => this.referencedTerminals.has(resource)).map(([resource, snapshot]) => [resource, structuredClone(snapshot.state) as TerminalState])),
       terminalStatus: Object.fromEntries([...this.terminalStatus].filter(([resource]) => this.referencedTerminals.has(resource)).map(([resource, status]) => [resource, { ...status }])),
-      canSend: this.connected && !readOnly && !pending && !this.sending && !chat?.activeTurn && !chat?.draft?.text && !chat?.draft?.attachments?.length && !chat?.queuedMessages?.length,
+      canSend: this.connected && !readOnly && !pending && !this.sending && !chat?.activeTurn && !draftBlocksSend && !chat?.queuedMessages?.length,
       queueSupported: !this.isGateway || this.initialized?._meta?.taskcontinuumQueueDelivery === QUEUE_DELIVERY_CAPABILITY.taskcontinuumQueueDelivery,
       readOnly,
       error: [this.error, this.cacheError].filter(Boolean).join(' ') || undefined, ...(pending ? { pendingTurn: { id: pending.id, state: pending.state as 'pending' | 'uncertain' } } : {}) }
@@ -1022,7 +1030,11 @@ export class AgentHostConnection {
           }
           const loading = this.historyLoading
           const previousCount = this.chat.completedTurns
-          if (!this.chat.apply(envelope)) continue
+          const beforeState = this.chat.stateIdentity
+          const applied = this.chat.apply(envelope)
+          const stateChanged = applied && this.chat.stateIdentity !== beforeState
+          for (const waiter of [...this.dispatchWaiters]) waiter(envelope, stateChanged)
+          if (!applied) continue
           if (envelope.rejectionReason === undefined) {
             if (envelope.action.type === 'chat/turnStarted') {
               const started = envelope.action as ChatTurnStartedAction
@@ -1270,8 +1282,10 @@ export class AgentHostConnection {
       const hash = createHash('sha256').update(JSON.stringify(command)).digest('hex')
       const prior = this.commands.find((item) => item.id === id) ?? this.queueCommands.find((item) => item.id === id)
       if (prior) { if (prior.hash !== hash) throw new Error('This message ID belongs to different content.'); if (prior.state === 'confirmed') return; throw new Error('This message was already attempted. Inspect the original; it was not replayed.') }
+      const sessionProvider = (this.snapshots.get(this.target.sessionId)?.state as SessionState | undefined)?.provider
+      const ignoreDraft = sessionProvider === 'codex' || this.target.sessionId.startsWith('codex:/')
       const chat = this.chat.sendState
-      if (this.readOnly || this.unresolvedCommand !== undefined || chat.activeTurnId || chat.hasDraft || chat.hasQueuedMessages) throw new Error('The original chat is busy, has a draft, is read-only, or has an uncertain delivery.')
+      if (this.readOnly || this.unresolvedCommand !== undefined || chat.activeTurnId || (!ignoreDraft && chat.hasDraft) || chat.hasQueuedMessages) throw new Error('The original chat is busy, has a draft, is read-only, or has an uncertain delivery.')
       if (this.commands.length >= 1000) throw new Error('Delivery record limit reached. No message was sent.')
       phase('ledger')
       record = { id, hash, state: 'pending' }
@@ -1282,7 +1296,7 @@ export class AgentHostConnection {
       phase('validation')
       if (this.current !== active || !this.connected) throw new Error('The connection changed before sending. Nothing was sent.')
       const latest = this.chat.sendState
-      if (this.readOnly || latest.activeTurnId || latest.hasDraft || latest.hasQueuedMessages) throw new Error('The original chat became busy or has a new draft. Nothing was sent.')
+      if (this.readOnly || latest.activeTurnId || (!ignoreDraft && latest.hasDraft) || latest.hasQueuedMessages) throw new Error('The original chat became busy or has a new draft. Nothing was sent.')
       if (command.model) {
         const catalog = this.modelCatalog
         if (catalog?.active !== active || !catalog.models || catalog.pending || catalog.failed) throw new Error('The model catalog changed before sending. Retry after loading models. Nothing was sent.')
@@ -1413,11 +1427,258 @@ export class AgentHostConnection {
     } finally { this.reviewing = false }
   }
 
+  private matchesDispatchedChatAction(candidate: Record<string, unknown>, sent: Record<string, unknown>): boolean {
+    if (candidate.type !== sent.type) return false
+    switch (sent.type) {
+      case 'chat/pendingMessageSet':
+        return candidate.kind === sent.kind && candidate.id === sent.id
+      case 'chat/toolCallConfirmed':
+        return candidate.turnId === sent.turnId
+          && candidate.toolCallId === sent.toolCallId
+          && candidate.approved === sent.approved
+          && (
+            sent.selectedOptionId === undefined
+            || candidate.selectedOptionId === undefined
+            || candidate.selectedOptionId === sent.selectedOptionId
+          )
+      case 'chat/toolCallResultConfirmed':
+        return candidate.turnId === sent.turnId
+          && candidate.toolCallId === sent.toolCallId
+          && candidate.approved === sent.approved
+      case 'chat/inputCompleted':
+        return candidate.requestId === sent.requestId && candidate.response === sent.response
+      case 'chat/turnCancelled':
+        return candidate.turnId === sent.turnId
+      default:
+        return false
+    }
+  }
+
+  private verifyAuthoritativeChatOutcome(sent: Record<string, unknown>): boolean {
+    const state = this.chat.value
+    if (!state) return false
+    switch (sent.type) {
+      case 'chat/pendingMessageSet':
+        return sent.kind === 'steering' ? state.steeringMessage?.id === sent.id : Boolean(state.queuedMessages?.some((m) => m.id === sent.id))
+      case 'chat/toolCallConfirmed':
+      case 'chat/toolCallResultConfirmed': {
+        const turnParts = typeof sent.turnId === 'string' && state.activeTurn?.id === sent.turnId
+          ? state.activeTurn.responseParts
+          : state.turns.find((t) => t.id === sent.turnId)?.responseParts
+        const part = turnParts?.find((p) => p.kind === 'toolCall' && p.toolCall.toolCallId === sent.toolCallId)
+        if (!part || part.kind !== 'toolCall') return false
+        if (sent.approved === true) {
+          if (part.toolCall.status === 'cancelled' || part.toolCall.status === 'pending-confirmation') return false
+          if (sent.type === 'chat/toolCallResultConfirmed' && part.toolCall.status === 'pending-result-confirmation') return false
+          if (
+            typeof sent.selectedOptionId === 'string'
+            && 'selectedOption' in part.toolCall
+            && part.toolCall.selectedOption !== undefined
+            && part.toolCall.selectedOption.id !== sent.selectedOptionId
+          ) {
+            return false
+          }
+          return true
+        }
+        return part.toolCall.status === 'cancelled'
+      }
+      case 'chat/inputCompleted': {
+        const parts = state.activeTurn?.responseParts ?? state.turns.at(-1)?.responseParts ?? []
+        const part = parts.find((p) => p.kind === 'inputRequest' && p.request.id === sent.requestId)
+        return Boolean(part && part.kind === 'inputRequest' && part.response === sent.response)
+      }
+      case 'chat/turnCancelled':
+        return state.activeTurn?.id !== sent.turnId
+      default:
+        return true
+    }
+  }
+
+  private waitForDispatchedChatAction(active: ActiveConnection, action: Record<string, unknown>): Promise<void> {
+    return new Promise<void>((resolve, reject) => {
+      let clientSeq = -1
+      const timer = setTimeout(() => {
+        cleanup()
+        reject(new Error('The Agent Host did not confirm the interactive action in time.'))
+      }, 3_000)
+      const onEnvelope = (envelope: ActionEnvelope, stateChanged: boolean) => {
+        if (envelope.channel !== this.target.chatId) return
+        // Through AgentHostGateway, envelope.origin carries the owner connection's clientId rather than the downstream caller's active.clientId.
+        const matches = !this.isGateway && envelope.origin !== undefined
+          ? envelope.origin.clientId === active.clientId && envelope.origin.clientSeq === clientSeq
+          : this.matchesDispatchedChatAction(envelope.action as unknown as Record<string, unknown>, action)
+        if (!matches) return
+        cleanup()
+        if (envelope.rejectionReason !== undefined) {
+          reject(new Error(envelope.rejectionReason || 'The Agent Host rejected the interactive action.'))
+          return
+        }
+        if (!stateChanged || !this.verifyAuthoritativeChatOutcome(action)) {
+          reject(new Error('The Agent Host ignored the interactive action because the turn or prompt state changed.'))
+          return
+        }
+        resolve()
+      }
+      const onState = () => {
+        if (this.current !== active) {
+          cleanup()
+          reject(new Error('Disconnected from Agent Host before action confirmation.'))
+        }
+      }
+      const unlistenState = this.listen(onState)
+      this.dispatchWaiters.add(onEnvelope)
+      const cleanup = () => {
+        clearTimeout(timer)
+        this.dispatchWaiters.delete(onEnvelope)
+        unlistenState()
+      }
+      try {
+        clientSeq = active.client.dispatch(this.target.chatId, action as unknown as ChatAction).clientSeq
+      } catch (error) {
+        cleanup()
+        reject(error)
+      }
+    })
+  }
+
+  private async dispatchInteractiveAction(active: ActiveConnection, action: Record<string, unknown>, minVersion = 1): Promise<void> {
+    const cap = interactiveActionsVersion(this.initialized?._meta as Record<string, unknown> | undefined)
+    if (this.isGateway) {
+      if (cap < minVersion) {
+        throw new Error('Update Task Continuum on the owner device to confirm tool calls, respond to input prompts, or steer active turns.')
+      }
+      const rawReceipt = await abortable(
+        this.requestExtension(active, SUBMIT_INTERACTION_METHOD, { channel: this.target.chatId, action }),
+        AbortSignal.timeout(TURN_CONFIRMATION_TIMEOUT_MS),
+      )
+      const receipt = interactionReceiptSchema.parse(rawReceipt)
+      if (receipt.status === 'rejected') {
+        throw new Error(interactionRejectionMessage(receipt.reason))
+      }
+      return
+    }
+    if (cap >= minVersion) {
+      await abortable(
+        this.requestExtension(active, SUBMIT_INTERACTION_METHOD, { channel: this.target.chatId, action }),
+        AbortSignal.timeout(TURN_CONFIRMATION_TIMEOUT_MS),
+      )
+      return
+    }
+    await this.waitForDispatchedChatAction(active, action)
+  }
+
+  async steer(
+    id: string,
+    text: string,
+    images: ChatImageAttachment[] | undefined,
+    authorize: () => Promise<void>,
+    actor?: { clientId: string; machineName: string; username?: string; displayName?: string },
+    expectedTurnId?: string,
+  ): Promise<void> {
+    const command = chatSubmissionSchema.parse({ id, text, ...(images?.length ? { images } : {}) })
+    await this.open()
+    const targetTurnId = expectedTurnId ?? this.chat.sendState.activeTurnId
+    if (!targetTurnId) {
+      throw new Error('No active turn is currently running to steer, or control is not permitted.')
+    }
+    await authorize()
+    const active = this.current
+    if (!active || !this.connected || this.readOnly || this.chat.sendState.activeTurnId !== targetTurnId) {
+      throw new Error('No active turn is currently running to steer, or control is not permitted.')
+    }
+    const attachments: MessageEmbeddedResourceAttachment[] | undefined = command.images?.map((image) => ({
+      type: 'embeddedResource' as MessageEmbeddedResourceAttachment['type'],
+      label: image.name,
+      displayKind: 'image',
+      contentType: image.mimeType,
+      data: image.data,
+      _meta: { taskcontinuumImageId: image.id },
+    }))
+    const metaPayload: Record<string, unknown> = {
+      taskcontinuumExpectedTurnId: targetTurnId,
+      ...(actor ? { taskcontinuumActor: actor } : {}),
+    }
+    const action = {
+      type: 'chat/pendingMessageSet',
+      kind: 'steering',
+      id: command.id,
+      message: {
+        text: command.text,
+        origin: { kind: MessageKind.User },
+        ...(attachments?.length ? { attachments } : {}),
+        _meta: metaPayload,
+      },
+    } as unknown as ChatPendingMessageSetAction
+    await this.dispatchInteractiveAction(active, action as unknown as Record<string, unknown>)
+  }
+
+  async confirmToolCall(confirmationInput: AgentHostToolConfirmation, authorize: () => Promise<void>): Promise<void> {
+    const confirmation = agentHostToolConfirmationSchema.parse(confirmationInput)
+    await this.open()
+    await authorize()
+    const active = this.current
+    if (!active || !this.connected || this.readOnly) {
+      throw new Error('The original Agent Host is offline or read-only.')
+    }
+    if (confirmation.resultConfirmation) {
+      const resultAction = {
+        type: 'chat/toolCallResultConfirmed',
+        turnId: confirmation.turnId,
+        toolCallId: confirmation.toolCallId,
+        approved: confirmation.approved,
+      } as unknown as ChatToolCallResultConfirmedAction
+      await this.dispatchInteractiveAction(active, resultAction as unknown as Record<string, unknown>)
+      return
+    }
+    const action = (confirmation.approved
+      ? {
+          type: 'chat/toolCallConfirmed',
+          turnId: confirmation.turnId,
+          toolCallId: confirmation.toolCallId,
+          approved: true,
+          confirmed: 'user-action',
+          ...(confirmation.selectedOptionId ? { selectedOptionId: confirmation.selectedOptionId } : {}),
+        }
+      : {
+          type: 'chat/toolCallConfirmed',
+          turnId: confirmation.turnId,
+          toolCallId: confirmation.toolCallId,
+          approved: false,
+          reason: 'denied',
+          ...(confirmation.reasonMessage ? { reasonMessage: confirmation.reasonMessage } : {}),
+          ...(confirmation.selectedOptionId ? { selectedOptionId: confirmation.selectedOptionId } : {}),
+        }) as unknown as ChatToolCallConfirmedAction
+    await this.dispatchInteractiveAction(active, action as unknown as Record<string, unknown>)
+  }
+
+  async respondToInput(submissionInput: AgentHostInputSubmission, authorize: () => Promise<void>): Promise<void> {
+    const submission = agentHostInputSubmissionSchema.parse(submissionInput)
+    await this.open()
+    await authorize()
+    const active = this.current
+    if (!active || !this.connected || this.readOnly) {
+      throw new Error('The original Agent Host is offline or read-only.')
+    }
+    const action = {
+      type: 'chat/inputCompleted',
+      requestId: submission.requestId,
+      response: submission.response,
+      ...(submission.answers ? { answers: submission.answers } : {}),
+    } as unknown as ChatInputCompletedAction
+    await this.dispatchInteractiveAction(active, action as unknown as Record<string, unknown>)
+  }
+
   async cancel(turnId: string, authorize: () => Promise<void>): Promise<void> {
     await authorize()
     const active = this.current
     if (!active || !this.connected || this.readOnly || this.chat.sendState.activeTurnId !== turnId) throw new Error('This exact turn is no longer running or control is not permitted.')
-    active.client.dispatch(this.target.chatId, { type: 'chat/turnCancelled' as ChatTurnCancelledAction['type'], turnId, duration: 0 })
+    const cancelAction = { type: 'chat/turnCancelled' as ChatTurnCancelledAction['type'], turnId, duration: 0 } as unknown as Record<string, unknown>
+    const cap = interactiveActionsVersion(this.initialized?._meta as Record<string, unknown> | undefined)
+    if (cap >= INTERACTIVE_ACTIONS_CAPABILITY.taskcontinuumInteractiveActions) {
+      await this.dispatchInteractiveAction(active, cancelAction, INTERACTIVE_ACTIONS_CAPABILITY.taskcontinuumInteractiveActions)
+      return
+    }
+    await this.waitForDispatchedChatAction(active, cancelAction)
   }
 
   async queue(

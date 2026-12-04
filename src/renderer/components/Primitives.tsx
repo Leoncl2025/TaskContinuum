@@ -2,6 +2,17 @@ import { useEffect, useRef } from 'react'
 import type { ButtonHTMLAttributes, KeyboardEventHandler, ReactNode } from 'react'
 
 export function Icon({ name, className = '' }: { name: string; className?: string }) {
+  if (name === 'codex') {
+    return (
+      <span aria-hidden="true" className={`codicon codicon-codex ${className}`.trim()}>
+        <svg viewBox="0 0 16 16" width="1em" height="1em" fill="none" stroke="currentColor" strokeWidth="1.25" strokeLinecap="round" strokeLinejoin="round">
+          <path d="M8 1.75 13.4 4.88v6.24L8 14.25 2.6 11.12V4.88Z" />
+          <path d="M5.55 6.45 7.65 8l-2.1 1.55" />
+          <path d="M8.55 9.55h2.05" />
+        </svg>
+      </span>
+    )
+  }
   return <span aria-hidden="true" className={`codicon codicon-${name} ${className}`} />
 }
 

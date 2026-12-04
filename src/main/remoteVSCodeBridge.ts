@@ -9,6 +9,7 @@ import { VSCodeDeviceClient } from './vscodeDeviceClient'
 import { readClientIdentity } from './clientIdentity'
 import { AgentHostRegistry } from './agentHostRegistry'
 import { AgentHostManager } from './agentHostManager'
+import { CodexAhpHost } from './codex/codexAhpHost'
 import { LocalTaskAgentHostWorker } from './localTaskAgentHostWorker'
 import { locallyLinkedAgentHostSessions } from './linkedSessionPolicy'
 import { WorkspaceSyncService } from './remoteConfig/service'
@@ -47,12 +48,20 @@ export function registerRemoteVSCodeBridge(requireWindow: (event: IpcMainInvokeE
   const files = new FileTransferService(app.getPath('userData'), fileSource, devices, fileBudget)
   const filesReady = startFileTransferMcpBridge(app.getPath('userData'), (root) => files.forWorkspace(root), desktopOperations)
   void filesReady.catch(() => console.error('The local file transfer MCP bridge could not start.'))
+  const customTestDiscoveryOnly = !app.isPackaged
+    && Boolean(process.env.TASKCONTINUUM_AGENT_HOST_DISCOVERY)
+    && process.env.TASKCONTINUUM_CODEX_ENABLED !== '1'
+    && !process.env.TASKCONTINUUM_CODEX_PATH
+    && !process.env.TASKCONTINUUM_CODEX_SOCKET
+  const codexHost = customTestDiscoveryOnly || process.env.TASKCONTINUUM_CODEX_DISABLED === '1'
+    ? undefined
+    : new CodexAhpHost({ stateDirectory: app.getPath('userData') })
   const discovery = !app.isPackaged && process.env.TASKCONTINUUM_AGENT_HOST_DISCOVERY ? [process.env.TASKCONTINUUM_AGENT_HOST_DISCOVERY]
     : ['Code', 'Code - Insiders'].map((name) => join(app.getPath('appData'), name, 'agent-host', 'local-endpoint', 'entries'))
   const registry = new AgentHostRegistry(app.getPath('userData'), discovery, async () => {
     const { clientId, machineName } = await clientIdentity()
     return { clientId, machineName }
-  })
+  }, codexHost)
   const localTaskWorker = new LocalTaskAgentHostWorker(registry, () => host.taskCreationService, (root) => agentHosts.hasConsent(root))
   const agentHosts: AgentHostManager = new AgentHostManager(app.getPath('userData'), registry, devices, async () => {
     const { clientId, machineName } = await clientIdentity()
@@ -76,6 +85,7 @@ export function registerRemoteVSCodeBridge(requireWindow: (event: IpcMainInvokeE
     collaboration: collaboration.forWorkspace(root, { target, beforeAccept }),
     groupSessions: groupSessions.forWorkspaceTools(root, { target, turnId, beforeAccept }),
   }), { includeGroupTools: true })
+  collaboration.setNativeTools(nativeTools)
   agentHosts.setToolRelay((root, target, request, verify) =>
     desktopOperations.runAsync(() => nativeTools.executeForCaller(root, target, request, verify)))
   const collaborationReady = startSessionCollaborationMcpBridge(

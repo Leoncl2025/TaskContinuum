@@ -141,7 +141,7 @@ describe('AgentHostSessionsSidebar', () => {
       cachedTitles={{ [agentHostKey(target)]: 'Remembered work' }} onLink={onLink} onDevices={vi.fn()} onClose={vi.fn()} /></MachineAliasesProvider>)
 
     const row = await screen.findByRole('region', { name: 'Host session Remembered work' })
-    expect(within(row).getByText('Build desk / Read and send')).toBeInTheDocument()
+    expect(within(row).getByText('Copilot · Build desk / Read and send')).toBeInTheDocument()
     const search = screen.getByRole('textbox', { name: 'Find Agent Host session' })
     for (const query of ['Remembered work', 'Build desk', target.owner.machineName]) {
       await user.clear(search)
@@ -495,5 +495,46 @@ describe('AgentHostSessionsSidebar', () => {
     // Switching location to 'all' triggers a scoped 'all' fetch.
     await user.selectOptions(screen.getByRole('combobox', { name: 'Session location' }), 'all')
     expect(catalogue.list).toHaveBeenLastCalledWith('all')
+  })
+
+  it('renders unified harness metadata across Copilot and Codex sessions without special-cased badges', async () => {
+    const copilotBinding = binding('copilot-unified', 'Support Codex')
+    const codexTarget = {
+      sessionId: 'codex:/thr_respond_1',
+      chatId: 'ahp-chat:/codex/thr_respond_1',
+      owner: { clientId: '00000000-0000-4000-8000-000000000055', machineName: 'Run5' },
+    }
+    const codexBinding = {
+      id: codexTarget.sessionId,
+      title: 'Respond to greeting',
+      owner: codexTarget.owner,
+      agentHost: codexTarget,
+      ownerIsRemote: true,
+    }
+    const discovered: AgentHostSession[] = [
+      { ...copilotBinding.agentHost, title: copilotBinding.title, provider: 'copilotcli', updatedAt: '', canSend: true },
+      { ...codexTarget, title: codexBinding.title, provider: 'codex', updatedAt: '', canSend: true },
+    ]
+    window.agentHost = bridge(discovered)
+    const { container } = render(
+      <AgentHostSessionsSidebar
+        taskId="T-0002"
+        taskReady
+        bindings={{ 'T-0002': [copilotBinding, codexBinding] }}
+        activeKey={sessionBindingKey(copilotBinding)}
+        onSelect={vi.fn()}
+        onLink={vi.fn()}
+        onDevices={vi.fn()}
+        onClose={vi.fn()}
+      />,
+    )
+
+    const copilotButton = await screen.findByRole('button', { name: 'Open Support Codex' })
+    const codexButton = screen.getByRole('button', { name: 'Open Respond to greeting' })
+    expect(within(copilotButton).getByText('Copilot')).toBeInTheDocument()
+    expect(within(codexButton).getByText('Codex')).toBeInTheDocument()
+    expect(copilotButton.querySelector('.codicon-copilot')).not.toBeNull()
+    expect(codexButton.querySelector('.codicon-codex svg')).not.toBeNull()
+    expect(container.querySelector('.session-provider-badge')).toBeNull()
   })
 })

@@ -1,6 +1,6 @@
 import { useMemo, useState } from 'react'
 import type { FormEvent } from 'react'
-import { agentHostKey } from '../../shared/agentHost'
+import { agentHostKey, agentProviderIcon, agentProviderLabel } from '../../shared/agentHost'
 import {
   deriveParticipantHandle,
   GROUP_SESSION_LIMITS,
@@ -254,6 +254,8 @@ export function GroupSessionDialog({
   function renderCandidateRow(candidate: CandidateItem, showTaskBadge: boolean) {
     const checked = selectedHandles.has(candidate.key)
     const handleValue = selectedHandles.get(candidate.key) ?? ''
+    const harnessIcon = agentProviderIcon(undefined, candidate.binding.agentHost.sessionId)
+    const harnessLabel = agentProviderLabel(undefined, candidate.binding.agentHost.sessionId)
     return (
       <div
         key={candidate.key}
@@ -268,11 +270,11 @@ export function GroupSessionDialog({
           />
           <span className="group-dialog-candidate-info">
             <strong>
-              <Icon name="copilot" />
+              <Icon name={harnessIcon} />
               <span>{candidate.label}</span>
               {showTaskBadge && <span className="group-dialog-task-pill">{candidate.taskId}</span>}
             </strong>
-            <small>{candidate.machine} · {candidate.binding.id}</small>
+            <small>{harnessLabel} · {candidate.machine} · {candidate.binding.id}</small>
           </span>
         </label>
         {checked && (

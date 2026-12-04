@@ -38,10 +38,10 @@ function createMockBindings(): {
     agentHost: { sessionId: 'ahp-session:/dev-session', chatId: 'ahp-chat:/dev-main', owner },
   }
   const testBinding: SessionBinding = {
-    id: 'ahp-session:/test-session',
+    id: 'codex:/test-session',
     title: 'QA Test Session',
     owner,
-    agentHost: { sessionId: 'ahp-session:/test-session', chatId: 'ahp-chat:/test-main', owner },
+    agentHost: { sessionId: 'codex:/test-session', chatId: 'ahp-chat:/codex/test-main', owner },
   }
   return {
     owner,
@@ -184,6 +184,9 @@ describe('Group Sessions UI: right-click creation, visual distinction, and singl
 
     const dialog = screen.getByRole('dialog', { name: 'New Group Session' })
     expect(within(dialog).getByText(/SINGLE-TRACK ENVELOPE/i)).toBeInTheDocument()
+    expect(within(dialog).getByText(/Copilot · DJEK5/)).toBeInTheDocument()
+    expect(within(dialog).getByText(/Codex · DJEK5/)).toBeInTheDocument()
+    expect(dialog.querySelector('.codicon-codex')).not.toBeNull()
     const checkboxes = within(dialog).getAllByRole('checkbox')
     expect(checkboxes[0]).toBeChecked()
     expect(checkboxes[1]).not.toBeChecked()

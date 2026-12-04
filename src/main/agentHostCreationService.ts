@@ -2,6 +2,8 @@ import { createHash, randomUUID } from 'node:crypto'
 import { mkdir, open, rm } from 'node:fs/promises'
 import { basename, join } from 'node:path'
 import { z } from 'zod'
+import { CODEX_LOCAL_HOST_ID, isSupportedAgentHostProvider } from '../shared/agentHost'
+import type { SupportedAgentHostProvider } from '../shared/agentHost'
 import { agentHostCreationErrorMessages } from '../shared/agentHostCreation'
 import type { AgentHostCreationErrorCode, AgentHostCreationLocation, AgentHostCreationResult, AgentHostCreationWorkspace } from '../shared/agentHostCreation'
 import { agentHostCreateCommandSchema, agentHostCreationBindSchema, agentHostCreationLookupSchema, agentHostCreationResultSchema, creationRevisionSchema } from './agentHostCreationProtocol'
@@ -49,6 +51,11 @@ export class AgentHostCreationRequestError extends AgentHostCreationError {
   constructor(readonly status: 400 | 403 | 409 | 503, message: string, readonly code?: AgentHostCreationErrorCode) { super(message) }
 }
 class ChangedOperationError extends AgentHostCreationError {}
+
+function requestedProvider(request: { hostId: string; provider?: SupportedAgentHostProvider }): SupportedAgentHostProvider {
+  if (request.provider && isSupportedAgentHostProvider(request.provider)) return request.provider
+  return request.hostId === CODEX_LOCAL_HOST_ID ? 'codex' : 'copilotcli'
+}
 
 function hash(request: CreateCommand): string { return createHash('sha256').update(JSON.stringify(agentHostCreateCommandSchema.parse(request))).digest('hex') }
 export async function agentHostCreationWorkspaceId(root: string): Promise<string> { return createHash('sha256').update(await canonicalPolicyRoot(root)).digest('hex') }
@@ -185,8 +192,9 @@ export class AgentHostCreationService {
       }
       await this.checkTask(root, request)
       await this.authorizedRoot(pairId, request.workspaceId, root, location)
-      const result: AgentHostCreationResult = { operationId: request.operationId, taskId: request.taskId, workspaceId: request.workspaceId, hostId: request.hostId, state: 'creating' }
-      const operation: Operation = { schemaVersion: 2, ...(location === 'local' ? { local: true as const } : {}), pairId, root, owner, request, requestHash: hash(request), nativeSessionId: `copilotcli:/${randomUUID()}`, phase: 'reserved',
+      const provider = requestedProvider(request)
+      const result: AgentHostCreationResult = { operationId: request.operationId, taskId: request.taskId, workspaceId: request.workspaceId, hostId: request.hostId, ...(request.provider ? { provider: request.provider } : {}), state: 'creating' }
+      const operation: Operation = { schemaVersion: 2, ...(location === 'local' ? { local: true as const } : {}), pairId, root, owner, request, requestHash: hash(request), nativeSessionId: `${provider}:/${randomUUID()}`, phase: 'reserved',
         nativeAcknowledged: false, bindingRevision: request.expectedRevision, everReady: false, version: 0, result }
       operations.push(operation)
       return { value: { operation, start: true }, changed: true }
@@ -436,11 +444,12 @@ export class AgentHostCreationService {
         if (previous?.result.state === 'abandoned') return { value: previous }
         // Even an undelivered request needs a tombstone: a late create with the
         // same ID must never dispatch after the caller has abandoned it.
+        const provider = requestedProvider(request)
         const next: Operation = previous
           ? { ...previous, phase: 'complete', version: previous.version + 1, result: { ...previous.result, state: 'abandoned', error: undefined } }
           : { schemaVersion: 2, ...(location === 'local' ? { local: true as const } : {}), pairId, root, owner, request, requestHash: hash(request),
-            nativeSessionId: `copilotcli:/${randomUUID()}`, phase: 'complete', nativeAcknowledged: false, bindingRevision: request.expectedRevision,
-            everReady: false, version: 0, result: { operationId: request.operationId, taskId: request.taskId, workspaceId: request.workspaceId, hostId: request.hostId, state: 'abandoned' } }
+            nativeSessionId: `${provider}:/${randomUUID()}`, phase: 'complete', nativeAcknowledged: false, bindingRevision: request.expectedRevision,
+            everReady: false, version: 0, result: { operationId: request.operationId, taskId: request.taskId, workspaceId: request.workspaceId, hostId: request.hostId, ...(request.provider ? { provider: request.provider } : {}), state: 'abandoned' } }
         if (previous) operations[index] = next
         else operations.push(next)
         return { value: next, changed: true }

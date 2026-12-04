@@ -1,4 +1,4 @@
-import type { AgentHostSession } from './agentHost'
+import type { AgentHostSession, SupportedAgentHostProvider } from './agentHost'
 import type { SessionOwner } from './sessionBindings'
 
 export type AgentHostCreationLocation = 'local' | 'remote'
@@ -14,6 +14,8 @@ export interface AgentHostCreationHost {
   hostId: string
   name: string
   available: boolean
+  provider?: SupportedAgentHostProvider
+  providers?: SupportedAgentHostProvider[]
   error?: string
 }
 
@@ -42,6 +44,7 @@ export interface AgentHostCreateRequest {
   workerId: string
   workspaceId: string
   hostId: string
+  provider?: SupportedAgentHostProvider
   expectedRevision: string | null
 }
 
@@ -51,6 +54,7 @@ export interface AgentHostCreation {
   workerId: string
   workspaceId: string
   hostId: string
+  provider?: SupportedAgentHostProvider
   state: 'creating' | 'uncertain' | 'failed' | 'created-unbound' | 'ready' | 'abandoned'
   nativeLifecycle?: 'creating' | 'ready' | 'failed'
   session?: AgentHostSession

@@ -1,6 +1,7 @@
 import { useEffect, useEffectEvent, useRef, useState } from 'react'
 import type { AgentHostCreation, AgentHostCreateRequest, AgentHostCreationLocation, AgentHostWorker } from '../../shared/agentHostCreation'
-import type { AgentHostSession } from '../../shared/agentHost'
+import { agentProviderLabel, formatAgentHostProviders } from '../../shared/agentHost'
+import type { AgentHostSession, SupportedAgentHostProvider } from '../../shared/agentHost'
 import { Icon } from './Primitives'
 import { machineLabel, useMachineAliases } from '../machineAliases'
 import './agent-host-creation.css'
@@ -52,6 +53,7 @@ function CreationControls({ taskId, taskReady, disabled = false, onCreated }: Cr
   const [workerId, setWorkerId] = useState('')
   const [workspaceId, setWorkspaceId] = useState('')
   const [hostId, setHostId] = useState('')
+  const [providerChoice, setProviderChoice] = useState<SupportedAgentHostProvider | ''>('')
   const [catalogueLoaded, setCatalogueLoaded] = useState(false)
   const [historyLoaded, setHistoryLoaded] = useState(false)
   const [catalogueError, setCatalogueError] = useState<string>()
@@ -187,7 +189,18 @@ function CreationControls({ taskId, taskReady, disabled = false, onCreated }: Cr
 
   async function create(): Promise<void> {
     if (!canCreate || running.current?.mode === 'foreground' || savedOperations.current.some(pending) || !worker || !workspace || !host || !taskId) return
-    const request: AgentHostCreateRequest = { operationId: crypto.randomUUID(), taskId, workerId: worker.id, workspaceId: workspace.id, hostId: host.hostId, expectedRevision: workspace.expectedRevision }
+    const resolvedProvider: SupportedAgentHostProvider | undefined = providerChoice && host.providers?.includes(providerChoice)
+      ? providerChoice
+      : host.provider
+    const request: AgentHostCreateRequest = {
+      operationId: crypto.randomUUID(),
+      taskId,
+      workerId: worker.id,
+      workspaceId: workspace.id,
+      hostId: host.hostId,
+      ...(resolvedProvider && resolvedProvider !== 'copilotcli' ? { provider: resolvedProvider } : {}),
+      expectedRevision: workspace.expectedRevision,
+    }
     let completed = false
     await run(async (scope) => {
       const operation: AgentHostCreation = { ...request, state: 'creating' }
@@ -260,7 +273,15 @@ function CreationControls({ taskId, taskReady, disabled = false, onCreated }: Cr
       {!local && <><label className="form-field">Remote worker<select aria-label="Remote worker" value={workerId} disabled={!supported || busy || disabled || !taskId} onChange={(event) => { setWorkerId(event.target.value); setWorkspaceId(''); setHostId('') }}><option value="">Choose a worker</option>{workers.map((item) => <option key={item.id} value={item.id}>{machineLabel(item.owner, aliases)} — {item.state} ({item.id})</option>)}</select></label>
       <label className="form-field">Shared worker workspace<select aria-label="Shared worker workspace" value={workspaceId} disabled={!worker || busy || disabled} onChange={(event) => setWorkspaceId(event.target.value)}><option value="">Choose a workspace</option>{worker?.workspaces.map((item) => <option key={item.id} value={item.id}>{item.name} — {item.canSend ? 'Read and send' : 'Read only'} / task {item.taskState} ({item.id})</option>)}</select></label></>}
       {local && workspace && <p>Current workspace: <strong>{workspace.name}</strong> · <code>{workspace.id}</code></p>}
-      <label className="form-field">Exact Agent Host<select aria-label="Exact Agent Host" value={hostId} disabled={!worker || busy || disabled} onChange={(event) => setHostId(event.target.value)}><option value="">Choose a Host</option>{worker?.hosts.map((item) => <option key={item.hostId} value={item.hostId}>{item.name} — {item.available ? 'available' : 'unavailable'} ({item.hostId})</option>)}</select></label>
+      <label className="form-field">Exact Agent Host<select aria-label="Exact Agent Host" value={hostId} disabled={!worker || busy || disabled} onChange={(event) => {
+        const nextHostId = event.target.value
+        setHostId(nextHostId)
+        const nextHost = worker?.hosts.find((item) => item.hostId === nextHostId)
+        setProviderChoice(nextHost?.provider ?? '')
+      }}><option value="">Choose a Host</option>{worker?.hosts.map((item) => <option key={item.hostId} value={item.hostId}>{item.name} · {formatAgentHostProviders(item)} — {item.available ? 'available' : 'unavailable'} ({item.hostId})</option>)}</select></label>
+      {host && host.providers && host.providers.length > 1 && (
+        <label className="form-field">Harness<select aria-label="Agent harness" value={providerChoice || host.provider || host.providers[0]} disabled={busy || disabled} onChange={(event) => setProviderChoice(event.target.value as SupportedAgentHostProvider)}>{host.providers.map((prov) => <option key={prov} value={prov}>{agentProviderLabel(prov)}</option>)}</select></label>
+      )}
     </div>
     {worker && <div className="ah-creation-selection">
       <p>Machine: <strong title={worker.owner.machineName}>{machineLabel(worker.owner, aliases)}</strong> · Worker: <code>{worker.id}</code> · Owner: <code>{worker.owner.clientId}</code></p>

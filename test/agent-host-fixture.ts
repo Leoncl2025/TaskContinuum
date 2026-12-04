@@ -50,6 +50,9 @@ export async function startAgentHostFixture(initializeMeta?: Record<string, unkn
   let consumeOnNextRemove = false
   let consumeWithRejectOnNextRemove = false
   let withdrawOnNextRemove = false
+  let rejectNextChatDispatch: string | undefined
+  let beforeNextChatDispatch: (() => void) | undefined
+  let stampDifferentOriginOnNextDispatch = false
   let stallRoot = false
   let fetchTurnsDelayMs = 0
   let modelQueries = 0
@@ -228,6 +231,38 @@ export async function startAgentHostFixture(initializeMeta?: Record<string, unkn
           const pending = session.inputNeeded?.find((request) => request.kind === 'toolClientExecution'
             && request.chat === channel && request.toolCall.toolCallId === dispatched.toolCallId)
           if (pending) sessionAction({ type: 'session/inputNeededRemoved', id: pending.id })
+        } else if (rejectNextChatDispatch !== undefined && channel === chatId) {
+          const hook = beforeNextChatDispatch
+          beforeNextChatDispatch = undefined
+          hook?.()
+          const reason = rejectNextChatDispatch
+          rejectNextChatDispatch = undefined
+          const envelope = {
+            channel: chatId,
+            serverSeq: ++sequence,
+            origin: identities.get(socket) ? { clientId: identities.get(socket)!, clientSeq } : undefined,
+            rejectionReason: reason,
+            action: dispatched,
+          } as unknown as ActionEnvelope
+          for (const [peerSocket, subscribed] of subscriptions) {
+            if (subscribed.has(chatId) && peerSocket.readyState === peerSocket.OPEN) {
+              peerSocket.send(JSON.stringify({ jsonrpc: '2.0', method: 'action', params: envelope }))
+            }
+          }
+        } else if (stampDifferentOriginOnNextDispatch && channel === chatId) {
+          stampDifferentOriginOnNextDispatch = false
+          const envelope = {
+            channel: chatId,
+            serverSeq: ++sequence,
+            origin: { clientId: `owner-conn-${randomUUID()}`, clientSeq: 99 },
+            action: dispatched,
+          } as unknown as ActionEnvelope
+          chat = chatReducer(chat, envelope.action as Parameters<typeof chatReducer>[1])
+          for (const [peerSocket, subscribed] of subscriptions) {
+            if (subscribed.has(chatId) && peerSocket.readyState === peerSocket.OPEN) {
+              peerSocket.send(JSON.stringify({ jsonrpc: '2.0', method: 'action', params: envelope }))
+            }
+          }
         } else action(dispatched, dispatchOrigin)
       }
       const delayed = message.method === 'subscribe' ? terminalDelays.get(message.params.channel) : undefined
@@ -247,6 +282,13 @@ export async function startAgentHostFixture(initializeMeta?: Record<string, unkn
     return () => { terminalDelays.delete(resource); release() }
   }
   return { endpoint, hostId, sessionId, chatId, dispatches, dispatchChannels, methods, initializations, action, sessionAction, snapshot, addTerminal, historyTerminals, terminalAction,
+    setRejectNextChatDispatch: (reason?: string, beforeReject?: () => void) => {
+      rejectNextChatDispatch = reason
+      beforeNextChatDispatch = beforeReject
+    },
+    setStampDifferentOriginOnNextDispatch: (enabled: boolean) => {
+      stampDifferentOriginOnNextDispatch = enabled
+    },
     setWorkingDirectories: (directories: string[]) => { session.workingDirectories = [...directories] },
     historyBytes: (bytes: number, responseId = 3, metadataPadding = false) => {
       const metadata = { largeHistory: '' }

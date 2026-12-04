@@ -1,9 +1,10 @@
 import { z } from 'zod'
 import { remoteMachineSchema } from './vscodeRemoteProtocol'
 import { agentHostModelConfigSchema, agentHostModelSelectionSchema } from '../shared/agentHostModelConfig'
-import { agentHostProtocolDescription, agentHostProtocolVersions } from '../shared/agentHost'
+import { agentHostProtocolDescription, agentHostProtocolVersions, SUPPORTED_AGENT_HOST_PROVIDERS } from '../shared/agentHost'
 
 export { agentHostModelSelectionSchema } from '../shared/agentHostModelConfig'
+export const supportedAgentHostProviderSchema = z.enum(SUPPORTED_AGENT_HOST_PROVIDERS)
 export const agentHostModelInfoSchema = z.object({ id: agentHostModelSelectionSchema.shape.id, name: z.string().min(1).max(512), provider: z.string().min(1).max(100), policyState: z.string().optional(), configSchema: agentHostModelConfigSchema.optional() })
 
 export const agentHostIdSchema = z.string().regex(/^[a-zA-Z0-9_-]{8,128}$/)
@@ -14,6 +15,34 @@ export const agentHostIdentitySchema = z.object({ sessionId: agentHostSessionIdS
 export const agentHostTargetSchema = agentHostIdentitySchema.extend({ owner: z.object({ clientId: z.uuid(), machineName: remoteMachineSchema }).strict() }).strict()
 export const agentHostSessionSchema = agentHostTargetSchema.extend({ title: z.string().max(2000), provider: z.string().max(100), updatedAt: z.string().max(100), createdAt: z.string().max(100).optional(), canSend: z.boolean() }).strict()
 export const agentHostCatalogSchema = z.object({ ownerId: z.uuid(), deviceId: z.uuid(), sessions: z.array(agentHostSessionSchema).max(1000) }).strict()
+
+export const agentHostToolConfirmationSchema = z.object({
+  turnId: z.string().min(1).max(512),
+  toolCallId: z.string().min(1).max(512),
+  approved: z.boolean(),
+  resultConfirmation: z.boolean().optional(),
+  selectedOptionId: z.string().min(1).max(256).optional(),
+  reasonMessage: z.string().max(4000).optional(),
+}).strict()
+
+const chatInputAnswerValueSchema = z.discriminatedUnion('kind', [
+  z.object({ kind: z.literal('text'), value: z.string().max(32768) }).strict(),
+  z.object({ kind: z.literal('number'), value: z.number().finite() }).strict(),
+  z.object({ kind: z.literal('boolean'), value: z.boolean() }).strict(),
+  z.object({ kind: z.literal('selected'), value: z.string().max(4096), freeformValues: z.array(z.string().max(4096)).max(32).optional() }).strict(),
+  z.object({ kind: z.literal('selected-many'), value: z.array(z.string().max(4096)).max(64), freeformValues: z.array(z.string().max(4096)).max(32).optional() }).strict(),
+])
+
+export const chatInputAnswerSchema = z.discriminatedUnion('state', [
+  z.object({ state: z.enum(['draft', 'submitted']), value: chatInputAnswerValueSchema }).strict(),
+  z.object({ state: z.literal('skipped'), freeformValues: z.array(z.string().max(4096)).max(32).optional() }).strict(),
+])
+
+export const agentHostInputSubmissionSchema = z.object({
+  requestId: z.string().min(1).max(512),
+  response: z.enum(['accept', 'decline', 'cancel']),
+  answers: z.record(z.string().min(1).max(256), chatInputAnswerSchema).refine((answers) => Object.keys(answers).length <= 64, 'Too many input answers.').optional(),
+}).strict()
 
 export const agentHostAdvertisedVersionSchema = z.string().max(32).regex(/^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/)
 const negotiatedVersionSchema = z.enum(agentHostProtocolVersions)

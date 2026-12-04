@@ -5,6 +5,7 @@ import type { AgentHostBridge } from '../../shared/agentHost'
 type AgentHostModel = Awaited<ReturnType<AgentHostBridge['models']>>[number]
 
 const KNOWN_LEVEL_LABELS: Readonly<Record<string, string>> = {
+  none: 'None',
   minimal: 'Minimal',
   low: 'Low',
   medium: 'Medium',
@@ -14,6 +15,12 @@ const KNOWN_LEVEL_LABELS: Readonly<Record<string, string>> = {
   default: 'Default',
   long_context: 'Long context',
   auto: 'Auto',
+  interactive: 'Agent',
+  plan: 'Plan',
+  'auto-review': 'Auto-Review',
+  'read-only': 'Read Only',
+  'full-access': 'Full Access',
+  fast: 'Fast',
 }
 
 function humanizeKey(key: string): string {

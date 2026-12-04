@@ -23,7 +23,9 @@ import { AgentHostTurnNotDispatchedError } from './agentHostDelivery'
 import type { AgentHostManager } from './agentHostManager'
 import { canonicalPolicyRoot } from './linkedSessionPolicy'
 import { readRepositorySessionLinksForAuthorization } from './repositorySessionLinks'
+import { abortable } from './shared/abortable'
 import { JsonFileSizeError, readJsonBounded, writeTextAtomic } from './shared/storage'
+import type { TaskContinuumAgentHostTools } from './taskContinuumAgentHostTools'
 import type { VSCodeDeviceClient } from './vscodeDeviceClient'
 import { readTaskWorkspaceMetadata } from './workspaceReader'
 import type { WorkspaceTaskMetadata } from './workspaceReader'
@@ -150,6 +152,8 @@ export class SessionCollaborationService {
   private readonly scheduledDrains = new Set<string>()
   private readonly watchers = new Map<string, { root: string; target: AgentHostTarget; connection: AgentHostConnection; unlisten: () => void }>()
   private readonly loadedConnections = new Map<string, AgentHostConnection>()
+  private readonly attachedTools = new Map<string, { connection: AgentHostConnection; close: () => void }>()
+  private nativeTools?: Pick<TaskContinuumAgentHostTools, 'attachWithPublication'>
   private readonly expiryTimer: ReturnType<typeof setInterval>
   private closed = false
 
@@ -162,6 +166,10 @@ export class SessionCollaborationService {
       void this.expireQueuedMessages().catch(() => {})
     }, 15_000)
     this.expiryTimer.unref()
+  }
+
+  setNativeTools(tools: Pick<TaskContinuumAgentHostTools, 'attachWithPublication'>): void {
+    this.nativeTools = tools
   }
 
   get hasActiveWork(): boolean {
@@ -435,7 +443,27 @@ export class SessionCollaborationService {
         }
         release = connection.retain()
         this.loadedConnections.set(key, connection)
+        let publishedTools: Promise<void> | undefined
+        if (this.nativeTools && connection.isNative) {
+          const priorTools = this.attachedTools.get(key)
+          if (priorTools && priorTools.connection !== connection) {
+            priorTools.close()
+            this.attachedTools.delete(key)
+          }
+          if (!this.attachedTools.has(key)) {
+            const attached = this.nativeTools.attachWithPublication(
+              canonicalRoot,
+              connection,
+              async (scope) => { await this.deps.agentHosts.authorize(scope, link) },
+            )
+            this.attachedTools.set(key, { connection, close: attached.close })
+            publishedTools = attached.published
+          }
+        }
         await connection.open()
+        if (publishedTools) {
+          await abortable(publishedTools, AbortSignal.timeout(1000)).catch(() => undefined)
+        }
         if (this.closed) {
           release()
           throw new CollaborationError('UNAVAILABLE', 'Session collaboration service is closed.')
@@ -867,6 +895,8 @@ export class SessionCollaborationService {
     clearInterval(this.expiryTimer)
     for (const watcher of this.watchers.values()) watcher.unlisten()
     this.watchers.clear()
+    for (const attached of this.attachedTools.values()) attached.close()
+    this.attachedTools.clear()
     await Promise.all(this.targetOperations.values())
     await this.writing
   }
