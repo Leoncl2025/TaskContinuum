@@ -18,6 +18,8 @@ import {
   groupToolListRequestSchema,
   groupToolPostRequestSchema,
   groupToolReadRequestSchema,
+  isSilentGroupAck,
+  normalizeGroupAgentReply,
   renameGroupSessionRequestSchema,
   resumeGroupDeliveryRequestSchema,
   sendGroupMessageRequestSchema,
@@ -69,9 +71,16 @@ function deterministicUuid(seed: string): string {
 function extractMarkdownReply(parts: readonly ResponsePart[]): string {
   const chunks: string[] = []
   for (const part of parts) {
-    if (part.kind === 'markdown' && part.content.trim()) {
-      chunks.push(part.content.trim())
-    }
+    if (part.kind !== 'markdown') continue
+    const cleaned = normalizeGroupAgentReply(part.content)
+    if (!cleaned) continue
+    if (chunks.length > 0 && isSilentGroupAck(cleaned)) continue
+    if (chunks.at(-1) === cleaned) continue
+    chunks.push(cleaned)
+  }
+  if (chunks.length > 1) {
+    const nonSilent = chunks.filter((chunk) => !isSilentGroupAck(chunk))
+    if (nonSilent.length > 0) return nonSilent.join('\n\n').trim()
   }
   return chunks.join('\n\n').trim()
 }
@@ -448,9 +457,11 @@ export class GroupSessionService {
       }
 
       const validParticipantHandles = new Set(group.participants.map((p) => p.handle))
+      const mentionResolution = extractGroupMentions(request.text, group.participants, { allowImplicitAll: true })
+      const hasExplicitTargets = Boolean(request.explicitRecipients?.length) || mentionResolution.explicit
       const targetHandles = request.explicitRecipients?.length
         ? request.explicitRecipients.filter((handle) => validParticipantHandles.has(handle))
-        : extractGroupMentions(request.text, group.participants, { allowImplicitAll: true }).handles
+        : mentionResolution.handles
 
       const now = this.isoNow()
       const seq = group.nextSeq++
@@ -492,6 +503,7 @@ export class GroupSessionService {
           recipient: participant,
           unreadContext,
           currentMessage: message,
+          replyOptional: !hasExplicitTargets,
         })
         return {
           participant: structuredClone(participant),
@@ -532,7 +544,7 @@ export class GroupSessionService {
       if (!participant) throw new CollaborationError('NOT_FOUND', `Participant @${request.handle} is no longer in this group.`)
       const delivery = message.deliveries.find((item) => item.handle === request.handle)
       if (!delivery) throw new CollaborationError('NOT_FOUND', 'Delivery entry was not found.')
-      if (isActiveDeliveryState(delivery.state) || delivery.state === 'replied') {
+      if (isActiveDeliveryState(delivery.state) || delivery.state === 'replied' || delivery.state === 'listened') {
         return { groupSnapshot: structuredClone(group), dispatch: undefined }
       }
 
@@ -547,12 +559,14 @@ export class GroupSessionService {
       message.hop = 0
       group.updatedAt = now
 
+      const mentionCheck = extractGroupMentions(message.text, group.participants, { allowImplicitAll: message.sender.kind === 'user' })
       const unreadContext = group.messages.filter((m) => m.seq > participant.lastDeliveredSeq && m.seq < message.seq)
       const envelopeText = formatGroupSingleTrackEnvelope({
         group,
         recipient: participant,
         unreadContext,
         currentMessage: message,
+        replyOptional: message.sender.kind === 'user' && !mentionCheck.explicit,
       })
 
       await this.persistState(state)
@@ -602,15 +616,43 @@ export class GroupSessionService {
         throw new CollaborationError('ACCESS_DENIED', 'Calling session is not a participant of this group session.')
       }
 
+      const cleanedText = normalizeGroupAgentReply(text)
+      const silentAck = isSilentGroupAck(cleanedText)
+
       if (options.markDeliveryTurnExplicit && options.sourceTurnId) {
         for (const msg of group.messages) {
           for (const d of msg.deliveries) {
             if (agentHostKey(d.target) === agentHostKey(sourceTarget) && (d.turnId === options.sourceTurnId || d.messageId === options.sourceTurnId)) {
               d.explicitPost = true
-              d.state = 'replied'
+              d.state = silentAck ? 'listened' : 'replied'
               d.updatedAt = this.isoNow()
             }
           }
+        }
+      }
+
+      if (silentAck) {
+        await this.persistState(state)
+        this.notifyChanged(canonicalRoot)
+        return {
+          group: structuredClone(group),
+          message: {
+            id: messageId,
+            seq: Math.max(1, group.nextSeq - 1),
+            createdAt: this.isoNow(),
+            sender: {
+              kind: 'session' as const,
+              handle: senderMember.handle,
+              label: senderMember.labelSnapshot,
+              taskId: senderMember.taskId,
+              target: structuredClone(senderMember.target),
+            },
+            text: '[NO_REPLY]',
+            mentions: [],
+            hop: 1,
+            deliveries: [],
+          },
+          notifiedHandles: [],
         }
       }
 
@@ -675,7 +717,7 @@ export class GroupSessionService {
           target: structuredClone(senderMember.target),
           ...(options.sourceTurnId ? { sourceTurnId: options.sourceTurnId } : {}),
         },
-        text,
+        text: cleanedText,
         mentions: targetHandles,
         hop,
         deliveries,
@@ -790,8 +832,8 @@ export class GroupSessionService {
       const message = group.messages.find((item) => item.id === roomMessageId)
       const delivery = message?.deliveries.find((item) => item.messageId === deliveryMessageId)
       if (!message || !delivery) return
-      // Do not overwrite if a live watcher already observed turn completion (`replied`)!
-      if (delivery.state === 'replied') return
+      // Do not overwrite if a live watcher already observed turn completion (`replied` / `listened`)!
+      if (delivery.state === 'replied' || delivery.state === 'listened') return
       delivery.state = mappedState
       delivery.turnId = turnId
       delivery.reason = reason
@@ -957,20 +999,21 @@ export class GroupSessionService {
                   delivery.updatedAt = this.isoNow()
                   mutated = true
                 } else {
-                  delivery.state = 'replied'
+                  const replyText = delivery.explicitPost
+                    ? ''
+                    : extractMarkdownReply(completedTurn.responseParts)
+                  const silent = !delivery.explicitPost && (!replyText || isSilentGroupAck(replyText))
+                  delivery.state = silent ? 'listened' : 'replied'
                   delivery.updatedAt = this.isoNow()
                   mutated = true
-                  if (!delivery.explicitPost) {
-                    const replyText = extractMarkdownReply(completedTurn.responseParts)
-                    if (replyText) {
-                      pendingMirrors.push({
-                        groupId: group.id,
-                        sourceTurnId: turnId,
-                        replyMessageId: deterministicUuid(`${group.id}:${delivery.messageId}:auto-reply`),
-                        replyText,
-                        parentHop: msg.hop,
-                      })
-                    }
+                  if (!delivery.explicitPost && !silent && replyText) {
+                    pendingMirrors.push({
+                      groupId: group.id,
+                      sourceTurnId: turnId,
+                      replyMessageId: deterministicUuid(`${group.id}:${delivery.messageId}:auto-reply`),
+                      replyText,
+                      parentHop: msg.hop,
+                    })
                   }
                 }
               }

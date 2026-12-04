@@ -307,8 +307,10 @@ describe('Group Sessions UI: right-click creation, visual distinction, and singl
     function GridAndSidebarHarness() {
       const [tree, setTree] = useState(() => createInitialPaneTree(['T-0002'], 'T-0002', { 'T-0002': groupId }))
       const [groupState, setGroupState] = useState(initialGroup)
+      const [headerSlot, setHeaderSlot] = useState<HTMLDivElement | null>(null)
       return (
         <div>
+          <div data-testid="unified-titlebar-slot" ref={setHeaderSlot} />
           <AgentHostSessionsSidebar
             taskId="T-0002"
             taskTitle="UI based on Electron"
@@ -330,6 +332,7 @@ describe('Group Sessions UI: right-click creation, visual distinction, and singl
             groupSessionsByTask={{ 'T-0002': [groupState] }}
             orderedBindingsForTask={(id) => bindings[id] ?? []}
             theme="dark"
+            unifiedHeaderTarget={headerSlot}
             cachedTitles={{}}
             onSendGroupMessage={async (req) => {
               const updated = await onSendGroupMessage(req)
@@ -343,6 +346,7 @@ describe('Group Sessions UI: right-click creation, visual distinction, and singl
     }
 
     render(<GridAndSidebarHarness />)
+    const titlebarSlot = screen.getByTestId('unified-titlebar-slot')
 
     // 1. Sidebar distinctly renders GROUP SESSIONS vs INDIVIDUAL SESSIONS
     const groupSection = screen.getByRole('region', { name: 'Group sessions for T-0002' })
@@ -350,32 +354,42 @@ describe('Group Sessions UI: right-click creation, visual distinction, and singl
     expect(within(groupSection).getByText('@dev · @test')).toBeInTheDocument()
     expect(screen.getByText('INDIVIDUAL SESSIONS')).toBeInTheDocument()
 
-    // 2. GroupSessionPanel distinctly renders GROUP badge, Single-track room indicator, @handle roster, and live @mention routing preview
+    // 2. Unified titlebar slot contains ONLY the active Group Session header (no stacked headers)
+    expect(titlebarSlot.querySelectorAll('.ahp-chat-header')).toHaveLength(1)
+    expect(within(titlebarSlot).getByText('GROUP')).toBeInTheDocument()
+    expect(within(titlebarSlot).getByText('API Contract Room')).toBeInTheDocument()
+
+    // 3. GroupSessionPanel uses scrollable `.chat-log` and personal-chat `.message-assistant` / `.send-button` layout
     const groupPanel = screen.getByRole('complementary', { name: 'Group session API Contract Room' })
     expect(groupPanel).toHaveAttribute('data-session-kind', 'group')
-    expect(within(groupPanel).getByText('GROUP')).toBeInTheDocument()
-    expect(within(groupPanel).getByText('Single-track room')).toBeInTheDocument()
-    expect(within(groupPanel).getByText('Routing to all 2 members')).toBeInTheDocument()
+    expect(groupPanel.querySelector('.chat-log')).not.toBeNull()
+    expect(groupPanel.querySelector('.message.message-assistant')).not.toBeNull()
+    expect(within(groupPanel).getByText('All listen · optional reply')).toBeInTheDocument()
 
     // Clicking @test mention chip in composer routing bar updates live routing preview to ONLY @test!
     const routingBar = within(groupPanel).getByLabelText('Insert @mention')
     await user.click(within(routingBar).getByRole('button', { name: '@test' }))
-    expect(within(groupPanel).getByText('Routing to @test')).toBeInTheDocument()
+    expect(within(groupPanel).getByText('To @test')).toBeInTheDocument()
     await user.type(within(groupPanel).getByRole('textbox', { name: 'Message group API Contract Room' }), 'run smoke check{Enter}')
     expect(onSendGroupMessage).toHaveBeenCalledOnce()
     expect(onSendGroupMessage.mock.calls[0][0].text).toBe('@test run smoke check')
 
-    // 3. Clicking "Open session" on @dev's reply jumps directly to Dev Session's 1-on-1 AgentHostPanel!
+    // 4. Clicking "Open session" on @dev's reply jumps directly to Dev Session's 1-on-1 AgentHostPanel,
+    //    and the unified titlebar slot cleanly unmounts GroupSessionPanel's portal so ONLY 1 header is rendered!
     await user.click(within(groupPanel).getByRole('button', { name: /Open session/i }))
     const singlePanel = await screen.findByRole('complementary', { name: 'Agent Host task chat' })
+    expect(titlebarSlot.querySelectorAll('.ahp-chat-header')).toHaveLength(1)
+    expect(within(titlebarSlot).queryByText('GROUP')).not.toBeInTheDocument()
 
-    // 4. Inside Dev Session's 1-on-1 chat, the single-track envelope turn shows Group provenance + jumps back to the room on click!
+    // 5. Inside Dev Session's 1-on-1 chat, the single-track envelope turn shows Group provenance + jumps back to the room on click!
     expect(await within(singlePanel).findByText('Group · API Contract Room')).toBeInTheDocument()
     expect(within(singlePanel).getByText('@dev check `/login` contract')).toBeInTheDocument()
     const jumpBackBtn = within(singlePanel).getByRole('button', { name: /Open group: API Contract Room/i })
     await user.click(jumpBackBtn)
 
     expect(await screen.findByRole('complementary', { name: 'Group session API Contract Room' })).toBeVisible()
+    expect(titlebarSlot.querySelectorAll('.ahp-chat-header')).toHaveLength(1)
+    expect(within(titlebarSlot).getByText('GROUP')).toBeInTheDocument()
   })
 
   it('renders clean single-track group envelope context inside standalone AgentHostPanel', async () => {

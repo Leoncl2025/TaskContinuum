@@ -1,10 +1,11 @@
-import { memo, useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { KeyboardEvent as ReactKeyboardEvent, MouseEvent as ReactMouseEvent } from 'react'
 import { createPortal } from 'react-dom'
 import { agentHostKey } from '../../shared/agentHost'
 import {
   extractGroupMentions,
   GROUP_SESSION_LIMITS,
+  normalizeGroupAgentReply,
 } from '../../shared/groupSessions'
 import type {
   GroupDeliveryState,
@@ -17,6 +18,8 @@ import type {
   SendGroupMessageRequest,
 } from '../../shared/groupSessions'
 import type { TaskRecord } from '../../shared/tasks'
+import { ChatLinkActiveContext, ChatLinkTargetContext } from '../chat/chatLinkContext'
+import { copyMarkdownSelection } from '../chat/copyMarkdownSelection'
 import type { LinkedSessionReference } from '../chat/messageOrigin'
 import { sessionBindingKey } from '../chat/sessionBindings'
 import type { SessionBinding } from '../chat/sessionBindings'
@@ -25,12 +28,13 @@ import type { SplitDirection } from '../layout'
 import { machineLabel, useMachineAliases } from '../machineAliases'
 import { useUserProfile } from '../userProfile'
 import { ChatMarkdown } from './ChatMarkdown'
-import { Icon, IconButton } from './Primitives'
+import { Dialog, Icon, IconButton } from './Primitives'
 
 interface GroupSessionPanelProps {
   readonly task: TaskRecord
   readonly group: GroupSessionRecord
   readonly paneSlot?: 'single' | 'primary' | 'secondary'
+  readonly splitOrientation?: 'horizontal' | 'vertical'
   readonly minimalHeader?: boolean
   readonly closeLabel?: string
   readonly hideClose?: boolean
@@ -51,6 +55,8 @@ interface GroupSessionPanelProps {
   onSplitSession?(direction: SplitDirection, taskId: string, sessionKey: string): void
   onSplitRight?(): void
   onSplitDown?(): void
+  onToggleSplitOrientation?(): void
+  onSwapSplit?(): void
   onActivatePane?(): void
   onHeaderContextMenu?(
     anchor: { x: number; y: number },
@@ -64,16 +70,6 @@ interface GroupSessionPanelProps {
   onBusy?(busy: boolean, panelKey?: string): void
 }
 
-const PARTICIPANT_TONES = ['teal', 'violet', 'amber', 'blue', 'emerald', 'rose'] as const
-
-function toneForHandle(handle: string): typeof PARTICIPANT_TONES[number] {
-  let hash = 0
-  for (let index = 0; index < handle.length; index++) {
-    hash = ((hash << 5) - hash + handle.charCodeAt(index)) | 0
-  }
-  return PARTICIPANT_TONES[Math.abs(hash) % PARTICIPANT_TONES.length]
-}
-
 function deliveryStatusMeta(state: GroupDeliveryState): { icon: string; label: string; spinning?: boolean; actionable?: boolean } {
   switch (state) {
     case 'dispatching':
@@ -84,10 +80,12 @@ function deliveryStatusMeta(state: GroupDeliveryState): { icon: string; label: s
       return { icon: 'loading', label: 'Responding…', spinning: true }
     case 'replied':
       return { icon: 'check', label: 'Replied' }
+    case 'listened':
+      return { icon: 'eye', label: 'Listened' }
     case 'paused':
-      return { icon: 'debug-pause', label: 'Paused (hop limit)', actionable: true }
+      return { icon: 'debug-pause', label: 'Paused', actionable: true }
     case 'blocked':
-      return { icon: 'shield', label: 'Blocked (draft)', actionable: true }
+      return { icon: 'shield', label: 'Blocked', actionable: true }
     case 'uncertain':
       return { icon: 'question', label: 'Uncertain', actionable: true }
     case 'failed':
@@ -113,6 +111,7 @@ function detectMentionCompletion(text: string, caretOffset: number): ActiveMenti
 const GroupMessageItem = memo(function GroupMessageItem({
   message,
   groupId,
+  active,
   aliases,
   linkedByTargetKey,
   resumingKey,
@@ -121,6 +120,7 @@ const GroupMessageItem = memo(function GroupMessageItem({
 }: {
   readonly message: GroupSessionMessage
   readonly groupId: GroupSessionId
+  readonly active: boolean
   readonly aliases: Readonly<Record<string, string>>
   readonly linkedByTargetKey: ReadonlyMap<string, LinkedSessionReference>
   readonly resumingKey: string | null
@@ -136,36 +136,65 @@ const GroupMessageItem = memo(function GroupMessageItem({
       tooltip: formatExactTurnDateTime(ms),
     }
   }, [message.createdAt])
-  const sender = message.sender
-  const senderSessionRef = sender.kind === 'session'
-    ? linkedByTargetKey.get(agentHostKey(sender.target))
-    : undefined
-  const senderTone = sender.kind === 'session' ? toneForHandle(sender.handle) : undefined
 
-  return (
-    <article
-      className={`message group-room-message ${sender.kind === 'session' ? 'is-member-reply' : 'is-operator-post'}`}
-      data-member-tone={senderTone}
-      data-group-seq={message.seq}
-    >
-      <header className="turn-header group-message-header">
-        <div className="turn-header-identity">
-          {sender.kind === 'session' ? (
-            <>
-              <span className="turn-actor-avatar is-group-member" data-member-tone={senderTone} aria-hidden="true">
-                <Icon name="copilot" />
-              </span>
-              <span className="group-handle-badge" data-member-tone={senderTone}>@{sender.handle}</span>
-              <strong className="turn-actor-name">{senderSessionRef?.label ?? sender.label}</strong>
-              <span className="turn-machine-badge" title={sender.target.owner.machineName}>
-                {machineLabel(sender.target.owner, aliases)}
-              </span>
-              <span className="group-member-task-chip">{sender.taskId}</span>
-            </>
-          ) : (
-            <>
+  const sender = message.sender
+  const cleanedMarkdown = useMemo(
+    () => sender.kind === 'session' ? normalizeGroupAgentReply(message.text) : message.text,
+    [sender.kind, message.text],
+  )
+  const deliveryNodes = message.deliveries.length > 0 && (
+    <span className="group-turn-deliveries" aria-label="Member delivery status">
+      {message.deliveries.map((delivery: GroupMessageDelivery) => {
+        const meta = deliveryStatusMeta(delivery.state)
+        const targetRef = linkedByTargetKey.get(agentHostKey(delivery.target))
+        const itemKey = `${message.id}:${delivery.handle}`
+        const isResuming = resumingKey === itemKey
+        return (
+          <span
+            key={delivery.handle}
+            className="group-delivery-pill"
+            data-delivery-state={delivery.state}
+            title={delivery.reason || `@${delivery.handle}: ${meta.label}`}
+          >
+            <Icon name={meta.icon} className={meta.spinning ? 'codicon-modifier-spin' : undefined} />
+            {targetRef && onSelectLinkedSession ? (
+              <button
+                type="button"
+                className="group-delivery-member-btn"
+                title={`Open @${delivery.handle} (${targetRef.label})`}
+                onClick={() => onSelectLinkedSession(targetRef.taskId, targetRef.binding)}
+              >
+                @{delivery.handle}
+              </button>
+            ) : (
+              <span className="group-delivery-member-name">@{delivery.handle}</span>
+            )}
+            <span className="group-delivery-state-text">{meta.label}</span>
+            {meta.actionable && (
+              <button
+                type="button"
+                className="group-delivery-retry-btn"
+                disabled={isResuming}
+                onClick={() => onResumeDelivery({ groupId, messageId: message.id, handle: delivery.handle })}
+              >
+                {isResuming ? 'Sending…' : delivery.state === 'paused' ? 'Deliver' : 'Retry'}
+              </button>
+            )}
+          </span>
+        )
+      })}
+    </span>
+  )
+
+  if (sender.kind === 'user') {
+    const initial = Array.from(sender.displayName.trim())[0]?.toUpperCase()
+    return (
+      <div data-turn-id={message.id} data-group-seq={message.seq}>
+        <article className="message message-user">
+          <header className="turn-header turn-header-user">
+            <div className="turn-header-identity">
               <span className="turn-actor-avatar is-user" aria-hidden="true">
-                {Array.from(sender.displayName.trim())[0]?.toUpperCase() ?? <Icon name="account" />}
+                {initial ?? <Icon name="account" />}
               </span>
               <strong className="turn-actor-name">{sender.displayName}</strong>
               {sender.machineName && (
@@ -173,81 +202,61 @@ const GroupMessageItem = memo(function GroupMessageItem({
                   {machineLabel({ machineName: sender.machineName, clientId: sender.clientId }, aliases)}
                 </span>
               )}
-            </>
-          )}
-        </div>
-
-        <div className="group-message-header-right">
-          <span className="group-seq-pill" title={`Room message #${message.seq}`}>#{message.seq}</span>
-          {sender.kind === 'session' && senderSessionRef && onSelectLinkedSession && (
-            <button
-              type="button"
-              className="group-open-session-link"
-              title={`Open ${senderSessionRef.label} private 1-on-1 chat`}
-              onClick={() => onSelectLinkedSession(senderSessionRef.taskId, senderSessionRef.binding)}
-            >
-              <Icon name="go-to-file" />
-              <span>Open session</span>
-            </button>
-          )}
-          {timestamp && (
-            <time className="group-message-time" dateTime={timestamp.iso} title={timestamp.tooltip}>
-              {timestamp.short}
-            </time>
-          )}
-        </div>
-      </header>
-
-      <div className="group-message-body">
-        <ChatMarkdown source={message.text} />
+            </div>
+          </header>
+          <div className="message-text">{message.text}</div>
+        </article>
+        {(deliveryNodes || timestamp) && (
+          <div className="message-turn-meta message-turn-meta-user group-turn-meta-user">
+            {deliveryNodes}
+            {timestamp && <time dateTime={timestamp.iso} title={timestamp.tooltip}>{timestamp.short}</time>}
+          </div>
+        )}
       </div>
+    )
+  }
 
-      {message.deliveries.length > 0 && (
-        <footer className="group-delivery-strip" aria-label="Member delivery status">
-          {message.deliveries.map((delivery: GroupMessageDelivery) => {
-            const meta = deliveryStatusMeta(delivery.state)
-            const targetRef = linkedByTargetKey.get(agentHostKey(delivery.target))
-            const itemKey = `${message.id}:${delivery.handle}`
-            const isResuming = resumingKey === itemKey
-            const tone = toneForHandle(delivery.handle)
-            return (
-              <div
-                key={delivery.handle}
-                className="group-delivery-pill"
-                data-delivery-state={delivery.state}
-                data-member-tone={tone}
-                title={delivery.reason || `${delivery.handle}: ${meta.label}`}
-              >
-                <Icon name={meta.icon} className={meta.spinning ? 'codicon-modifier-spin' : undefined} />
-                {targetRef && onSelectLinkedSession ? (
-                  <button
-                    type="button"
-                    className="group-delivery-member-btn"
-                    title={`Jump to @${delivery.handle} (${targetRef.label})`}
-                    onClick={() => onSelectLinkedSession(targetRef.taskId, targetRef.binding)}
-                  >
-                    @{delivery.handle}
-                  </button>
-                ) : (
-                  <span className="group-delivery-member-name">@{delivery.handle}</span>
-                )}
-                <span className="group-delivery-state-text">{meta.label}</span>
-                {meta.actionable && (
-                  <button
-                    type="button"
-                    className="group-delivery-retry-btn"
-                    disabled={isResuming}
-                    onClick={() => onResumeDelivery({ groupId, messageId: message.id, handle: delivery.handle })}
-                  >
-                    {isResuming ? 'Sending…' : delivery.state === 'paused' ? 'Deliver' : 'Retry'}
-                  </button>
-                )}
-              </div>
-            )
-          })}
-        </footer>
-      )}
-    </article>
+  const senderSessionRef = linkedByTargetKey.get(agentHostKey(sender.target))
+  const displayLabel = senderSessionRef?.label ?? sender.label
+  const ownerDisplay = machineLabel(sender.target.owner, aliases)
+
+  return (
+    <ChatLinkTargetContext.Provider value={sender.target}>
+      <ChatLinkActiveContext.Provider value={active}>
+        <div data-turn-id={message.id} data-group-seq={message.seq}>
+          <article className="message message-assistant">
+            <header className="turn-header turn-header-assistant group-assistant-header">
+              <span className="turn-actor-avatar is-assistant" aria-hidden="true">
+                <Icon name="copilot" />
+              </span>
+              <strong className="turn-actor-name">{displayLabel}</strong>
+              <span className="turn-machine-badge is-assistant" title={sender.target.owner.machineName}>
+                {ownerDisplay}
+              </span>
+              <span className="group-assistant-handle-tag">@{sender.handle}</span>
+              {senderSessionRef && onSelectLinkedSession && (
+                <button
+                  type="button"
+                  className="group-open-session-link"
+                  title={`Open ${displayLabel} 1-on-1 chat`}
+                  onClick={() => onSelectLinkedSession(senderSessionRef.taskId, senderSessionRef.binding)}
+                >
+                  <Icon name="go-to-file" />
+                  <span>Open session</span>
+                </button>
+              )}
+            </header>
+            <ChatMarkdown source={cleanedMarkdown} />
+          </article>
+          {(deliveryNodes || timestamp) && (
+            <div className="message-turn-meta message-turn-meta-assistant group-turn-meta-assistant">
+              {timestamp && <time dateTime={timestamp.iso} title={timestamp.tooltip}>{timestamp.short}</time>}
+              {deliveryNodes}
+            </div>
+          )}
+        </div>
+      </ChatLinkActiveContext.Provider>
+    </ChatLinkTargetContext.Provider>
   )
 })
 
@@ -255,6 +264,7 @@ export function GroupSessionPanel({
   task,
   group,
   paneSlot = 'single',
+  splitOrientation = 'horizontal',
   minimalHeader = false,
   closeLabel = 'Hide chat panel',
   hideClose = false,
@@ -263,16 +273,20 @@ export function GroupSessionPanel({
   headerTarget,
   linkedSessions = [],
   visible = true,
+  active = true,
   canSplitMore = false,
   panelKey,
   onRename,
   onManageMembers,
+  onDeleteGroup,
   onSendMessage,
   onResumeDelivery,
   onSelectLinkedSession,
   onSplitSession,
   onSplitRight,
   onSplitDown,
+  onToggleSplitOrientation,
+  onSwapSplit,
   onActivatePane,
   onHeaderContextMenu,
   onDraftChange,
@@ -282,7 +296,6 @@ export function GroupSessionPanel({
 }: GroupSessionPanelProps) {
   const aliases = useMachineAliases()
   const userProfile = useUserProfile()
-  const composerId = useId()
   const [draft, setDraft] = useState(initialDraft)
   const [seenDraftNonce, setSeenDraftNonce] = useState<number | undefined>(restoredDraft?.nonce)
   if (restoredDraft && restoredDraft.nonce !== seenDraftNonce) {
@@ -292,14 +305,20 @@ export function GroupSessionPanel({
 
   const [renaming, setRenaming] = useState(false)
   const [titleInput, setTitleInput] = useState(group.title)
+  const [detailsOpen, setDetailsOpen] = useState(false)
   const [sending, setSending] = useState(false)
   const [resumingKey, setResumingKey] = useState<string | null>(null)
   const [sendError, setSendError] = useState<string | null>(null)
+  const [unseenBelow, setUnseenBelow] = useState(false)
   const [caretOffset, setCaretOffset] = useState(0)
   const [dismissedCompletionAt, setDismissedCompletionAt] = useState<number | null>(null)
   const [completionIndex, setCompletionIndex] = useState(0)
 
-  const streamRef = useRef<HTMLDivElement>(null)
+  const logRef = useRef<HTMLDivElement>(null)
+  const logSizeRef = useRef({ width: 0, height: 0 })
+  const lastScrollTopRef = useRef(0)
+  const followingRef = useRef(true)
+  const prevMessageCountRef = useRef(group.messages.length)
   const textareaRef = useRef<HTMLTextAreaElement>(null)
   const draftRef = useRef(draft)
   useEffect(() => {
@@ -320,11 +339,33 @@ export function GroupSessionPanel({
   }, [sending, onBusy, panelKey])
 
   useEffect(() => {
-    if (!visible) return
-    const stream = streamRef.current
-    if (!stream) return
-    stream.scrollTop = stream.scrollHeight
-  }, [group.messages.length, visible])
+    const el = logRef.current
+    if (!el || typeof ResizeObserver === 'undefined') return
+    logSizeRef.current = { width: el.clientWidth, height: el.clientHeight }
+    const observer = new ResizeObserver(() => {
+      const wasFollowing = followingRef.current
+      logSizeRef.current = { width: el.clientWidth, height: el.clientHeight }
+      if (wasFollowing) {
+        el.scrollTop = el.scrollHeight
+        lastScrollTopRef.current = el.scrollTop
+      }
+    })
+    observer.observe(el)
+    return () => observer.disconnect()
+  }, [])
+
+  useEffect(() => {
+    const el = logRef.current
+    const priorCount = prevMessageCountRef.current
+    prevMessageCountRef.current = group.messages.length
+    if (!visible || !el) return
+    if (followingRef.current) {
+      el.scrollTop = el.scrollHeight
+      lastScrollTopRef.current = el.scrollTop
+    } else if (group.messages.length > priorCount) {
+      queueMicrotask(() => setUnseenBelow(true))
+    }
+  }, [group.messages, visible])
 
   const linkedByTargetKey = useMemo(() => {
     const map = new Map<string, LinkedSessionReference>()
@@ -362,7 +403,7 @@ export function GroupSessionPanel({
     const q = activeCompletion.query
     const items: { handle: string; description: string }[] = []
     if ('all'.startsWith(q)) {
-      items.push({ handle: 'all', description: `Notify all ${group.participants.length} members` })
+      items.push({ handle: 'all', description: `Explicitly prompt all ${group.participants.length} members` })
     }
     for (const member of group.participants) {
       if (!q || member.handle.includes(q) || member.labelSnapshot.toLowerCase().includes(q)) {
@@ -443,6 +484,8 @@ export function GroupSessionPanel({
     if (!trimmed || sending || group.participants.length === 0) return
     setSendError(null)
     setSending(true)
+    followingRef.current = true
+    setUnseenBelow(false)
     const messageId = crypto.randomUUID()
     const snapshot = draft
     updateDraft('', 0)
@@ -520,20 +563,49 @@ export function GroupSessionPanel({
     )
   }
 
-  const stateSummary = activeDeliveriesCount > 0
-    ? `${activeDeliveriesCount} ${activeDeliveriesCount === 1 ? 'member active' : 'members active'}`
-    : `${group.participants.length} ${group.participants.length === 1 ? 'member' : 'members'}`
+  const stateCode = activeDeliveriesCount > 0 ? 'Agent responding' : 'Connected'
+  const stateLabel = activeDeliveriesCount > 0
+    ? `${activeDeliveriesCount} responding`
+    : 'Ready'
+  const membersSummary = group.participants.map((p) => `@${p.handle}`).join(', ')
 
-  const headerContent = (
-    <header
-      className="ahp-chat-header group-chat-header"
+  const chatActions = (
+    <>
+      {onManageMembers && (
+        <IconButton icon="person-add" label="Manage group members" title="Add or remove member sessions" onClick={() => { setDetailsOpen(false); onManageMembers() }} />
+      )}
+      {onSessions && (
+        <IconButton icon="server-environment" label="Browse task sessions" title="Open sessions sidebar" onClick={() => { setDetailsOpen(false); onSessions() }} />
+      )}
+      {onSplitRight && (
+        <IconButton
+          icon="split-horizontal"
+          label="Split chat right"
+          title="Split chat right (Ctrl+\) · Alt+Click to split down"
+          onClick={(event) => {
+            setDetailsOpen(false)
+            if (event.altKey && onSplitDown) onSplitDown()
+            else onSplitRight()
+          }}
+        />
+      )}
+      {onDeleteGroup && (
+        <IconButton icon="trash" label="Delete group session" title="Delete group session" onClick={() => { setDetailsOpen(false); onDeleteGroup() }} />
+      )}
+      {!hideClose && <IconButton icon="close" label={closeLabel} onClick={() => { setDetailsOpen(false); onClose() }} />}
+    </>
+  )
+
+  const HeaderTag = headerTarget ? 'div' : 'header'
+  const header = (
+    <HeaderTag
+      className="ahp-chat-header"
       aria-label="Group session header"
-      onContextMenu={openHeaderMenu}
+      role={headerTarget ? 'group' : undefined}
+      onContextMenu={onHeaderContextMenu ? openHeaderMenu : undefined}
     >
-      <div className="ahp-chat-title group-chat-title">
-        <span className="group-header-icon-badge" aria-hidden="true">
-          <Icon name="organization" />
-        </span>
+      <div className="ahp-chat-title">
+        {!minimalHeader && <Icon name="organization" />}
         <span className="group-kind-badge">GROUP</span>
         {renaming ? (
           <input
@@ -542,161 +614,164 @@ export function GroupSessionPanel({
             maxLength={GROUP_SESSION_LIMITS.maxTitleLength}
             value={titleInput}
             autoFocus
+            onPointerDown={(event) => event.stopPropagation()}
+            onClick={(event) => event.stopPropagation()}
             onChange={(event) => setTitleInput(event.target.value)}
             onBlur={() => { void commitRename(true) }}
             onKeyDown={(event) => {
               if (event.nativeEvent.isComposing) return
-              if (event.key === 'Enter') { event.preventDefault(); void commitRename(true) }
-              else if (event.key === 'Escape') { event.preventDefault(); void commitRename(false) }
+              if (event.key === 'Enter') { event.preventDefault(); event.stopPropagation(); void commitRename(true) }
+              else if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); void commitRename(false) }
             }}
           />
         ) : (
           <strong
-            title={`${group.title} — Double-click to rename`}
-            onDoubleClick={onRename ? beginInlineRename : undefined}
+            title={group.title}
+            onDoubleClick={onRename ? (event) => {
+              event.stopPropagation()
+              beginInlineRename()
+            } : undefined}
           >
             {group.title}
           </strong>
         )}
       </div>
 
-      <div className="ahp-chat-meta group-chat-meta">
-        <span className="ahp-chat-status" data-state={activeDeliveriesCount > 0 ? 'Agent responding' : 'Connected'}>
+      <div className="ahp-chat-meta">
+        <span className="ahp-chat-status" role="status" data-state={stateCode} title={stateLabel}>
           <span aria-hidden="true" />
-          <span className="ahp-chat-state-label">{stateSummary}</span>
+          <span className="ahp-chat-state-label">{stateLabel}</span>
         </span>
-        {!minimalHeader && (
-          <span className="ahp-chat-machine group-envelope-mode-label" title="Single-track envelope mode: routes into member sessions' primary chats with unread room context">
-            <Icon name="mail" />
-            <span>Single-track room</span>
-          </span>
-        )}
+        <span className="ahp-chat-machine" title={membersSummary}>
+          {!minimalHeader && <Icon name="comment-discussion" />}
+          <span>{minimalHeader ? `${group.participants.length}` : `${group.participants.length} ${group.participants.length === 1 ? 'session' : 'sessions'}`}</span>
+        </span>
       </div>
 
       <div className="ahp-chat-actions">
-        <div className="ahp-chat-secondary-actions">
-          {onManageMembers && (
-            <IconButton icon="person-add" label="Manage group members" title="Add or remove member sessions" onClick={onManageMembers} />
-          )}
-          {onSessions && (
-            <IconButton icon="server-environment" label="Browse task sessions" title="Open sessions sidebar" onClick={onSessions} />
-          )}
-          {onSplitRight && (
-            <IconButton
-              icon="split-horizontal"
-              label="Split chat right"
-              title="Split chat right (Ctrl+\) · Alt+Click to split down"
-              onClick={(event) => (event.altKey && onSplitDown ? onSplitDown() : onSplitRight())}
-            />
-          )}
-        </div>
-        {!hideClose && <IconButton icon="close" label={closeLabel} onClick={onClose} />}
+        <IconButton
+          icon={headerTarget || minimalHeader || paneSlot === 'primary' || paneSlot === 'secondary' ? 'ellipsis' : 'info'}
+          label="Group chat details"
+          title="Group chat details and members"
+          aria-haspopup="dialog"
+          aria-expanded={detailsOpen}
+          onClick={() => setDetailsOpen(true)}
+        />
+        {minimalHeader
+          ? (!hideClose && <IconButton icon="close" label={closeLabel} onClick={onClose} />)
+          : headerTarget
+            ? (onManageMembers && <IconButton icon="person-add" label="Manage group members" title="Manage group members" onClick={onManageMembers} />)
+            : (paneSlot === 'primary' || paneSlot === 'secondary')
+              ? <div className="ahp-chat-secondary-actions">
+                  {onToggleSplitOrientation && (
+                    <IconButton
+                      icon={splitOrientation === 'vertical' ? 'split-horizontal' : 'split-vertical'}
+                      label={splitOrientation === 'vertical' ? 'Switch to left/right split' : 'Switch to top/bottom split'}
+                      onClick={onToggleSplitOrientation}
+                    />
+                  )}
+                  {onSwapSplit && <IconButton icon="arrow-swap" label="Swap split panes" onClick={onSwapSplit} />}
+                  {onManageMembers && <IconButton icon="person-add" label="Manage group members" onClick={onManageMembers} />}
+                  {!hideClose && <IconButton icon="close" label={closeLabel} onClick={onClose} />}
+                </div>
+              : <div className="ahp-chat-secondary-actions">{chatActions}</div>}
       </div>
-    </header>
+    </HeaderTag>
   )
 
   return (
     <aside
       className="chat-panel ahp-panel group-chat-panel"
-      data-pane-slot={paneSlot !== 'single' ? paneSlot : undefined}
+      data-pane-slot={paneSlot}
+      data-pane-focused={paneSlot !== 'single' ? active || undefined : undefined}
       data-session-kind="group"
       aria-label={`Group session ${group.title}`}
-      onPointerDownCapture={onActivatePane}
+      onPointerDownCapture={onActivatePane ? () => onActivatePane() : undefined}
+      onFocusCapture={onActivatePane ? () => onActivatePane() : undefined}
     >
-      {headerTarget ? createPortal(headerContent, headerTarget) : headerContent}
+      {headerTarget ? (visible && active && createPortal(header, headerTarget)) : (visible && header)}
 
-      <div className="group-roster-bar" role="region" aria-label="Group session members">
-        <div className="group-roster-members">
-          {group.participants.map((member: GroupSessionParticipant) => {
-            const ref = linkedByTargetKey.get(agentHostKey(member.target))
-            const label = ref?.label ?? member.labelSnapshot
-            const tone = toneForHandle(member.handle)
-            const isMemberBusy = activeMemberHandles.has(member.handle)
-            const memberSessionKey = ref ? sessionBindingKey(ref.binding) : `ahp:${agentHostKey(member.target)}`
-            return (
-              <div key={member.handle} className="group-roster-chip" data-member-tone={tone} data-busy={isMemberBusy || undefined}>
-                <button
-                  type="button"
-                  className="group-roster-chip-main"
-                  title={ref
-                    ? `Open @${member.handle} (${label} · ${machineLabel(member.target.owner, aliases)}) — Alt+Click to split beside group`
-                    : `@${member.handle} (${label}) is currently unlinked`}
-                  disabled={!ref}
-                  onClick={(event) => {
-                    if (!ref) return
-                    if (event.altKey && onSplitSession) {
-                      onSplitSession('right', ref.taskId, memberSessionKey)
-                    } else {
-                      onSelectLinkedSession?.(ref.taskId, ref.binding)
-                    }
-                  }}
-                >
-                  <span className="group-roster-dot" aria-hidden="true" />
-                  <strong className="group-roster-handle">@{member.handle}</strong>
-                  <span className="group-roster-name">{label}</span>
-                  <small className="group-roster-machine">{machineLabel(member.target.owner, aliases)}</small>
-                </button>
-                {ref && canSplitMore && onSplitSession && (
-                  <button
-                    type="button"
-                    className="group-roster-split-btn"
-                    aria-label={`Split @${member.handle} to the right`}
-                    title={`Open @${member.handle} side-by-side`}
-                    onClick={() => onSplitSession('right', ref.taskId, memberSessionKey)}
-                  >
-                    <Icon name="split-horizontal" />
-                  </button>
-                )}
-              </div>
-            )
-          })}
-        </div>
-        {onManageMembers && (
-          <button type="button" className="group-roster-manage-btn" onClick={onManageMembers}>
-            <Icon name="edit" />
-            <span>Members</span>
-          </button>
-        )}
-      </div>
-
-      {sendError && (
-        <div className="copilot-banner copilot-error" role="alert">
-          <Icon name="error" />
-          <span>{sendError}</span>
-          <IconButton icon="close" label="Dismiss group error" onClick={() => setSendError(null)} />
-        </div>
+      {detailsOpen && (
+        <Dialog title="Group chat details" className="ahp-chat-details" onClose={() => setDetailsOpen(false)}>
+          <dl>
+            <dt>Group</dt><dd>{group.title}</dd>
+            <dt>Task</dt><dd>{`${task.id} · ${task.title}`}</dd>
+            <dt>Room ID</dt><dd><code>{group.id}</code></dd>
+            <dt>Mode</dt><dd>Single-track room · Listen-all, optional reply</dd>
+            <dt>Members ({group.participants.length})</dt>
+            <dd className="group-details-member-list">
+              {group.participants.map((member: GroupSessionParticipant) => {
+                const ref = linkedByTargetKey.get(agentHostKey(member.target))
+                const label = ref?.label ?? member.labelSnapshot
+                const memberSessionKey = ref ? sessionBindingKey(ref.binding) : `ahp:${agentHostKey(member.target)}`
+                return (
+                  <div key={member.handle} className="group-details-member-row">
+                    <span>
+                      <strong>@{member.handle}</strong> · {label} <small className="muted">({machineLabel(member.target.owner, aliases)})</small>
+                    </span>
+                    {ref && (
+                      <span className="group-details-member-actions">
+                        {onSelectLinkedSession && (
+                          <button
+                            type="button"
+                            className="text-button"
+                            onClick={() => { setDetailsOpen(false); onSelectLinkedSession(ref.taskId, ref.binding) }}
+                          >
+                            Open
+                          </button>
+                        )}
+                        {canSplitMore && onSplitSession && (
+                          <button
+                            type="button"
+                            className="text-button"
+                            onClick={() => { setDetailsOpen(false); onSplitSession('right', ref.taskId, memberSessionKey) }}
+                          >
+                            Split
+                          </button>
+                        )}
+                      </span>
+                    )}
+                  </div>
+                )
+              })}
+            </dd>
+          </dl>
+          {(headerTarget || minimalHeader || paneSlot === 'primary' || paneSlot === 'secondary') && (
+            <div className="dialog-actions" role="group" aria-label="Group actions">{chatActions}</div>
+          )}
+        </Dialog>
       )}
 
-      <div ref={streamRef} className="chat-stream group-chat-stream" role="log" aria-label={`Messages in ${group.title}`}>
+      <div
+        ref={logRef}
+        className="chat-log"
+        role="log"
+        aria-label={`Messages in ${group.title}`}
+        aria-live="polite"
+        onCopy={(event) => {
+          try { copyMarkdownSelection(event) }
+          catch { event.preventDefault(); setSendError('The selected chat links could not be copied. Try a smaller selection.') }
+        }}
+        onScroll={(event) => {
+          const element = event.currentTarget
+          if (element.clientWidth !== logSizeRef.current.width || element.clientHeight !== logSizeRef.current.height) return
+          lastScrollTopRef.current = element.scrollTop
+          const atBottom = element.scrollHeight - element.scrollTop - element.clientHeight < 60
+          followingRef.current = atBottom
+          if (atBottom) setUnseenBelow(false)
+        }}
+      >
         {group.messages.length === 0 ? (
-          <div className="group-empty-state">
-            <span className="group-empty-badge" aria-hidden="true">
-              <Icon name="organization" />
-            </span>
-            <h2>{group.title}</h2>
-            <p>
-              Coordinate multiple sessions for <strong>{task.id}</strong> in one shared room. Mention specific members like{' '}
-              {group.participants.slice(0, 3).map((p, idx) => (
-                <span key={p.handle}>
-                  {idx > 0 ? ', ' : ''}
-                  <button type="button" className="group-inline-mention-btn" onClick={() => insertMentionChip(p.handle)}>
-                    @{p.handle}
-                  </button>
-                </span>
-              ))}{' '}
-              for targeted turns, or send directly to broadcast to the whole room.
-            </p>
-            <div className="group-empty-hints">
-              <span><Icon name="mail" /> Single-track envelope keeps room context synced</span>
-              <span><Icon name="lock" /> Direct 1-on-1 turns in each session stay private</span>
-            </div>
-          </div>
+          <p className="ahp-chat-placeholder muted">
+            No messages yet. Without @mention, all {group.participants.length} sessions listen and choose whether to reply; use @handle to address specific sessions.
+          </p>
         ) : (
           group.messages.map((message) => (
             <GroupMessageItem
               key={message.id}
               message={message}
               groupId={group.id}
+              active={active}
               aliases={aliases}
               linkedByTargetKey={linkedByTargetKey}
               resumingKey={resumingKey}
@@ -705,9 +780,29 @@ export function GroupSessionPanel({
             />
           ))
         )}
+        {unseenBelow && (
+          <div className="ahp-new-activity-bar">
+            <button
+              type="button"
+              className="ahp-new-activity-pill"
+              onClick={() => {
+                followingRef.current = true
+                setUnseenBelow(false)
+                if (logRef.current) {
+                  logRef.current.scrollTop = logRef.current.scrollHeight
+                  lastScrollTopRef.current = logRef.current.scrollTop
+                }
+              }}
+            >
+              <Icon name="arrow-down" />
+              <span>New activity below</span>
+            </button>
+          </div>
+        )}
       </div>
 
-      <div className="composer-area group-composer-area">
+      <form className="composer-area" onSubmit={(event) => { event.preventDefault(); void submitMessage() }}>
+        {sendError && <p className="copilot-error vscode-chat-notice" role="alert">{sendError}</p>}
         <div className="composer group-composer">
           {completionCandidates.length > 0 && activeCompletion && (
             <div className="group-mention-menu" role="listbox" aria-label="Mention group member">
@@ -730,36 +825,12 @@ export function GroupSessionPanel({
             </div>
           )}
 
-          <div className="group-composer-routing-bar" aria-label="Insert @mention">
-            <span className="group-routing-label">Mention:</span>
-            <button
-              type="button"
-              className="group-mention-chip is-all"
-              onClick={() => insertMentionChip('all')}
-              title="Mention @all members"
-            >
-              @all
-            </button>
-            {group.participants.map((member) => (
-              <button
-                key={member.handle}
-                type="button"
-                className="group-mention-chip"
-                data-member-tone={toneForHandle(member.handle)}
-                data-targeted={resolvedRecipients.handles.includes(member.handle) || undefined}
-                onClick={() => insertMentionChip(member.handle)}
-                title={`Insert @${member.handle} (${member.labelSnapshot})`}
-              >
-                @{member.handle}
-              </button>
-            ))}
-          </div>
-
           <textarea
             ref={textareaRef}
-            id={composerId === ':r0:' ? 'chat-composer' : `group-composer-${group.id}`}
+            id={active ? 'chat-composer' : undefined}
             aria-label={`Message group ${group.title}`}
-            placeholder={`Message ${group.title}… (@handle to target specific sessions, Enter to send)`}
+            placeholder={`Message ${group.title}… (@handle to address specific sessions)`}
+            rows={3}
             maxLength={GROUP_SESSION_LIMITS.maxInputMessageLength}
             value={draft}
             disabled={sending || group.participants.length === 0}
@@ -770,29 +841,68 @@ export function GroupSessionPanel({
           />
 
           <div className="composer-toolbar group-composer-toolbar">
-            <span className="group-routing-preview" aria-live="polite">
-              <Icon name="organization" />
-              {resolvedRecipients.mentionedAll ? (
-                <span>Routing to all {resolvedRecipients.handles.length} members</span>
-              ) : resolvedRecipients.handles.length > 0 ? (
-                <span>Routing to {resolvedRecipients.handles.map((h) => `@${h}`).join(', ')}</span>
-              ) : (
-                <span>No recipients</span>
-              )}
-            </span>
-            <button
-              type="button"
-              className="primary-button group-send-button"
-              aria-label={`Send to ${group.title}`}
-              disabled={sending || !draft.trim() || resolvedRecipients.handles.length === 0}
-              onClick={() => { void submitMessage() }}
-            >
-              <Icon name={sending ? 'loading' : 'send'} className={sending ? 'codicon-modifier-spin' : undefined} />
-              <span>Send</span>
-            </button>
+            <div className="group-composer-routing-bar" aria-label="Insert @mention">
+              <button
+                type="button"
+                className="group-mention-chip is-all"
+                data-targeted={resolvedRecipients.explicit && resolvedRecipients.mentionedAll || undefined}
+                onClick={() => insertMentionChip('all')}
+                title="Insert @all (explicitly ask every member to respond)"
+              >
+                @all
+              </button>
+              {group.participants.map((member) => {
+                const ref = linkedByTargetKey.get(agentHostKey(member.target))
+                const isBusy = activeMemberHandles.has(member.handle)
+                const isExplicitTarget = resolvedRecipients.explicit && resolvedRecipients.handles.includes(member.handle)
+                return (
+                  <button
+                    key={member.handle}
+                    type="button"
+                    className="group-mention-chip"
+                    data-targeted={isExplicitTarget || undefined}
+                    data-busy={isBusy || undefined}
+                    onClick={(event) => {
+                      if (event.altKey && ref && onSelectLinkedSession) {
+                        onSelectLinkedSession(ref.taskId, ref.binding)
+                      } else {
+                        insertMentionChip(member.handle)
+                      }
+                    }}
+                    title={`Insert @${member.handle} (${ref?.label ?? member.labelSnapshot}) · Alt+Click to open session`}
+                  >
+                    {isBusy && <span className="group-chip-busy-dot" aria-hidden="true" />}
+                    <span>@{member.handle}</span>
+                  </button>
+                )
+              })}
+            </div>
+
+            <div className="composer-submit-actions">
+              <span className="group-routing-preview" aria-live="polite">
+                {resolvedRecipients.explicit ? (
+                  resolvedRecipients.mentionedAll
+                    ? `Ask all ${resolvedRecipients.handles.length}`
+                    : `To ${resolvedRecipients.handles.map((h) => `@${h}`).join(', ')}`
+                ) : resolvedRecipients.handles.length > 0 ? (
+                  'All listen · optional reply'
+                ) : (
+                  'No recipients'
+                )}
+              </span>
+              <button
+                type="submit"
+                className="send-button"
+                aria-label={`Send to ${group.title}`}
+                title={`Send to ${group.title} (Enter)`}
+                disabled={sending || !draft.trim() || resolvedRecipients.handles.length === 0}
+              >
+                <Icon name="arrow-up" />
+              </button>
+            </div>
           </div>
         </div>
-      </div>
+      </form>
     </aside>
   )
 }

@@ -1726,7 +1726,7 @@ export const AgentHostPanel = memo(function AgentHostPanel({ task, workspace, ta
     </div>
   </HeaderTag>
   return <ChatLinkTargetContext.Provider value={stableTarget}><ChatLinkActiveContext.Provider value={active}><aside ref={panel} className="chat-panel ahp-panel" data-pane-slot={paneSlot} data-pane-focused={paneSlot && paneSlot !== 'single' ? active || undefined : undefined} aria-label={workspace ? 'Agent Host task creation chat' : paneSlot === 'secondary' ? 'Secondary split Agent Host task chat' : 'Agent Host task chat'} aria-keyshortcuts="F5" data-update-blocker={updateBlocker} onPointerDownCapture={onActivatePane ? () => onActivatePane() : undefined} onFocusCapture={onActivatePane ? () => onActivatePane() : undefined}>
-    {headerTarget ? active && createPortal(header, headerTarget) : visible && header}
+    {headerTarget ? (visible && active && createPortal(header, headerTarget)) : (visible && header)}
     {detailsOpen && <Dialog title="Chat details" className="ahp-chat-details" onClose={() => setDetailsKey(undefined)}>
       <dl>
         <dt>Conversation</dt><dd>{displayTitle}</dd>

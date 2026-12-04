@@ -1184,6 +1184,7 @@ function PaneGroupBody({
             task={panel.task}
             group={panel.groupSession}
             paneSlot={slot}
+            splitOrientation={parentSplit?.orientation ?? 'horizontal'}
             minimalHeader={isPopupWindow}
             closeLabel={isMultiGroup ? 'Close split pane' : 'Hide chat panel'}
             hideClose={isPopupWindow && !isMultiGroup}

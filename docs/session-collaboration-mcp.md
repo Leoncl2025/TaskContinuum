@@ -116,8 +116,8 @@ it reports MCP as unavailable without blocking startup, chat, or native tools.
 
 Right-clicking any task row, linked session row, task tab, or chat header offers **New Group Session...** to pull multiple linked sessions (within one task or across tasks in the workspace) into a shared group chat room while keeping each member session's 1-on-1 chat intact:
 
-- **Single-track envelope delivery:** Messages targeted via `@handle` or `@all` (or unmentioned operator broadcasts) are formatted as a single-track envelope containing only that member's unread room delta (`lastDeliveredSeq`) and dispatched through `SessionCollaborationService` into the member's primary chat.
-- **Turn reply mirroring & private isolation:** Completed envelope turns automatically mirror their markdown response back to the Group Session room (unless `taskcontinuum_group_post` was already invoked during that turn), while direct 1-on-1 turns in each member session remain private.
+- **Single-track envelope delivery & listen-all optional reply:** Messages targeted via `@handle` or `@all` explicitly request replies from those members, whereas unmentioned operator messages broadcast in **listen-all, optional-reply** mode — every member session receives the message in its context and autonomously decides whether to answer or finish silently with `[NO_REPLY]` (recorded as `Listened` without posting room noise).
+- **Turn reply mirroring & private isolation:** Non-silent completed envelope turns automatically mirror their cleaned markdown response back to the Group Session room (unless `taskcontinuum_group_post` was already invoked during that turn), while direct 1-on-1 turns in each member session remain private.
 - **Loop protection:** Agent-authored room messages only wake explicitly `@mentioned` peer handles (never self) and pause automatic relay after 4 consecutive agent hops until the operator clicks **Deliver**.
 
 ### Find a session

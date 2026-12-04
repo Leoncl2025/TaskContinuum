@@ -171,14 +171,17 @@ describe('Single-Track Envelope Group Sessions service', () => {
     // Email user@dev.com must NOT trigger @dev; explicit @dev MUST trigger @dev
     expect(extractGroupMentions('Contact support@dev.com for details', participants, { allowImplicitAll: false })).toEqual({
       mentionedAll: false,
+      explicit: false,
       handles: [],
     })
     expect(extractGroupMentions('Hey @dev, check support@test.com', participants, { allowImplicitAll: false })).toEqual({
       mentionedAll: false,
+      explicit: true,
       handles: ['dev'],
     })
     expect(extractGroupMentions('Status update without mention', participants, { allowImplicitAll: true })).toEqual({
       mentionedAll: true,
+      explicit: false,
       handles: ['dev', 'test'],
     })
 
@@ -428,5 +431,63 @@ describe('Single-Track Envelope Group Sessions service', () => {
     expect(loaded.messages[0].deliveries[0].state).toBe('blocked')
     expect(loaded.messages[0].deliveries[0].reason).toContain('restart')
     expect(f.hostDev.dispatches).toHaveLength(0)
+  })
+
+  it('lets all sessions listen to unmentioned broadcasts while allowing silent [NO_REPLY] acknowledgement without posting spam', async () => {
+    const f = await createMultiSessionGroupFixture()
+    const service = f.createService()
+
+    const room = await service.create(f.workspaceRoot, {
+      taskId: 'T-0002',
+      title: 'Runner4 Check Room',
+      participants: [
+        { handle: 'runner4-session', taskId: 'T-0002', target: f.devTarget, label: 'Runner4 Session' },
+        { handle: 'run5-session', taskId: 'T-0003', target: f.testTarget, label: 'Run5 Session' },
+      ],
+    })
+
+    // Human sends an unmentioned question -> BOTH sessions receive it in listen-optional mode
+    const afterBroadcast = await service.sendMessage(f.workspaceRoot, {
+      groupId: room.id,
+      messageId: randomUUID(),
+      text: '谁运行在runner4上?',
+    })
+    expect(f.hostDev.dispatches).toHaveLength(1)
+    expect(f.hostTest.dispatches).toHaveLength(1)
+
+    const devEnvelope = (f.hostDev.dispatches[0] as { message: { text: string } }).message.text
+    const testEnvelope = (f.hostTest.dispatches[0] as { message: { text: string } }).message.text
+    expect(devEnvelope).toContain('Unmentioned room broadcast — every member session hears this message, and replying is OPTIONAL')
+    expect(testEnvelope).toContain('[NO_REPLY]')
+
+    // Run5 Session hears the message, realizes it's on Run5, and finishes Autopilot turn with `**Task completed:**\n\n[NO_REPLY]`
+    const run5TurnId = afterBroadcast.messages[0].deliveries.find((d) => d.handle === 'run5-session')!.turnId!
+    f.hostTest.action({
+      type: 'chat/responsePart',
+      turnId: run5TurnId,
+      part: { id: 'silent-ack', kind: 'markdown', content: '**Task completed:**\n\n[NO_REPLY]' },
+    })
+    f.hostTest.action({ type: 'chat/turnComplete', turnId: run5TurnId, duration: 2 })
+
+    // Runner4 Session actively answers (also with Autopilot `Task completed:` prefix stripped cleanly)
+    const runner4TurnId = afterBroadcast.messages[0].deliveries.find((d) => d.handle === 'runner4-session')!.turnId!
+    f.hostDev.action({
+      type: 'chat/responsePart',
+      turnId: runner4TurnId,
+      part: { id: 'ans', kind: 'markdown', content: '**Task completed:**\n\n是我运行在 Runner4 上。' },
+    })
+    f.hostDev.action({ type: 'chat/turnComplete', turnId: runner4TurnId, duration: 4 })
+
+    await vi.waitFor(async () => {
+      const latest = (await service.get(f.workspaceRoot, room.id))!
+      const dRunner4 = latest.messages[0].deliveries.find((d) => d.handle === 'runner4-session')
+      const dRun5 = latest.messages[0].deliveries.find((d) => d.handle === 'run5-session')
+      expect(dRunner4?.state).toBe('replied')
+      expect(dRun5?.state).toBe('listened')
+      // Only Runner4's answer appears in the room; Run5's silent [NO_REPLY] is NOT posted!
+      expect(latest.messages).toHaveLength(2)
+      expect(latest.messages[1].sender).toMatchObject({ kind: 'session', handle: 'runner4-session' })
+      expect(latest.messages[1].text).toBe('是我运行在 Runner4 上。')
+    })
   })
 })
