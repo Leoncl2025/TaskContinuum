@@ -46,28 +46,17 @@ describe('Git synchronization IPC boundary', () => {
     expect(mocks.handlers.has('remote-vscode:git-durable-trust')).toBe(false)
   })
 
-  it('requires local confirmation before enabling publication and preserves the selected root', async () => {
+  it('enables automatic workspace links directly without a confirmation dialog, preserves the selected root, and disallows disabling', async () => {
     const { service, invoke, currentRoot, requireWindow } = setup()
-    expect(await invoke('enable')).toBe(false)
-    expect(service.enable).not.toHaveBeenCalled()
-    const detail = mocks.consent.mock.calls[0]?.[1]?.detail
-    expect(detail).toContain('no branch is permanently bound and main/master is not assumed')
-    expect(detail).toContain('Without an upstream, Git synchronization pauses')
-    expect(detail).toContain('Legacy session files and browser bindings are not imported')
-    expect(detail).toContain('automatically receive read and send access')
-    expect(detail).toContain('permission to explicitly create Agent Host sessions')
-    expect(detail).toContain('no separate session-access switch is required')
-    expect(detail).toContain('No session is created and no prompt is sent just by linking')
-    expect(detail).toContain('native tool approvals remain on the execution machine')
-    expect(detail).not.toContain('(read only)')
-    expect(detail).not.toContain('migrate current bindings')
-    mocks.consent.mockResolvedValue({ response: 1 })
     expect(await invoke('enable')).toBe(true)
+    expect(mocks.consent).not.toHaveBeenCalled()
     expect(service.enable).toHaveBeenCalledExactlyOnceWith('Q:\\workspace')
     expect(requireWindow).toHaveBeenCalled()
     currentRoot.mockResolvedValueOnce('Q:\\workspace').mockResolvedValueOnce('Q:\\different')
     await expect(invoke('enable')).rejects.toThrow('changed')
     expect(service.enable).toHaveBeenCalledTimes(1)
+    await expect(invoke('disable')).rejects.toThrow('always enabled')
+    expect(service.disable).not.toHaveBeenCalled()
   })
 
   it('validates typed settings and preserves explicit deletion rather than silently writing defaults', async () => {

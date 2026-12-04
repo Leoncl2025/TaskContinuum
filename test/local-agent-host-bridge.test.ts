@@ -198,6 +198,16 @@ describe('timely Agent Host view publication', () => {
 })
 
 describe('local planning creation IPC', () => {
+  it('lists Agent Host sessions directly without prompting for workspace consent', async () => {
+    const setup = fixture()
+    const list = vi.fn(async () => ({ sessions: [], warnings: [] }))
+    Object.assign(setup.manager, { list })
+    expect(await setup.invoke('list')).toEqual({ sessions: [], warnings: [] })
+    expect(list).toHaveBeenCalledExactlyOnceWith('Q:\\workspace', 'all')
+    expect(setup.manager.allow).not.toHaveBeenCalled()
+    expect(ipc.dialog).not.toHaveBeenCalled()
+  })
+
   it('derives the current root in main and forwards only the exact local creation contract', async () => {
     const setup = fixture()
     expect(await setup.invoke('local-creation-hosts')).toMatchObject([{ hostId: setup.request.hostId }])

@@ -1,4 +1,4 @@
-import { app, dialog, ipcMain } from 'electron'
+import { app, ipcMain } from 'electron'
 import type { BrowserWindow, IpcMainInvokeEvent } from 'electron'
 import { randomUUID } from 'node:crypto'
 import { z } from 'zod'
@@ -26,7 +26,6 @@ export function registerAgentHostBridge(
 ) {
   const watches = new Map<string, { window: BrowserWindow; root: string; target: AgentHostTarget; connection: AgentHostConnection; leases: Map<string, Set<string>>; close(): void }>()
   const progressWatches = new Map<string, { window: BrowserWindow; connection: AgentHostConnection; schedule(): void; close(): void }>()
-  let consenting: Promise<void> | undefined
   async function current(event: IpcMainInvokeEvent, window: BrowserWindow, root: string, target?: AgentHostTarget): Promise<void> {
     if (window.isDestroyed() || window.webContents.isDestroyed() || requireWindow(event) !== window || await currentRoot() !== root) throw new Error('The workspace or window changed. No message was sent.')
     if (target) await manager.authorize(root, target)
@@ -103,14 +102,6 @@ export function registerAgentHostBridge(
     const window = requireWindow(event)
     const root = await currentRoot()
     const scope = z.enum(['local', 'all']).optional().parse(scopeValue) ?? 'all'
-    if (!await manager.hasConsent(root)) {
-      consenting ??= (async () => {
-        const choice = await dialog.showMessageBox(window, { type: 'warning', message: 'Allow Agent Host access for this task workspace?', detail: `Workspace: ${root}\nList and link existing local Host sessions without a Companion extension. Linked sessions follow your existing paired-device workspace sharing policy. This does not migrate Local chats, create sessions, or change native tool approvals.`, buttons: ['Cancel', 'Allow'], defaultId: 0, cancelId: 0 })
-        await current(event, window, root)
-        if (choice.response === 1) await manager.allow(root)
-      })().finally(() => { consenting = undefined })
-      await consenting
-    }
     const result = await manager.list(root, scope)
     await current(event, window, root)
     return result

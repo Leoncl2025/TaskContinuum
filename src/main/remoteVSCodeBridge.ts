@@ -11,7 +11,6 @@ import { AgentHostRegistry } from './agentHostRegistry'
 import { AgentHostManager } from './agentHostManager'
 import { CodexAhpHost } from './codex/codexAhpHost'
 import { LocalTaskAgentHostWorker } from './localTaskAgentHostWorker'
-import { locallyLinkedAgentHostSessions } from './linkedSessionPolicy'
 import { WorkspaceSyncService } from './remoteConfig/service'
 import { registerGitSyncBridge } from './remoteConfig/bridge'
 import { FileTransferSource } from './fileTransferSource'
@@ -112,7 +111,11 @@ export function registerRemoteVSCodeBridge(requireWindow: (event: IpcMainInvokeE
     },
     openExternal: (url) => shell.openExternal(url),
   })
-  host.setAgentHostAccess(registry, async (root) => { await gitSync.requireReadyRoot(root); return locallyLinkedAgentHostSessions(app.getPath('userData'), root, await clientIdentity()) },
+  host.setAgentHostAccess(registry, async (root) => {
+    await gitSync.requireReadyRoot(root)
+    const lease = await agentHosts.access.acquire(root)
+    return lease.targets.filter((target) => target.owner.clientId === lease.owner.clientId)
+  },
     (ownerId, workspaceId) => localTaskWorker.authorize(ownerId, workspaceId), async (root) => {
       if (!gitSync.sessionAccessReady(root)) throw new Error('The workspace is not ready for Agent Host access.')
       const access = await agentHosts.access.acquire(root)
@@ -160,11 +163,8 @@ export function registerRemoteVSCodeBridge(requireWindow: (event: IpcMainInvokeE
     if (confirmation.response === 1) { await unchanged(root); await tunnels.reset() }
   })
   handle('tunnel-installation', async () => { await shell.openExternal('https://learn.microsoft.com/en-us/azure/developer/dev-tunnels/get-started') })
-  handle('tunnel-publish', async (window) => {
+  handle('tunnel-publish', async () => {
     const root = await currentRoot()
-    const confirmation = await dialog.showMessageBox(window, { type: 'question', title: 'Publish private Dev Tunnel', message: 'Allow paired Task Continuum desktops to connect to this machine?',
-      detail: 'This creates or reuses an owner-only Microsoft Dev Tunnel and a loopback-only SSH endpoint. Publication reconnects after network loss and app restart until you Stop publication. Paired workspace devices can access linked sessions and read ordinary local files without per-file prompts. Application credentials are excluded; execution messages are never replayed. Keep this desktop and VS Code running. No OS SSH or firewall settings change. Dev Tunnels is a preview service.', buttons: ['Cancel', 'Publish'], defaultId: 0, cancelId: 0 })
-    if (confirmation.response !== 1) return
     await unchanged(root)
     await tunnels.publish()
   })

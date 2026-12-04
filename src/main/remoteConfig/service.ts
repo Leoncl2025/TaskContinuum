@@ -519,12 +519,27 @@ export class WorkspaceSyncService {
   }
 
   async openSafely(root: string): Promise<void> {
+    let hadEnrollment = false
     try {
-      await this.open(root)
+      hadEnrollment = Boolean(await this.enrollments.get(root).catch(() => undefined))
+      const runtime = await this.ensure(root, true)
+      if (runtime) await this.checkUpstream(runtime, true)
     } catch (error) {
+      if (!hadEnrollment && error instanceof GitSyncError && (error.code === 'upstream' || error.code === 'git')) {
+        return
+      }
       await this.registerBlockedWorkspaceBackend(root, error)
       console.error(`Workspace synchronization could not open (${root}):`, error instanceof Error ? error.message : 'Invalid remote configuration')
     }
+  }
+
+  async activeStatus(root: string): Promise<WorkspaceGitSyncStatus> {
+    await this.openSafely(root)
+    const runtime = await this.ensure(root, false)
+    if (!runtime) {
+      return { enabled: true, intervalMs: 15000, state: 'idle', pending: 0, provisionalTasks: [], conflicts: [], peers: [], revision: null }
+    }
+    return structuredClone(runtime.status)
   }
 
   async restore(): Promise<void> {
@@ -997,23 +1012,23 @@ export class WorkspaceSyncService {
   }
 
   async syncNow(root: string): Promise<void> {
-    const runtime = await this.ensure(root, false)
-    if (!runtime?.enrollment.enabled) throw new Error('Enable automatic workspace links before synchronizing.')
+    const runtime = await this.ensure(root, true)
+    if (!runtime) throw new Error('Workspace synchronization is unavailable.')
     runtime.scheduler.request('manual')
     await runtime.scheduler.whenIdle()
     if (runtime.status.error) throw new Error(runtime.status.error)
   }
   async cancelPendingBinding(root: string, taskId: string, operationIds: string[], expectedRevision: string | null): Promise<void> {
-    const runtime = await this.ensure(root, false)
-    if (!runtime?.enrollment.enabled) throw new Error('Enable automatic workspace links before reviewing pending binding changes.')
+    const runtime = await this.ensure(root, true)
+    if (!runtime) throw new Error('Workspace synchronization is unavailable.')
     await this.checkUpstream(runtime)
     await runtime.store.cancelPendingBinding(taskId, operationIds, expectedRevision)
     runtime.refreshGeneration++
     await this.refresh(runtime)
   }
   async setSettings(root: string, expectedRevision: string | null, changes: RemoteSettingChanges): Promise<void> {
-    const runtime = await this.ensure(root, false)
-    if (!runtime?.enrollment.enabled) throw new Error('Enable automatic workspace links before changing remote configuration.')
+    const runtime = await this.ensure(root, true)
+    if (!runtime) throw new Error('Workspace synchronization is unavailable.')
     await this.checkUpstream(runtime)
     await runtime.store.updateSettings(expectedRevision, changes, { scope: 'device', deviceId: runtime.local.clientId })
     await this.refresh(runtime)
@@ -1021,8 +1036,8 @@ export class WorkspaceSyncService {
     this.reconcilePeers(runtime)
   }
   async setMachineAlias(root: string, deviceId: string, alias: string | null, expectedRevision: string | null): Promise<void> {
-    const runtime = await this.ensure(root, false)
-    if (!runtime?.enrollment.enabled) throw new Error('Enable automatic workspace links before naming machines.')
+    const runtime = await this.ensure(root, true)
+    if (!runtime) throw new Error('Workspace synchronization is unavailable.')
     if (!runtime.enrollment.pins[deviceId]) throw new Error('This machine is not enrolled in the active workspace.')
     await this.checkUpstream(runtime)
     await runtime.store.setMachineAlias(deviceId, alias, expectedRevision)

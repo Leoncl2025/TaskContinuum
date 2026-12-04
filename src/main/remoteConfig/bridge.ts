@@ -9,6 +9,7 @@ import { handleDesktopOperation } from '../desktopOperations'
 
 export interface GitSyncActions {
   status(root: string): Promise<WorkspaceGitSyncStatus>
+  activeStatus?(root: string): Promise<WorkspaceGitSyncStatus>
   enable(root: string): Promise<void>
   disable(root: string): Promise<void>
   syncNow(root: string): Promise<void>
@@ -20,26 +21,24 @@ export interface GitSyncActions {
 
 export function registerGitSyncBridge(requireWindow: (event: IpcMainInvokeEvent) => BrowserWindow, currentRoot: () => Promise<string>, service: GitSyncActions): void {
   function handle(name: string, action: (window: BrowserWindow, value: unknown) => Promise<unknown>) {
-    handleDesktopOperation(ipcMain, `remote-vscode:git-${name}`, (event, value: unknown) => action(requireWindow(event), value))
+    handleDesktopOperation(ipcMain, `remote-vscode:git-${name}`, async (event, value: unknown) => action(requireWindow(event), value))
   }
   async function unchanged(root: string) {
     if (await currentRoot() !== root) throw new Error('The active workspace changed. Repeat this action in the intended workspace.')
   }
-  handle('status', async () => service.status(await currentRoot()))
-  handle('enable', async (window) => {
+  handle('status', async () => {
     const root = await currentRoot()
-    const consent = await dialog.showMessageBox(window, {
-      type: 'warning', title: 'Enable automatic workspace links',
-      message: 'Synchronize this workspace and automatically link its enrolled devices?',
-      detail: `Workspace: ${root}\nTaskCon will use this same checkout for signed immutable Agent Host bindings, check its upstream every 15 seconds, and immediately commit/push public identities, invitations and configuration changes when Git is safe. No separate AD clone or worktree is created. Only public .taskcontinuum metadata is automatically committed. Uncommitted user files outside .taskcontinuum are left untouched; conflicting incoming paths, uncommitted .taskcontinuum edits, in-progress Git operations and unpublished user commits pause synchronization, and TaskCon never stashes, discards or publishes user work. Pending configuration remains durable in local app data.\n\nThe target follows the current branch's configured upstream within this repository; no branch is permanently bound and main/master is not assumed. Without an upstream, Git synchronization pauses while the workspace and saved configuration remain available. Legacy session files and browser bindings are not imported; select existing Agent Host sessions again after enabling.\n\nNew signed device identities in this shared repository will be admitted and pinned under this local policy. Linked devices automatically receive read and send access to locally-confirmed linked sessions and permission to explicitly create Agent Host sessions in this workspace. Existing enrolled devices' read-only workspace grants are upgraded; no separate session-access switch is required. No session is created and no prompt is sent just by linking. Existing fingerprint changes stay blocked. Private keys and bearer invitations never enter Git. OS shell access is not granted and native tool approvals remain on the execution machine.\n\nSign in to the same Dev Tunnel owner account on each machine. You can pause synchronization or revoke peers in Devices.`,
-      buttons: ['Cancel', 'Enable automatic links'], defaultId: 0, cancelId: 0,
-    })
-    if (consent.response !== 1) return false
+    return service.activeStatus ? service.activeStatus(root) : service.status(root)
+  })
+  handle('enable', async () => {
+    const root = await currentRoot()
     await unchanged(root)
     await service.enable(root)
     return true
   })
-  handle('disable', async () => service.disable(await currentRoot()))
+  handle('disable', async () => {
+    throw new Error('Automatic workspace links is always enabled and cannot be disabled.')
+  })
   handle('sync', async () => service.syncNow(await currentRoot()))
   handle('cancel-pending-binding', async (window, value) => {
     const request = z.object({

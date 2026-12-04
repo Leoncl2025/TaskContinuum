@@ -18,24 +18,17 @@ function enrolled() {
   return fixture
 }
 
-it('requires an explicit enrollment action and exposes immediate synchronization and pause', async () => {
+it('starts with automatic workspace links always On, exposes Sync now, and never renders Off or Pause controls', async () => {
   const { api, remote } = gitSyncUiFixture()
   window.remoteVSCode = remote
   render(<WorkspaceGitSyncControls />)
-  expect(await screen.findByRole('status')).toHaveTextContent('Off')
-  expect(screen.getByText(/Trusted devices can access linked sessions/)).toHaveTextContent('Native approvals still apply; no automatic messages or new sessions.')
-  expect(api.enable).not.toHaveBeenCalled()
-  const enable = screen.getByRole('button', { name: 'Enable automatic links' })
-  expect(enable).toHaveClass('primary-button')
-  fireEvent.click(enable)
-  expect(await screen.findByRole('button', { name: 'Pause automatic links' })).toHaveClass('secondary-button')
-  expect(api.enable).toHaveBeenCalledOnce()
+  expect(await screen.findByRole('status')).toHaveTextContent('On')
+  expect(screen.getByText(/Trusted devices automatically access linked sessions/)).toHaveTextContent('Native approvals still apply; no automatic messages or new sessions.')
+  expect(screen.queryByRole('button', { name: 'Enable automatic links' })).not.toBeInTheDocument()
+  expect(screen.queryByRole('button', { name: 'Pause automatic links' })).not.toBeInTheDocument()
   fireEvent.click(screen.getByRole('button', { name: 'Sync now' }))
   await waitFor(() => expect(api.syncNow).toHaveBeenCalledOnce())
-  await waitFor(() => expect(screen.getByRole('button', { name: 'Pause automatic links' })).toBeEnabled())
-  fireEvent.click(screen.getByRole('button', { name: 'Pause automatic links' }))
-  await screen.findByRole('button', { name: 'Enable automatic links' })
-  expect(api.disable).toHaveBeenCalledOnce()
+  expect(api.disable).not.toHaveBeenCalled()
 })
 
 it('uses durable trust directly without a migration switch', async () => {
@@ -49,7 +42,7 @@ it('shows provisional and conflict states on notification without waiting for po
   const fixture = gitSyncUiFixture()
   window.remoteVSCode = fixture.remote
   render(<WorkspaceGitSyncControls />)
-  expect(await screen.findByRole('status')).toHaveTextContent('Off')
+  expect(await screen.findByRole('status')).toHaveTextContent('On')
   fixture.setStatus({
     enabled: true, intervalMs: 15000, state: 'error', pending: 1, revision: 'a'.repeat(64),
     provisionalTasks: ['T-0009'], conflicts: ['T-0010'], peers: [], error: 'Push rejected. Pending changes retained.',
@@ -59,8 +52,9 @@ it('shows provisional and conflict states on notification without waiting for po
   expect(screen.getByText(/Provisional bindings: T-0009/)).toBeInTheDocument()
   expect(screen.getByText(/Configuration needs resolution: T-0010/)).toBeInTheDocument()
   expect(screen.getByText('Push rejected. Pending changes retained.')).toBeInTheDocument()
-  fireEvent.click(screen.getByLabelText('Automatically link enrolled peers'))
-  await waitFor(() => expect(fixture.api.setSetting).toHaveBeenCalledWith('autoLink', false, 'a'.repeat(64)))
+  expect(screen.queryByLabelText('Automatically link enrolled peers')).not.toBeInTheDocument()
+  fireEvent.change(screen.getByLabelText('Remote connection timeout'), { target: { value: '30000' } })
+  await waitFor(() => expect(fixture.api.setSetting).toHaveBeenCalledWith('connectTimeoutMs', 30000, 'a'.repeat(64)))
   vi.mocked(fixture.api.syncNow).mockRejectedValueOnce(new Error('Authentication required.'))
   await waitFor(() => expect(screen.getByRole('button', { name: 'Sync now' })).toBeEnabled())
   fireEvent.click(screen.getByRole('button', { name: 'Sync now' }))
@@ -153,7 +147,7 @@ it('keeps the alias draft and guards all actions while saving, then surfaces a f
   fireEvent.click(await screen.findByRole('button', { name: 'Rename Actual-remote' }))
   fireEvent.change(screen.getByRole('textbox'), { target: { value: 'Keep this alias' } })
   fireEvent.click(screen.getByRole('button', { name: 'Save alias' }))
-  for (const name of ['Save alias', 'Clear alias', 'Cancel', 'Pause automatic links', 'Sync now', 'Rename Actual-local', 'Revoke automatic link']) {
+  for (const name of ['Save alias', 'Clear alias', 'Cancel', 'Sync now', 'Rename Actual-local', 'Revoke automatic link']) {
     expect(screen.getByRole('button', { name })).toBeDisabled()
   }
   fireEvent.submit(screen.getByRole('form', { name: 'Rename Actual-remote' }))
@@ -208,14 +202,13 @@ it.each(['Save alias', 'Clear alias'])('resolves an alias conflict only through 
   expect(screen.queryByRole('alert')).not.toBeInTheDocument()
 })
 
-it('retains names while paused but requires automatic links to edit aliases', async () => {
+it('keeps machine aliases editable at all times without a disabled or paused state', async () => {
   const fixture = enrolled()
-  fixture.setStatus({ ...fixture.getStatus(), enabled: false, state: 'disabled' })
   render(<MachineAliasesProvider workspaceId="workspace"><WorkspaceGitSyncControls /></MachineAliasesProvider>)
   await screen.findByText('Office', { exact: true })
-  expect(screen.getByRole('button', { name: 'Rename Actual-remote' })).toBeDisabled()
-  expect(screen.getByRole('button', { name: 'Rename Actual-local' })).toBeDisabled()
-  expect(screen.getByText(/Enable automatic links to edit aliases/)).toBeInTheDocument()
+  expect(screen.getByRole('button', { name: 'Rename Actual-remote' })).toBeEnabled()
+  expect(screen.getByRole('button', { name: 'Rename Actual-local' })).toBeEnabled()
+  expect(screen.queryByText(/Enable automatic links to edit aliases/)).not.toBeInTheDocument()
   expect(fixture.api.setMachineAlias).not.toHaveBeenCalled()
 })
 

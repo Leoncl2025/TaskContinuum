@@ -49,7 +49,7 @@ describe('native Agent Host remote device controls', () => {
       machineAliases: { [ownerClientId]: 'Office', [device.id]: 'Wrong pairing alias', [device.machineName]: 'Wrong hostname alias' },
     })
     render(<MachineAliasesProvider workspaceId="workspace"><RemoteDevicesDialog onClose={vi.fn()} /></MachineAliasesProvider>)
-    await screen.findByRole('button', { name: 'Disconnect device Office (Machine-B)' })
+    await screen.findByRole('button', { name: 'Disconnect device Office' })
     expect(screen.getByRole('button', { name: 'Disconnect device Ownerless-host' })).toBeInTheDocument()
     expect(screen.queryByText(/Wrong pairing alias|Wrong hostname alias/)).not.toBeInTheDocument()
     expect(setup.api.status).toHaveBeenCalledOnce()
@@ -57,16 +57,16 @@ describe('native Agent Host remote device controls', () => {
     fireEvent.change(screen.getByRole('textbox', { name: 'Machine alias for Machine-B' }), { target: { value: 'Studio' } })
     fireEvent.click(screen.getByRole('button', { name: 'Save alias' }))
     await waitFor(() => expect(screen.queryByRole('textbox', { name: 'Machine alias for Machine-B' })).not.toBeInTheDocument())
-    const disconnect = await screen.findByRole('button', { name: 'Disconnect device Studio (Machine-B)' })
+    const disconnect = await screen.findByRole('button', { name: 'Disconnect device Studio' })
     expect(setup.api.setMachineAlias).toHaveBeenCalledExactlyOnceWith(ownerClientId, 'Studio', null)
     expect(setup.devices.connect).not.toHaveBeenCalled()
     expect(setup.devices.disconnect).not.toHaveBeenCalled()
     fireEvent.click(disconnect)
     await waitFor(() => expect(setup.devices.disconnect).toHaveBeenCalledExactlyOnceWith(device.id))
-    fireEvent.click(screen.getByRole('button', { name: 'Reconnect device Studio (Machine-B)' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Reconnect device Studio' }))
     await waitFor(() => expect(setup.devices.connect).toHaveBeenCalledExactlyOnceWith(device.id))
-    await waitFor(() => expect(screen.getByRole('button', { name: 'Forget device Studio (Machine-B)' })).toBeEnabled())
-    fireEvent.click(screen.getByRole('button', { name: 'Forget device Studio (Machine-B)' }))
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Forget device Studio' })).toBeEnabled())
+    fireEvent.click(screen.getByRole('button', { name: 'Forget device Studio' }))
     await waitFor(() => expect(setup.devices.forget).toHaveBeenCalledExactlyOnceWith(device.id))
     expect(device.ownerClientId).toBe(ownerClientId)
     expect(device.machineName).toBe('Machine-B')
@@ -96,11 +96,12 @@ describe('native Agent Host remote device controls', () => {
     expect(screen.getByRole('region', { name: 'Workspace Git synchronization' })).toBeInTheDocument()
     await screen.findByRole('button', { name: 'Disconnect device Machine-B' })
     expect(screen.getByText('linked', { exact: true })).toBeInTheDocument()
-    expect(screen.getByText(/Trusted devices can access linked sessions/)).toHaveTextContent('Native approvals still apply; no automatic messages or new sessions.')
+    expect(screen.getByText(/Trusted devices automatically access linked sessions/)).toHaveTextContent('Native approvals still apply; no automatic messages or new sessions.')
     for (const name of [
       'Pair device', 'Import device invitation', 'Export device identity', 'Confirm existing Agent Host links',
       'Enable linked sessions', 'Disable linked sessions for this workspace', 'Revoke paired device',
       'Import invitation', 'Share session', 'Choose recipient', 'Link to T-0003', 'Export client identity',
+      'Enable automatic links', 'Pause automatic links',
     ]) expect(screen.queryByRole('button', { name })).not.toBeInTheDocument()
     expect(screen.queryByLabelText('Paired recipient device')).not.toBeInTheDocument()
     expect(screen.queryByLabelText('Linked-session workspace access')).not.toBeInTheDocument()
@@ -119,15 +120,13 @@ describe('native Agent Host remote device controls', () => {
     expect(create).not.toHaveBeenCalled()
   })
 
-  it('retains automatic link revocation and pause without per-device permission grants', async () => {
+  it('retains automatic link revocation and Sync now without pause or per-device permission grants', async () => {
     const { api } = fixture()
     render(<RemoteDevicesDialog onClose={vi.fn()} />)
     fireEvent.click(await screen.findByRole('button', { name: 'Revoke automatic link' }))
     await waitFor(() => expect(api.revokeDevice).toHaveBeenCalledWith('device-b'))
-    await waitFor(() => expect(screen.getByRole('button', { name: 'Pause automatic links' })).toBeEnabled())
-    fireEvent.click(screen.getByRole('button', { name: 'Pause automatic links' }))
-    await screen.findByRole('button', { name: 'Enable automatic links' })
-    expect(api.disable).toHaveBeenCalledOnce()
+    expect(screen.queryByRole('button', { name: 'Pause automatic links' })).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Sync now' })).toBeEnabled()
   })
 
   it('guards automatic link operations while revoking and surfaces failures', async () => {
@@ -137,7 +136,6 @@ describe('native Agent Host remote device controls', () => {
     render(<RemoteDevicesDialog onClose={vi.fn()} />)
     fireEvent.click(await screen.findByRole('button', { name: 'Revoke automatic link' }))
     expect(screen.getByRole('button', { name: 'Revoke automatic link' })).toBeDisabled()
-    expect(screen.getByRole('button', { name: 'Pause automatic links' })).toBeDisabled()
     expect(screen.getByRole('button', { name: 'Sync now' })).toBeDisabled()
     fireEvent.click(screen.getByRole('button', { name: 'Revoke automatic link' }))
     expect(api.revokeDevice).toHaveBeenCalledOnce()
@@ -213,7 +211,7 @@ describe('native Agent Host remote device controls', () => {
     const { remote } = fixture()
     delete remote.devices
     const { unmount } = render(<RemoteDevicesDialog onClose={vi.fn()} />)
-    await screen.findByRole('button', { name: 'Pause automatic links' })
+    await screen.findByRole('button', { name: 'Sync now' })
     unmount()
     delete window.remoteVSCode
     render(<RemoteDevicesDialog onClose={vi.fn()} />)
@@ -245,15 +243,13 @@ describe('native Agent Host remote device controls', () => {
     await waitFor(() => expect(screen.getByRole('button', { name: 'Sign in again' })).toBeEnabled())
   })
 
-  it('keeps Automatic workspace links available and surfaces enrollment errors', async () => {
-    const { api, setStatus } = fixture()
-    setStatus({ enabled: false, state: 'disabled', intervalMs: 15000, pending: 0, provisionalTasks: [], conflicts: [], peers: [], revision: null })
-    vi.mocked(api.enable).mockRejectedValueOnce(new Error('Git upstream is required.'))
+  it('keeps Automatic workspace links active and surfaces sync errors', async () => {
+    const { api } = fixture()
+    vi.mocked(api.syncNow).mockRejectedValueOnce(new Error('Git upstream is required.'))
     render(<RemoteDevicesDialog onClose={vi.fn()} />)
-    fireEvent.click(screen.getByRole('button', { name: 'Enable automatic links' }))
+    fireEvent.click(await screen.findByRole('button', { name: 'Sync now' }))
     expect(await screen.findByRole('alert')).toHaveTextContent('Git upstream is required.')
-    fireEvent.click(screen.getByRole('button', { name: 'Enable automatic links' }))
-    await screen.findByRole('button', { name: 'Pause automatic links' })
-    expect(api.enable).toHaveBeenCalledTimes(2)
+    fireEvent.click(screen.getByRole('button', { name: 'Sync now' }))
+    await waitFor(() => expect(api.syncNow).toHaveBeenCalledTimes(2))
   })
 })
