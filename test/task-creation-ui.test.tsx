@@ -80,8 +80,8 @@ describe('quick task creation', () => {
       workspaceId: workspace.id,
       draft: { title: '实现登录', description: 'Add a sign-in flow.', parentId: null, owner: 'fixture-user', type: 'feature', priority: 'P2', acceptance: [] },
     })
-    expect(await screen.findByRole('heading', { level: 1, name: '实现登录' })).toBeInTheDocument()
-    expect(screen.getByRole('tab', { name: '实现登录' })).toHaveAttribute('aria-selected', 'true')
+    expect(await screen.findByRole('tab', { name: '实现登录' })).toHaveAttribute('aria-selected', 'true')
+    expect(screen.queryByRole('complementary', { name: 'Task details' })).not.toBeInTheDocument()
     expect(screen.queryByRole('dialog', { name: 'Create task' })).not.toBeInTheDocument()
     expect((await bridge.getState()).current?.tasks).toHaveLength(1)
     expect(bridge.createRepository).not.toHaveBeenCalled()
@@ -110,7 +110,7 @@ describe('quick task creation', () => {
     await within(dialog).findByRole('complementary', { name: 'Agent Host task creation chat' })
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
     expect(dialog.parentElement).toHaveClass('active-task')
-    expect(dialog.nextElementSibling).toHaveAttribute('aria-label', 'Resize task details')
+    expect(screen.queryByRole('separator', { name: 'Resize task details' })).not.toBeInTheDocument()
     expect(screen.getByRole('main', { name: 'Task workspace' })).toBeInTheDocument()
     expect(agent.createLocal).toHaveBeenCalledExactlyOnceWith({ operationId: expect.any(String), hostId: 'local-host' })
     expect(agent.send).not.toHaveBeenCalled()
@@ -167,7 +167,7 @@ describe('quick task creation', () => {
     expect(bridge.createTask).toHaveBeenCalledWith(expect.objectContaining({
       draft: expect.objectContaining({ title: 'Agent proposal', acceptance: ['Sign-in works'] }),
     }))
-    expect(await screen.findByRole('heading', { level: 1, name: 'Agent proposal' })).toBeInTheDocument()
+    expect(await screen.findByRole('tab', { name: 'Agent proposal' })).toHaveAttribute('aria-selected', 'true')
   })
 
   it('rejects unsafe draft fields without changing tasks or switching to a success state', async () => {
@@ -191,7 +191,7 @@ describe('quick task creation', () => {
     await bridge.createTask({ workspaceId: workspace.id, draft: { title: 'Created externally' } })
     await user.click(within(dialog).getByRole('button', { name: 'Refresh created tasks' }))
     expect(bridge.refresh).toHaveBeenCalledOnce()
-    expect(await screen.findByRole('heading', { level: 1, name: 'Created externally' })).toBeInTheDocument()
+    expect(await screen.findByRole('tab', { name: 'Created externally' })).toHaveAttribute('aria-selected', 'true')
     expect(screen.queryByRole('dialog', { name: 'Create task' })).not.toBeInTheDocument()
     expect(within(dialog).getByRole('complementary', { name: 'Agent Host task creation chat' })).toBeInTheDocument()
     expect(within(dialog).getByText('Opened T-0001. You can keep chatting here.')).toBeInTheDocument()

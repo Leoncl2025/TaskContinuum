@@ -15,12 +15,13 @@ export interface LayoutPreferences {
 export type LayoutPanel = 'sidebar' | 'details'
 export const panelLimits = { sidebar: { min: 220, max: 600 }, details: { min: 320, max: 960 } }
 export const splitRatioLimits = { min: 0.25, max: 0.75 }
-const key = 'taskcontinuum:layout:v2'
+const key = 'taskcontinuum:layout:v3'
+const v2Key = 'taskcontinuum:layout:v2'
 const legacyKey = 'taskcontinuum:layout:v1'
 export const defaultLayout: LayoutPreferences = {
   sidebar: true,
   chat: true,
-  details: true,
+  details: false,
   theme: 'light',
   sidebarWidth: 258,
   detailsWidth: 380,
@@ -76,17 +77,22 @@ export function viewportWidth(): number { return window.innerWidth }
 export function readLayout(): LayoutPreferences {
   try {
     const stored = localStorage.getItem(key)
-    const value: unknown = JSON.parse(stored ?? localStorage.getItem(legacyKey) ?? 'null')
+    const storedV2 = stored === null ? localStorage.getItem(v2Key) : null
+    const value: unknown = JSON.parse(stored ?? storedV2 ?? localStorage.getItem(legacyKey) ?? 'null')
     if (!value || typeof value !== 'object') return { ...defaultLayout }
     const saved = value as Record<string, unknown>
-    const details = typeof saved.details === 'boolean' ? saved.details : true
+    const details = stored !== null
+      ? (typeof saved.details === 'boolean' ? saved.details : defaultLayout.details)
+      : saved.chat === false
+        ? saved.details !== false
+        : defaultLayout.details
     return {
       sidebar: typeof saved.sidebar === 'boolean' ? saved.sidebar : true,
       chat: !details || typeof saved.chat !== 'boolean' || saved.chat,
       details,
       theme: saved.theme === 'dark' || saved.theme === 'light' ? saved.theme : defaultLayout.theme,
       sidebarWidth: panelWidth(saved.sidebarWidth, 'sidebar'),
-      detailsWidth: panelWidth(stored === null ? saved.chatWidth : saved.detailsWidth, 'details'),
+      detailsWidth: panelWidth(stored === null && storedV2 === null ? saved.chatWidth : saved.detailsWidth, 'details'),
       splitRatio: clampSplitRatio(saved.splitRatio),
       splitOrientation: saved.splitOrientation === 'vertical' ? 'vertical' : 'horizontal',
     }

@@ -1,5 +1,5 @@
 import { Activity, memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import type { CSSProperties, DragEvent, MouseEvent as ReactMouseEvent } from 'react'
+import type { CSSProperties, DragEvent, MouseEvent as ReactMouseEvent, ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import { agentHostKey, agentProviderIcon, agentProviderLabel } from '../../shared/agentHost'
 import type { SessionWindowMode } from '../../shared/desktop'
@@ -164,6 +164,7 @@ export interface PaneWorkspaceGridProps {
   readonly onOpenDevices?: () => void
   readonly onCloseSingleChat?: () => void
   readonly onTaskChatActivated?: () => void
+  readonly emptyWorkspaceContent?: ReactNode
 }
 
 export function PaneWorkspaceGrid({
@@ -208,6 +209,7 @@ export function PaneWorkspaceGrid({
   onOpenDevices,
   onCloseSingleChat,
   onTaskChatActivated,
+  emptyWorkspaceContent,
 }: PaneWorkspaceGridProps) {
   const gridId = useId()
   const aliases = useMachineAliases()
@@ -402,6 +404,7 @@ export function PaneWorkspaceGrid({
         onOpenSessionDetach={onOpenSessionDetach}
         onSyncNow={onSyncNow}
         onOpenDevices={onOpenDevices}
+        emptyWorkspaceContent={groupIndex === 0 ? emptyWorkspaceContent : undefined}
       />,
       getGroupHost(group.id),
       group.id,
@@ -1056,6 +1059,7 @@ function PaneGroupBody({
   onOpenSessionDetach,
   onSyncNow,
   onOpenDevices,
+  emptyWorkspaceContent,
 }: {
   readonly group: PaneGroup
   readonly groupIndex: number
@@ -1103,6 +1107,7 @@ function PaneGroupBody({
   readonly onOpenSessionDetach?: (taskId: string, binding: SessionBinding) => void
   readonly onSyncNow?: () => void
   readonly onOpenDevices?: () => void
+  readonly emptyWorkspaceContent?: ReactNode
 }) {
   const isMultiGroup = totalGroups > 1
   const canSplitMore = totalGroups < MAX_PANE_GROUPS
@@ -1300,7 +1305,7 @@ function PaneGroupBody({
             <span>{activeTask?.id ?? 'No task selected'}</span>
           </div>
         </div>
-        <div className="empty-workbench">
+        {!activeTask && emptyWorkspaceContent ? emptyWorkspaceContent : <div className="empty-workbench">
           <span className="chat-welcome-icon"><Icon name={activeTask && awaitingSyncCount > 0 ? 'sync' : 'comment-discussion'} /></span>
           {activeTask && awaitingSyncCount > 0 ? <>
             <h2>Session links waiting for Git sync</h2>
@@ -1344,7 +1349,7 @@ function PaneGroupBody({
               <button type="button" className="primary-button" disabled={linksBusy} onClick={() => onBrowseSessions(activeTask.id)}>Browse Agent Host sessions</button>
             )}
           </>}
-        </div>
+        </div>}
       </aside>
     )}
   </>

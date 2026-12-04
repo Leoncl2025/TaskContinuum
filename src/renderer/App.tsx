@@ -1082,68 +1082,75 @@ function Workbench({ workspaces, updates, updateSafetyError, repositorySetupOpen
           </div>
         )}
         <div id="active-task" className="active-task" data-chat-visible={chatVisible}>
-          <Activity mode={chatVisible && !taskAgentOpen ? 'visible' : 'hidden'}>
-            <PaneWorkspaceGrid
-              tree={effectiveTree}
-              onTreeChange={applyTreeChange}
-              tasks={tasks}
-              bindings={bindings}
-              groupSessionsByTask={groupSessions.groupsByTask}
-              groupsReady={!groupSessions.loading}
-              rememberedSessions={selection.sessions}
-              orderedBindingsForTask={orderedBindingsForTask}
-              awaitingSyncCountForTask={awaitingSyncCountForTask}
-              gitSyncError={gitSyncStatus?.error}
-              syncingLinks={syncingLinks}
-              linksBusy={links.busy}
-              linksReady={links.ready}
-              workspaceAvailable={Boolean(workspace)}
-              theme={layout.theme}
-              compact={compact}
-              isPopupWindow={false}
-              unifiedHeaderTarget={unifiedChatHeader ? chatHeaderTarget : null}
-              connectionRevision={agentHostRevision}
-              cachedTitles={sessionTitles.titles}
-              customTitles={sessionTitles.customTitles}
-              draftStore={draftStore}
-              restoredDrafts={restoredDrafts}
-              onTitles={sessionTitles.remember}
-              onRenameSession={sessionTitles.rename}
-              onCreateGroupSession={groupSessions.available ? openCreateGroupDialog : undefined}
-              onManageGroupMembers={groupSessions.available ? openManageGroupDialog : undefined}
-              onRenameGroupSession={groupSessions.available ? groupSessions.rename : undefined}
-              onDeleteGroupSession={groupSessions.available ? deleteGroupSession : undefined}
-              onSendGroupMessage={groupSessions.available ? groupSessions.sendMessage : undefined}
-              onResumeGroupDelivery={groupSessions.available ? groupSessions.resumeDelivery : undefined}
-              onDraftSnapshot={handleDraftSnapshot}
-              onBusyChange={reportPanelBusy}
-              onPopOutTaskPage={popOutTaskPage}
-              onBrowseSessions={() => openAgentHostSessions()}
-              onOpenSessionDetach={openSessionDetach}
-              onSyncNow={window.remoteVSCode?.gitSync ? () => { void syncLinksNow() } : undefined}
-              onOpenDevices={workspace && window.remoteVSCode ? () => setDialog('remote-devices') : undefined}
-              onCloseSingleChat={toggleChat}
-              onTaskChatActivated={showTaskChat}
-            />
-          </Activity>
-          {taskAgentOpen && workspace && chatVisible && (
-            <LocalTaskAgent workspace={workspace} workspaces={workspaces} onCreated={taskCreated} onReviewDraft={() => setTaskCreationMode('draft')} onTaskChat={task ? showTaskChat : undefined} onClose={toggleChat} onBusy={setTaskAgentBusy} />
-          )}
-          {!compact && chatVisible && detailsVisible && <WorkbenchSash layout={layout} panel="details" onResize={(width) => changePanelWidth('details', width)} onReset={() => changePanelWidth('details', defaultLayout.detailsWidth)} />}
-          <Activity mode={detailsVisible ? 'visible' : 'hidden'}><aside className="task-details-panel" aria-label="Task details">
-            <header className="panel-header"><span>TASK DETAILS</span><IconButton icon="layout-sidebar-right-off" label="Hide task details" onClick={toggleDetails} /></header>
-            <div className="task-details-content">
-              {(sidebarTask ?? task) ? <TaskViewer task={(sidebarTask ?? task)!} workspaceName={workspace?.name} onChat={showTaskChat} /> : <div className="empty-workbench workspace-empty">
-                <Icon name={workspace ? 'folder-opened' : 'repo'} />
-                <h1>{workspaces.busy ? 'Loading workspace...' : workspace ? !tasks.length ? 'No tasks in this workspace' : 'Make room for meaningful work.' : 'Create your task repository'}</h1>
-                <p>{workspace ? workspace.name : 'A dedicated Git repository for your task files and configuration. Start empty, then publish to GitHub when you are ready.'}</p>
-                {!workspace && <div className="workspace-welcome-actions"><button type="button" className="primary-button" disabled={!workspaces.available || workspaces.busy || workspaceLocked} onClick={onCreateRepository}><Icon name="repo-create" />Create task repository</button><button type="button" className="secondary-button" disabled={!workspaces.available || workspaces.busy || workspaceLocked} onClick={openWorkspace}><Icon name="folder-opened" />Open existing workspace</button></div>}
-                {!workspace && !workspaces.available && <p className="muted">Open the desktop app to create a repository or open a local folder.</p>}
-                {tasks.length > 0 && <button type="button" className="primary-button" onClick={() => { setQuickQuery(''); setDialog('quick-open') }}>Open a task <kbd>Ctrl P</kbd></button>}
-                {workspace && !tasks.length && <><p>Create your first task here, or let an agent create the files and refresh. No sample tasks are added automatically.</p><div className="workspace-welcome-actions"><button type="button" className="primary-button" disabled={!workspaces.available || workspaceLocked || workspaces.busy} onClick={() => openTaskCreation('form')}><Icon name="add" />Create task</button><button type="button" className="secondary-button" disabled={!workspaces.available || workspaceLocked || workspaces.busy} onClick={() => openTaskCreation('agent')}><Icon name="copilot" />Create with agent</button></div><button type="button" className="secondary-button" disabled={workspaceLocked} onClick={() => onPublishRepository(workspace)}><Icon name="github" />Publish repository to GitHub</button></>}
-              </div>}
+          {(() => {
+            const inspectedTask = sidebarTask ?? task
+            const emptyWorkspaceGuide = <div className="empty-workbench workspace-empty">
+              <Icon name={workspace ? 'folder-opened' : 'repo'} />
+              <h1>{workspaces.busy ? 'Loading workspace...' : workspace ? !tasks.length ? 'No tasks in this workspace' : 'Make room for meaningful work.' : 'Create your task repository'}</h1>
+              <p>{workspace ? workspace.name : 'A dedicated Git repository for your task files and configuration. Start empty, then publish to GitHub when you are ready.'}</p>
+              {!workspace && <div className="workspace-welcome-actions"><button type="button" className="primary-button" disabled={!workspaces.available || workspaces.busy || workspaceLocked} onClick={onCreateRepository}><Icon name="repo-create" />Create task repository</button><button type="button" className="secondary-button" disabled={!workspaces.available || workspaces.busy || workspaceLocked} onClick={openWorkspace}><Icon name="folder-opened" />Open existing workspace</button></div>}
+              {!workspace && !workspaces.available && <p className="muted">Open the desktop app to create a repository or open a local folder.</p>}
+              {tasks.length > 0 && <button type="button" className="primary-button" onClick={() => { setQuickQuery(''); setDialog('quick-open') }}>Open a task <kbd>Ctrl P</kbd></button>}
+              {workspace && !tasks.length && <><p>Create your first task here, or let an agent create the files and refresh. No sample tasks are added automatically.</p><div className="workspace-welcome-actions"><button type="button" className="primary-button" disabled={!workspaces.available || workspaceLocked || workspaces.busy} onClick={() => openTaskCreation('form')}><Icon name="add" />Create task</button><button type="button" className="secondary-button" disabled={!workspaces.available || workspaceLocked || workspaces.busy} onClick={() => openTaskCreation('agent')}><Icon name="copilot" />Create with agent</button></div><button type="button" className="secondary-button" disabled={workspaceLocked} onClick={() => onPublishRepository(workspace)}><Icon name="github" />Publish repository to GitHub</button></>}
             </div>
-          </aside></Activity>
+            return <>
+              <Activity mode={chatVisible && !taskAgentOpen ? 'visible' : 'hidden'}>
+                <PaneWorkspaceGrid
+                  tree={effectiveTree}
+                  onTreeChange={applyTreeChange}
+                  tasks={tasks}
+                  bindings={bindings}
+                  groupSessionsByTask={groupSessions.groupsByTask}
+                  groupsReady={!groupSessions.loading}
+                  rememberedSessions={selection.sessions}
+                  orderedBindingsForTask={orderedBindingsForTask}
+                  awaitingSyncCountForTask={awaitingSyncCountForTask}
+                  gitSyncError={gitSyncStatus?.error}
+                  syncingLinks={syncingLinks}
+                  linksBusy={links.busy}
+                  linksReady={links.ready}
+                  workspaceAvailable={Boolean(workspace)}
+                  theme={layout.theme}
+                  compact={compact}
+                  isPopupWindow={false}
+                  unifiedHeaderTarget={unifiedChatHeader ? chatHeaderTarget : null}
+                  connectionRevision={agentHostRevision}
+                  cachedTitles={sessionTitles.titles}
+                  customTitles={sessionTitles.customTitles}
+                  draftStore={draftStore}
+                  restoredDrafts={restoredDrafts}
+                  onTitles={sessionTitles.remember}
+                  onRenameSession={sessionTitles.rename}
+                  onCreateGroupSession={groupSessions.available ? openCreateGroupDialog : undefined}
+                  onManageGroupMembers={groupSessions.available ? openManageGroupDialog : undefined}
+                  onRenameGroupSession={groupSessions.available ? groupSessions.rename : undefined}
+                  onDeleteGroupSession={groupSessions.available ? deleteGroupSession : undefined}
+                  onSendGroupMessage={groupSessions.available ? groupSessions.sendMessage : undefined}
+                  onResumeGroupDelivery={groupSessions.available ? groupSessions.resumeDelivery : undefined}
+                  onDraftSnapshot={handleDraftSnapshot}
+                  onBusyChange={reportPanelBusy}
+                  onPopOutTaskPage={popOutTaskPage}
+                  onBrowseSessions={() => openAgentHostSessions()}
+                  onOpenSessionDetach={openSessionDetach}
+                  onSyncNow={window.remoteVSCode?.gitSync ? () => { void syncLinksNow() } : undefined}
+                  onOpenDevices={workspace && window.remoteVSCode ? () => setDialog('remote-devices') : undefined}
+                  onCloseSingleChat={toggleChat}
+                  onTaskChatActivated={showTaskChat}
+                  emptyWorkspaceContent={!detailsVisible && !inspectedTask ? emptyWorkspaceGuide : undefined}
+                />
+              </Activity>
+              {taskAgentOpen && workspace && chatVisible && (
+                <LocalTaskAgent workspace={workspace} workspaces={workspaces} onCreated={taskCreated} onReviewDraft={() => setTaskCreationMode('draft')} onTaskChat={task ? showTaskChat : undefined} onClose={toggleChat} onBusy={setTaskAgentBusy} />
+              )}
+              {!compact && chatVisible && detailsVisible && <WorkbenchSash layout={layout} panel="details" onResize={(width) => changePanelWidth('details', width)} onReset={() => changePanelWidth('details', defaultLayout.detailsWidth)} />}
+              <Activity mode={detailsVisible ? 'visible' : 'hidden'}><aside className="task-details-panel" aria-label="Task details">
+                <header className="panel-header"><span>TASK DETAILS</span><IconButton icon="layout-sidebar-right-off" label="Hide task details" onClick={toggleDetails} /></header>
+                <div className="task-details-content">
+                  {inspectedTask ? <TaskViewer task={inspectedTask} workspaceName={workspace?.name} onChat={showTaskChat} /> : (detailsVisible ? emptyWorkspaceGuide : null)}
+                </div>
+              </aside></Activity>
+            </>
+          })()}
         </div>
       </main></Activity>
     </WorkbenchBody>

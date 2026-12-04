@@ -121,7 +121,7 @@ describe('first-run task repository setup', () => {
     expect(screen.getByRole('textbox', { name: 'Repository name' })).toHaveValue('my-tasks')
     expect(bridge.verifyRepositoryPublication).not.toHaveBeenCalled()
     await user.click(screen.getByRole('button', { name: 'Cancel' }))
-    expect(screen.getByRole('heading', { level: 1 })).toHaveTextContent('UI based on Electron')
+    expect(screen.getByRole('tab', { name: 'UI based on Electron' })).toHaveAttribute('aria-selected', 'true')
   })
 
   it('prevents duplicate creation and dismissal while native creation is pending', async () => {

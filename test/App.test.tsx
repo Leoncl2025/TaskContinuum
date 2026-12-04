@@ -19,10 +19,11 @@ afterEach(() => {
 })
 
 describe('workbench', () => {
-  it('starts with empty panes and repository guidance, never sample tasks', () => {
+  it('starts with empty panes, task details closed by default, and repository guidance, never sample tasks', () => {
     render(<App />)
     expect(screen.getByRole('navigation', { name: 'Workbench navigation' })).toBeInTheDocument()
     expect(screen.getByRole('complementary', { name: 'Task chat' })).toBeInTheDocument()
+    expect(screen.queryByRole('complementary', { name: 'Task details' })).not.toBeInTheDocument()
     expect(screen.getByRole('heading', { level: 1 })).toHaveTextContent('Create your task repository')
     expect(screen.queryByRole('contentinfo')).not.toBeInTheDocument()
     expect(screen.queryByRole('tab')).not.toBeInTheDocument()
@@ -32,13 +33,14 @@ describe('workbench', () => {
     expect(screen.queryByRole('textbox', { name: /Message/ })).not.toBeInTheDocument()
   })
 
-  it('filters and selects tasks without starting a conversation', async () => {
+  it('filters and selects tasks without starting a conversation or opening task details by default', async () => {
     const user = userEvent.setup()
     await renderWorkspace()
+    expect(screen.queryByRole('complementary', { name: 'Task details' })).not.toBeInTheDocument()
     await user.type(screen.getByRole('textbox', { name: 'Filter tasks' }), 'backend')
     expect(explorer().queryByRole('button', { name: 'T-0002 UI based on Electron' })).not.toBeInTheDocument()
     await user.click(explorer().getByRole('button', { name: 'T-0003 Backend service' }))
-    expect(screen.getByRole('heading', { level: 1 })).toHaveTextContent('Backend service')
+    expect(screen.getByRole('tab', { name: 'Backend service' })).toHaveAttribute('aria-selected', 'true')
     expect(screen.queryByRole('log')).not.toBeInTheDocument()
     expect(screen.getByText(/No Agent Host chat is linked to T-0003/)).toBeInTheDocument()
   })
@@ -64,6 +66,7 @@ describe('workbench', () => {
   it('keeps real task statuses and checklist progress read-only', async () => {
     const user = userEvent.setup()
     await renderWorkspace()
+    await user.click(screen.getByRole('button', { name: 'Toggle task details' }))
     expect(screen.getByRole('progressbar')).toHaveAttribute('value', '40')
     await user.click(screen.getByRole('checkbox', { name: /Build the task explorer/ }))
     expect(screen.getByRole('checkbox', { name: /Build the task explorer/ })).toBeDisabled()
@@ -75,6 +78,7 @@ describe('workbench', () => {
   it('supports document tab keyboard navigation', async () => {
     const user = userEvent.setup()
     await renderWorkspace()
+    await user.click(screen.getByRole('button', { name: 'Toggle task details' }))
     screen.getByRole('tab', { name: 'Overview' }).focus()
     await user.keyboard('{ArrowRight}')
     expect(screen.getByRole('tab', { name: 'Requirements' })).toHaveAttribute('aria-selected', 'true')
@@ -96,6 +100,9 @@ describe('workbench', () => {
     await renderWorkspace()
     const main = screen.getByRole('main', { name: 'Task workspace' })
     const chat = within(main).getByRole('complementary', { name: 'Task chat' })
+    expect(screen.queryByRole('complementary', { name: 'Task details' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('separator', { name: 'Resize task details' })).not.toBeInTheDocument()
+    fireEvent.keyDown(window, { key: 'd', ctrlKey: true, altKey: true })
     const details = within(main).getByRole('complementary', { name: 'Task details' })
     expect(chat.compareDocumentPosition(details) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
     fireEvent.keyDown(window, { key: 'd', ctrlKey: true, altKey: true })
@@ -114,6 +121,7 @@ describe('workbench', () => {
   it('resizes both panel edges with the keyboard and preserves hidden widths', () => {
     vi.stubGlobal('innerWidth', 1440)
     render(<App />)
+    fireEvent.keyDown(window, { key: 'd', ctrlKey: true, altKey: true })
     const sidebar = screen.getByRole('separator', { name: 'Resize Explorer' })
     const details = screen.getByRole('separator', { name: 'Resize task details' })
     fireEvent.keyDown(sidebar, { key: 'ArrowRight', shiftKey: true })
@@ -121,7 +129,7 @@ describe('workbench', () => {
     expect(sidebar).toHaveAttribute('aria-valuenow', '308')
     expect(details).toHaveAttribute('aria-valuenow', '430')
     expect(details).toHaveAttribute('aria-orientation', 'vertical')
-    expect(JSON.parse(localStorage.getItem('taskcontinuum:layout:v2')!)).toMatchObject({ sidebarWidth: 308, detailsWidth: 430 })
+    expect(JSON.parse(localStorage.getItem('taskcontinuum:layout:v3')!)).toMatchObject({ sidebarWidth: 308, detailsWidth: 430 })
     fireEvent.keyDown(window, { key: 'b', ctrlKey: true })
     expect(screen.queryByRole('separator', { name: 'Resize Explorer' })).not.toBeInTheDocument()
     fireEvent.keyDown(window, { key: 'b', ctrlKey: true })
@@ -137,11 +145,13 @@ describe('workbench', () => {
     localStorage.setItem('taskcontinuum:layout:v1', JSON.stringify({ sidebar: true, chat: true, theme: 'light', sidebarWidth: 400, chatWidth: 500 }))
     const view = render(<App />)
     expect(screen.getByRole('separator', { name: 'Resize Explorer' })).toHaveAttribute('aria-valuenow', '400')
+    expect(screen.queryByRole('separator', { name: 'Resize task details' })).not.toBeInTheDocument()
+    fireEvent.keyDown(window, { key: 'd', ctrlKey: true, altKey: true })
     expect(screen.getByRole('separator', { name: 'Resize task details' })).toHaveAttribute('aria-valuenow', '500')
     vi.stubGlobal('innerWidth', 1001)
     fireEvent.resize(window)
     expect(Number(screen.getByRole('separator', { name: 'Resize Explorer' }).getAttribute('aria-valuenow'))).toBeLessThan(400)
-    expect(JSON.parse(localStorage.getItem('taskcontinuum:layout:v2')!)).toMatchObject({ sidebarWidth: 400, detailsWidth: 500 })
+    expect(JSON.parse(localStorage.getItem('taskcontinuum:layout:v3')!)).toMatchObject({ sidebarWidth: 400, detailsWidth: 500 })
     vi.stubGlobal('innerWidth', 1440)
     fireEvent.resize(window)
     expect(screen.getByRole('separator', { name: 'Resize task details' })).toHaveAttribute('aria-valuenow', '500')
@@ -156,7 +166,7 @@ describe('workbench', () => {
     await userEvent.click(screen.getByRole('button', { name: 'Preferences' }))
     await userEvent.click(screen.getByRole('button', { name: 'Reset panel layout' }))
     expect(reopened.container.querySelector('.workbench')).toHaveAttribute('data-theme', 'light')
-    expect(JSON.parse(localStorage.getItem('taskcontinuum:layout:v2')!)).toMatchObject({ sidebarWidth: 258, detailsWidth: 380, theme: 'light' })
+    expect(JSON.parse(localStorage.getItem('taskcontinuum:layout:v3')!)).toMatchObject({ details: false, sidebarWidth: 258, detailsWidth: 380, theme: 'light' })
   })
 
   it('opens and searches the quick switcher', async () => {
@@ -166,7 +176,7 @@ describe('workbench', () => {
     const dialog = screen.getByRole('dialog', { name: 'Quick open' })
     await user.type(within(dialog).getByRole('textbox', { name: 'Find a task' }), 'T-0004')
     await user.click(within(dialog).getByRole('button', { name: /Technical design/ }))
-    expect(screen.getByRole('heading', { level: 1 })).toHaveTextContent('Technical design')
+    expect(screen.getByRole('tab', { name: 'Technical design' })).toHaveAttribute('aria-selected', 'true')
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
   })
 
@@ -182,7 +192,7 @@ describe('workbench', () => {
     expect(screen.getByText('Native Agent Host (AHP)')).toBeInTheDocument()
     expect(screen.getAllByText('Desktop API unavailable')).toHaveLength(2)
     expect(screen.queryByText('GitHub Copilot CLI')).not.toBeInTheDocument()
-    expect(localStorage.getItem('taskcontinuum:layout:v2')).toContain('light')
+    expect(localStorage.getItem('taskcontinuum:layout:v3')).toContain('light')
   })
 
   it('handles closing the last task without inventing another selection', async () => {
@@ -198,7 +208,7 @@ describe('workbench', () => {
     vi.spyOn(window, 'matchMedia').mockImplementation((query) => ({ matches: true, media: query, onchange: null, addEventListener: vi.fn(), removeEventListener: vi.fn(), addListener: vi.fn(), removeListener: vi.fn(), dispatchEvent: () => true }))
     const user = userEvent.setup()
     await renderWorkspace()
-    const preferences = localStorage.getItem('taskcontinuum:layout:v2')
+    const preferences = localStorage.getItem('taskcontinuum:layout:v3')
     expect(screen.queryByRole('separator')).not.toBeInTheDocument()
     expect(screen.getByRole('navigation', { name: 'Workspace panes' })).toBeInTheDocument()
     expect(screen.getByRole('complementary', { name: 'Task chat' })).toBeVisible()
@@ -220,7 +230,7 @@ describe('workbench', () => {
     expect(screen.getByRole('heading', { name: 'A path forward' })).toBeVisible()
     fireEvent.keyDown(window, { key: 'Escape' })
     expect(screen.getByRole('complementary', { name: 'Task chat' })).toBeVisible()
-    expect(localStorage.getItem('taskcontinuum:layout:v2')).toBe(preferences)
+    expect(localStorage.getItem('taskcontinuum:layout:v3')).toBe(preferences)
   })
 
   it('keeps first-run guidance reachable in the compact details pane', () => {
