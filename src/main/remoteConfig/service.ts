@@ -1,15 +1,17 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { watch } from 'node:fs'
 import type { FSWatcher } from 'node:fs'
-import { mkdir } from 'node:fs/promises'
+import { mkdir, rm } from 'node:fs/promises'
 import { isAbsolute, join, relative, sep } from 'node:path'
 import ssh2 from 'ssh2'
 import { z } from 'zod'
 import type { WorkspaceGitSyncStatus } from '../../shared/gitSync'
 import { PRIVATE_DEVICE_RENEWAL_MS } from '../../shared/deviceTrust'
 import type { AgentHostTarget } from '../../shared/agentHost'
+import type { GroupSessionId } from '../../shared/groupSessions'
 import type { DeviceRecord, RemoteConfigSnapshot, RemoteRecord } from '../../shared/remoteConfig'
 import { readClientIdentity } from '../clientIdentity'
+import type { PendingGroupConfigMutation } from '../groupSessionService'
 import type { DeviceSshKeys } from '../devTunnel/identity'
 import type { ManagedDevTunnels } from '../devTunnel/manager'
 import { sshFingerprint } from '../devTunnel/protocol'
@@ -36,6 +38,20 @@ import { LocalSettingsFile } from './settingsFile'
 import type { RemoteSettingChanges, RemoteSettings } from './settingsFile'
 import { RemoteConfigStore } from './store'
 import {
+  appendGroupSessionConfigRecord,
+  createGroupSessionConfigRecord,
+  groupSessionRecordPath,
+  readGroupSessionConfigRecords,
+  resolveGroupSessionConfigs,
+  serializeGroupSessionConfigRecord,
+  unionGroupSessionConfigRecords,
+} from './groupSessionRecords'
+import type {
+  GroupSessionConfigRecord,
+  GroupSessionConfigTrust,
+  ResolvedGroupSessionConfigs,
+} from './groupSessionRecords'
+import {
   appendRecord, bindingTargets, canonicalJson, parseRecord, readRecords, recordClosure, recordPath, RemoteConfigError, resolveRecords, serializeRecord, unionRecords, verifyRecordSignature,
 } from './records'
 import type { RecordTrust } from './records'
@@ -58,6 +74,13 @@ interface Runtime {
   local: Awaited<ReturnType<typeof readClientIdentity>>
   localClientKey: Awaited<ReturnType<DeviceSshKeys['get']>>
   store: RemoteConfigStore
+  groupRecordsRoot: string
+  groupOutboxRoot: string
+  groupTrust: GroupSessionConfigTrust
+  sign(bytes: Buffer): Buffer
+  pendingGroupCount: number
+  groupDrainWork?: Promise<boolean>
+  groupDrainAgain: boolean
   scheduler: RemoteSyncScheduler
   control: PeerControlServer
   peers: PeerLinks
@@ -90,12 +113,19 @@ interface Runtime {
   baselineInvalid: boolean
 }
 type Replica = Pick<GitReplica, 'root' | 'workspaceRelativePath' | 'remote' | 'branch' | 'upstreamUrl' | 'sync' | 'close' | 'assertUpstream'>
+export interface GroupSessionSyncBridge {
+  collectConfigMutationsForSync(root: string, knownGroupIds: ReadonlySet<GroupSessionId>): Promise<PendingGroupConfigMutation[]>
+  acknowledgeConfigMutations(root: string, mutationIds: readonly string[]): Promise<void>
+  applySyncedConfigs(root: string, resolved: ResolvedGroupSessionConfigs): Promise<boolean>
+}
+
 export interface WorkspaceSyncOptions {
   directory: string
   keys: Pick<DeviceSshKeys, 'get'>
   tunnels: Pick<ManagedDevTunnels, 'publish' | 'publicEndpoint' | 'authorize' | 'authorizeTrust' | 'revoke' | 'connect'>
   host: Pick<VSCodeDeviceHost, 'pair' | 'setWorkspace' | 'start' | 'ownerId' | 'list' | 'revoke'>
   devices: Pick<VSCodeDeviceClient, 'import' | 'connectOwner' | 'reconnectOwner' | 'disconnectOwner' | 'ownerConnected' | 'publicIdentities'>
+  groupSessions?: GroupSessionSyncBridge
   identity?(): Promise<Awaited<ReturnType<typeof readClientIdentity>>>
   createReplica?(options: GitReplicaOptions): Promise<Replica>
   onChange(root: string): void
@@ -158,6 +188,128 @@ export class WorkspaceSyncService {
   private async cacheRecords(records: readonly RemoteRecord[], destination: string): Promise<void> {
     await mkdir(destination, { recursive: true })
     for (const record of records) await appendRecord(destination, record)
+  }
+  private async cacheGroupRecords(records: readonly GroupSessionConfigRecord[], destination: string): Promise<void> {
+    await mkdir(destination, { recursive: true })
+    for (const record of records) await appendGroupSessionConfigRecord(destination, record)
+  }
+  private async pruneGroupOutbox(outboxRoot: string, publishedIds: ReadonlySet<string>): Promise<GroupSessionConfigRecord[]> {
+    const outbox = await readGroupSessionConfigRecords(outboxRoot)
+    const remaining: GroupSessionConfigRecord[] = []
+    for (const record of outbox) {
+      if (publishedIds.has(record.operationId)) {
+        await rm(join(outboxRoot, groupSessionRecordPath(record)), { force: true }).catch(() => {})
+      } else {
+        remaining.push(record)
+      }
+    }
+    return remaining
+  }
+  private drainGroupMutations(runtime: Runtime): Promise<boolean> {
+    if (!this.options.groupSessions || runtime.closed || this.closed) return Promise.resolve(false)
+    if (runtime.groupDrainWork) {
+      runtime.groupDrainAgain = true
+      return runtime.groupDrainWork
+    }
+    const work = Promise.resolve().then(async (): Promise<boolean> => {
+      let hasPendingOutbox = false
+      do {
+        runtime.groupDrainAgain = false
+        if (!this.options.groupSessions || runtime.closed || this.closed || !runtime.enrollment.enabled) break
+        const [cached, outbox, checkout] = await Promise.all([
+          readGroupSessionConfigRecords(runtime.groupRecordsRoot),
+          readGroupSessionConfigRecords(runtime.groupOutboxRoot),
+          readGroupSessionConfigRecords(runtime.root).catch(() => [] as GroupSessionConfigRecord[]),
+        ])
+        const allKnown = unionGroupSessionConfigRecords(cached, outbox, checkout)
+        const resolved = await resolveGroupSessionConfigs(allKnown, runtime.groupTrust)
+        const knownIds = new Set<GroupSessionId>([
+          ...(Object.keys(resolved.active) as GroupSessionId[]),
+          ...resolved.deleted,
+        ])
+        const mutations = await this.options.groupSessions.collectConfigMutationsForSync(runtime.root, knownIds)
+        const nextHeads = new Map<GroupSessionId, string[]>()
+        for (const mutation of mutations) {
+          const groupId = mutation.action === 'delete' ? mutation.groupId : mutation.config.groupId
+          const parents = nextHeads.get(groupId) ?? resolved.heads[groupId] ?? []
+          if (mutation.action === 'set' && !nextHeads.has(groupId)) {
+            const currentActive = resolved.active[groupId]
+            if (currentActive
+              && currentActive.taskId === mutation.config.taskId
+              && currentActive.title === mutation.config.title
+              && canonicalJson(currentActive.participants) === canonicalJson(mutation.config.participants)) {
+              continue
+            }
+          }
+          if (mutation.action === 'delete' && !nextHeads.has(groupId) && resolved.deleted.has(groupId)) {
+            continue
+          }
+          const created = await createGroupSessionConfigRecord({
+            workspaceId: runtime.enrollment.workspaceId,
+            actor: runtime.store.options.actor,
+            actorPublicKey: runtime.localClientKey.publicKey,
+            parents,
+            payload: mutation.action === 'delete'
+              ? { action: 'delete', groupId }
+              : {
+                  action: 'set',
+                  groupId,
+                  taskId: mutation.config.taskId,
+                  title: mutation.config.title,
+                  groupCreatedAt: mutation.config.createdAt,
+                  groupUpdatedAt: mutation.config.updatedAt,
+                  participants: mutation.config.participants,
+                },
+          }, runtime.sign)
+          await appendGroupSessionConfigRecord(runtime.groupOutboxRoot, created)
+          nextHeads.set(groupId, [created.operationId])
+        }
+        if (mutations.length > 0) {
+          await this.options.groupSessions.acknowledgeConfigMutations(runtime.root, mutations.map((m) => m.mutationId))
+        }
+        const latestOutbox = await readGroupSessionConfigRecords(runtime.groupOutboxRoot)
+        runtime.pendingGroupCount = latestOutbox.length
+        if (runtime.snapshot) {
+          runtime.status.pending = runtime.snapshot.pendingOperationIds.length + runtime.pendingGroupCount
+          this.publishStatus(runtime)
+        }
+        hasPendingOutbox = latestOutbox.length > 0
+      } while (runtime.groupDrainAgain && !runtime.closed && !this.closed)
+      return hasPendingOutbox
+    }).finally(() => {
+      if (runtime.groupDrainWork === work) runtime.groupDrainWork = undefined
+    })
+    runtime.groupDrainWork = work
+    return work
+  }
+  private async reconcileGroupState(runtime: Runtime): Promise<boolean> {
+    if (!this.options.groupSessions || runtime.closed || this.closed) return false
+    const [cached, outbox, checkout] = await Promise.all([
+      readGroupSessionConfigRecords(runtime.groupRecordsRoot),
+      readGroupSessionConfigRecords(runtime.groupOutboxRoot),
+      readGroupSessionConfigRecords(runtime.root).catch(() => [] as GroupSessionConfigRecord[]),
+    ])
+    if (checkout.length > 0) {
+      await this.cacheGroupRecords(checkout, runtime.groupRecordsRoot)
+    }
+    const merged = unionGroupSessionConfigRecords(cached, checkout, outbox)
+    const resolved = await resolveGroupSessionConfigs(merged, runtime.groupTrust)
+    await this.options.groupSessions.applySyncedConfigs(runtime.root, resolved)
+    return this.drainGroupMutations(runtime)
+  }
+  notifyGroupSessionChanged(root: string): void {
+    if (this.closed || !this.options.groupSessions) return
+    void (async () => {
+      const runtime = await this.ensure(root, false)
+      if (!runtime || runtime.closed || !runtime.enrollment.enabled) return
+      const work = this.drainGroupMutations(runtime).then((hasPending) => {
+        if (hasPending && runtime.enrollment.enabled && !runtime.closed) {
+          runtime.scheduler.request('group-session-change')
+        }
+      })
+      this.track(runtime, work)
+      await work
+    })().catch(() => {})
   }
   private error(runtime: Runtime, error: unknown): void {
     const message = error instanceof Error ? error.message : 'Workspace synchronization failed.'
@@ -222,7 +374,7 @@ export class WorkspaceSyncService {
   private applySnapshot(runtime: Runtime, snapshot: RemoteConfigSnapshot): void {
     const changed = runtime.snapshot?.revision !== snapshot.revision
     runtime.snapshot = snapshot
-    runtime.status.pending = snapshot.pendingOperationIds.length
+    runtime.status.pending = snapshot.pendingOperationIds.length + runtime.pendingGroupCount
     runtime.status.revision = snapshot.revision
     runtime.status.provisionalTasks = snapshot.provisional
     runtime.status.awaitingSync = snapshot.awaitingSync
@@ -617,6 +769,7 @@ export class WorkspaceSyncService {
       enrollment = await this.enrollments.enable(root, workspaceId, true)
       metadata = { schemaVersion: 2, workspaceId, recordsRoot: join(directory, 'records-cache'), managedPairs: {} }
       await this.cacheRecords(await readRecords(replica.root), metadata.recordsRoot)
+      await this.cacheGroupRecords(await readGroupSessionConfigRecords(replica.root), join(directory, 'group-sessions-cache'))
       await writeJsonAtomic(join(directory, 'runtime.json'), metadata)
     } else {
       replica = await (this.options.createReplica ?? GitReplica.open)({ workspaceRoot: root, stateDirectory: directory, prepare: false })
@@ -647,6 +800,25 @@ export class WorkspaceSyncService {
         const pin = runtime.enrollment.pins[record.actor.deviceId]
         return !runtime.baselineInvalid && baselineAllowsRecord(runtime.baseline, record)
           && !!pin && (!pin.blocked || !!pin.acceptedOperations?.includes(record.operationId))
+      },
+    }
+    const groupTrust: GroupSessionConfigTrust = {
+      workspaceId: enrollment.workspaceId,
+      trustedKey: (actor) => {
+        const pin = runtime.enrollment.pins[actor.deviceId]
+        return pin && sshFingerprint(pin.clientPublicKey) === actor.keyId ? pin.clientPublicKey : undefined
+      },
+      authorize: (record) => {
+        if (runtime.baselineInvalid) return false
+        if (runtime.baseline) {
+          const device = runtime.baseline.plan.devices.find((d) => d.deviceId === record.actor.deviceId)
+          if (!device || sshFingerprint(device.clientPublicKey) !== record.actor.keyId || device.disposition !== 'participating') {
+            return false
+          }
+        }
+        const pin = runtime.enrollment.pins[record.actor.deviceId]
+        if (pin) return !pin.blocked && pin.clientPublicKey === record.actorPublicKey
+        return true
       },
     }
     const scheduler = new RemoteSyncScheduler({
@@ -743,8 +915,12 @@ export class WorkspaceSyncService {
       },
       onError: (error) => this.error(runtime, error),
     })
+    const groupRecordsRoot = join(directory, 'group-sessions-cache')
+    const groupOutboxRoot = join(directory, 'group-sessions-outbox')
     const runtime: Runtime = {
-      root, directory, metadata, enrollment, local, localClientKey: client, store: config, scheduler, control, peers, settings, replica,
+      root, directory, metadata, enrollment, local, localClientKey: client, store: config,
+      groupRecordsRoot, groupOutboxRoot, groupTrust, sign, pendingGroupCount: 0, groupDrainAgain: false,
+      scheduler, control, peers, settings, replica,
       disposeBackend: () => {}, status: { enabled: enrollment.enabled, workspaceId: enrollment.workspaceId, intervalMs: 15000, state: 'starting', pending: 0, provisionalTasks: [], conflicts: [], peers: [], revision: null, settingsFile: settings.file,
         localDevice: { deviceId: local.clientId, machineName: local.machineName }, machineAliases: {} },
       refreshGeneration: 0, recordWatchers: [],
@@ -754,6 +930,8 @@ export class WorkspaceSyncService {
     try {
       await mkdir(config.options.outboxRoot, { recursive: true })
       await mkdir(config.options.stateDirectory, { recursive: true })
+      await mkdir(groupRecordsRoot, { recursive: true })
+      await mkdir(groupOutboxRoot, { recursive: true })
       await this.admitRecords(runtime, unionRecords(await readRecords(metadata.recordsRoot), await readRecords(config.options.outboxRoot)))
       const endpoint = await control.start()
       metadata.controlPort = endpoint.port
@@ -783,6 +961,13 @@ export class WorkspaceSyncService {
       this.watchRecords(runtime)
       this.runtimes.set(root, runtime)
       await this.refresh(runtime)
+      if (this.options.groupSessions) {
+        this.track(runtime, this.reconcileGroupState(runtime).then((hasPending) => {
+          if (hasPending && runtime.enrollment.enabled && !runtime.closed && !this.restoring) {
+            runtime.scheduler.request('group-session-seed')
+          }
+        }))
+      }
       try { await settings.start() } catch (error) { this.error(runtime, error) }
       if (enrollment.enabled && !this.restoring) { this.reconcilePeers(runtime); scheduler.start() }
       else runtime.status.state = 'disabled'
@@ -862,8 +1047,15 @@ export class WorkspaceSyncService {
     for (const [id, pin] of Object.entries(runtime.enrollment.pins)) if (pin.blocked) await this.enrollments.revoke(runtime.root, id, pin.acceptedOperations ?? [])
     runtime.replica ??= await (this.options.createReplica ?? GitReplica.open)({ workspaceRoot: runtime.root, stateDirectory: runtime.directory })
     if (await canonicalPolicyRoot(runtime.replica.root) !== runtime.root) throw new Error('Git synchronization must use the selected workspace, not a separate checkout.')
-    const canonical = await readRecords(runtime.metadata.recordsRoot)
-    const pending = await runtime.store.getPendingRecords()
+    if (this.options.groupSessions) {
+      await this.drainGroupMutations(runtime)
+    }
+    const [canonical, pending, canonicalGroups, pendingGroups] = await Promise.all([
+      readRecords(runtime.metadata.recordsRoot),
+      runtime.store.getPendingRecords(),
+      readGroupSessionConfigRecords(runtime.groupRecordsRoot),
+      readGroupSessionConfigRecords(runtime.groupOutboxRoot),
+    ])
     const known = new Set(canonical.map((record) => record.operationId))
     const snapshot = await runtime.store.read()
     const ownIdentity = snapshot.resolution.records.find((record) => record.kind === 'device' && record.payload.action === 'publish'
@@ -871,16 +1063,25 @@ export class WorkspaceSyncService {
     // Other peers must receive the signing identity in the same batch as its first operations.
     const publishable = ownIdentity && !snapshot.resolution.blocked ? pending : []
     const publication = unionRecords(canonical, publishable).map((record) => ({ path: recordPath(record).split(sep).join('/'), content: serializeRecord(record) }))
+    const publishableGroups = !snapshot.resolution.blocked ? pendingGroups : []
+    for (const groupRecord of unionGroupSessionConfigRecords(canonicalGroups, publishableGroups)) {
+      publication.push({
+        path: groupSessionRecordPath(groupRecord).split(sep).join('/'),
+        content: serializeGroupSessionConfigRecord(groupRecord),
+      })
+    }
     const descriptor = runtime.baseline ? baselineDescriptor(runtime.baseline.plan)
       : { schemaVersion: 1, kind: 'taskcontinuum-workspace', workspaceId: runtime.enrollment.workspaceId, remoteConfigFormat: 'immutable-operations-v1' }
     publication.unshift({ path: '.taskcontinuum/workspace.json', content: `${JSON.stringify(descriptor, null, 2)}\n` })
     let publishedRecords: RemoteRecord[] | undefined
+    let publishedGroupRecords: GroupSessionConfigRecord[] | undefined
     await runtime.replica.sync(publication, {
       signal,
       validateReplica: async (root) => {
         const descriptor = await this.descriptor(root)
         if (descriptor && descriptor.workspaceId !== runtime.enrollment.workspaceId) throw new Error('The remote workspace identity changed. No records were accepted.')
         publishedRecords = await readRecords(root)
+        publishedGroupRecords = await readGroupSessionConfigRecords(root)
         const records = unionRecords(publishedRecords, canonical, await runtime.store.getPendingRecords())
         await this.admitRecords(runtime, records)
         const resolved = await resolveRecords(records, runtime.store.options.trust)
@@ -890,10 +1091,22 @@ export class WorkspaceSyncService {
     signal.throwIfAborted()
     if (!publishedRecords) throw new Error('Git synchronization completed without validating its records. No configuration was accepted.')
     await this.cacheRecords(publishedRecords, runtime.metadata.recordsRoot)
+    const syncedGroupRecords = publishedGroupRecords ?? []
+    await this.cacheGroupRecords(syncedGroupRecords, runtime.groupRecordsRoot)
+    const remainingGroupOutbox = await this.pruneGroupOutbox(
+      runtime.groupOutboxRoot,
+      new Set(syncedGroupRecords.map((record) => record.operationId)),
+    )
+    runtime.pendingGroupCount = remainingGroupOutbox.length
     runtime.refreshGeneration++
     runtime.status.lastSyncedAt = new Date().toISOString()
     runtime.status.error = undefined
     await this.refresh(runtime)
+    if (this.options.groupSessions) {
+      const mergedGroups = unionGroupSessionConfigRecords(syncedGroupRecords, remainingGroupOutbox)
+      const resolvedGroups = await resolveGroupSessionConfigs(mergedGroups, runtime.groupTrust)
+      await this.options.groupSessions.applySyncedConfigs(runtime.root, resolvedGroups)
+    }
     await runtime.settings.refresh()
     this.reconcilePeers(runtime)
     await this.notify(runtime, publishable.filter((record) => record.actor.deviceId === runtime.local.clientId && !known.has(record.operationId)))

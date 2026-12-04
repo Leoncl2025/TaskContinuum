@@ -42,20 +42,77 @@ import type {
 } from '../shared/groupSessions'
 import { taskSessionLinks } from '../shared/sessionBindings'
 import type { SessionLinksSnapshot } from '../shared/sessionBindings'
-import { CollaborationError, formatCollaborationTargetRef } from '../shared/sessionCollaboration'
+import { CollaborationError, collaborationTaskIdSchema, formatCollaborationTargetRef } from '../shared/sessionCollaboration'
 import type { AgentHostConnection } from './agentHostConnection'
 import type { AgentHostManager } from './agentHostManager'
 import { canonicalPolicyRoot } from './linkedSessionPolicy'
+import { syncedGroupParticipantSchema } from './remoteConfig/groupSessionRecords'
+import type { ResolvedGroupSessionConfigs, SyncedGroupSessionConfig } from './remoteConfig/groupSessionRecords'
 import { readRepositorySessionLinksForAuthorization } from './repositorySessionLinks'
 import type { SessionCollaborationService } from './sessionCollaborationService'
 import { readJsonBounded, writeTextAtomic } from './shared/storage'
 import { readTaskWorkspaceMetadata } from './workspaceReader'
 import type { WorkspaceTaskMetadata } from './workspaceReader'
 
+const syncedConfigSchema = z.object({
+  groupId: groupSessionIdSchema,
+  taskId: collaborationTaskIdSchema,
+  title: z.string().min(1).max(GROUP_SESSION_LIMITS.maxTitleLength),
+  createdAt: z.iso.datetime(),
+  updatedAt: z.iso.datetime(),
+  participants: z.array(syncedGroupParticipantSchema).min(1).max(GROUP_SESSION_LIMITS.maxParticipants),
+}).strict()
+
+const pendingGroupConfigMutationSchema = z.discriminatedUnion('action', [
+  z.object({
+    mutationId: z.uuid(),
+    queuedAt: z.iso.datetime(),
+    action: z.literal('set'),
+    config: syncedConfigSchema,
+  }).strict(),
+  z.object({
+    mutationId: z.uuid(),
+    queuedAt: z.iso.datetime(),
+    action: z.literal('delete'),
+    groupId: groupSessionIdSchema,
+  }).strict(),
+])
+
+export type PendingGroupConfigMutation = z.infer<typeof pendingGroupConfigMutationSchema>
+
 const workspaceGroupDocumentSchema = z.object({
   schemaVersion: z.literal(1),
   groups: z.array(groupSessionRecordSchema).max(GROUP_SESSION_LIMITS.maxGroupsPerWorkspace),
+  pendingConfigMutations: z.array(pendingGroupConfigMutationSchema).max(512).optional(),
 }).strict()
+
+function toSyncedGroupConfig(group: GroupSessionRecord): SyncedGroupSessionConfig {
+  return {
+    groupId: group.id,
+    taskId: group.taskId,
+    title: group.title,
+    createdAt: group.createdAt,
+    updatedAt: group.updatedAt,
+    participants: group.participants.map((member) => ({
+      handle: member.handle,
+      taskId: member.taskId,
+      target: structuredClone(member.target),
+      labelSnapshot: member.labelSnapshot,
+    })),
+  }
+}
+
+function sameGroupConfig(local: GroupSessionRecord, synced: SyncedGroupSessionConfig): boolean {
+  if (local.taskId !== synced.taskId || local.title !== synced.title) return false
+  if (local.participants.length !== synced.participants.length) return false
+  for (let i = 0; i < local.participants.length; i++) {
+    const a = local.participants[i]
+    const b = synced.participants[i]
+    if (a.handle !== b.handle || a.taskId !== b.taskId || a.labelSnapshot !== b.labelSnapshot) return false
+    if (agentHostKey(a.target) !== agentHostKey(b.target)) return false
+  }
+  return true
+}
 
 function deterministicUuid(seed: string): string {
   const hex = createHash('sha256').update(seed).digest('hex')
@@ -93,6 +150,7 @@ interface WorkspaceGroupState {
   canonicalRoot: string
   filePath: string
   groups: GroupSessionRecord[]
+  pendingConfigMutations: PendingGroupConfigMutation[]
   writing: Promise<void>
   mutating: Promise<void>
 }
@@ -126,6 +184,7 @@ export class GroupSessionService {
   private readonly workspaces = new Map<string, Promise<WorkspaceGroupState>>()
   private readonly targetWatchers = new Map<string, ActiveTargetWatcher>()
   private readonly pollTimer: ReturnType<typeof setInterval>
+  private configSyncNotifier?: (canonicalRoot: string) => void
   private activeCount = 0
   private closed = false
 
@@ -138,6 +197,34 @@ export class GroupSessionService {
       void this.reconcileAllWatchers().catch(() => {})
     }, 3_000)
     this.pollTimer.unref()
+  }
+
+  setConfigSyncNotifier(notifier: (canonicalRoot: string) => void): void {
+    this.configSyncNotifier = notifier
+  }
+
+  private triggerAsyncConfigSync(canonicalRoot: string): void {
+    if (this.closed || !this.configSyncNotifier) return
+    queueMicrotask(() => {
+      if (this.closed) return
+      try {
+        this.configSyncNotifier?.(canonicalRoot)
+      } catch {
+        // Background git sync notification must never block or fail local UI operations.
+      }
+    })
+  }
+
+  private enqueueConfigMutation(state: WorkspaceGroupState, mutation: PendingGroupConfigMutation): void {
+    const targetId = mutation.action === 'delete' ? mutation.groupId : mutation.config.groupId
+    state.pendingConfigMutations = state.pendingConfigMutations.filter((item) => {
+      const id = item.action === 'delete' ? item.groupId : item.config.groupId
+      return id !== targetId
+    })
+    state.pendingConfigMutations.push(mutation)
+    if (state.pendingConfigMutations.length > 512) {
+      state.pendingConfigMutations.splice(0, state.pendingConfigMutations.length - 512)
+    }
   }
 
   get hasActiveWork(): boolean {
@@ -168,10 +255,12 @@ export class GroupSessionService {
       pending = (async () => {
         const filePath = this.workspaceFile(canonicalRoot)
         let groups: GroupSessionRecord[] = []
+        let pendingConfigMutations: PendingGroupConfigMutation[] = []
         let recovered = false
         try {
           const raw = await readJsonBounded(filePath, GROUP_SESSION_LIMITS.maxStorageBytes)
           const parsed = workspaceGroupDocumentSchema.parse(raw)
+          pendingConfigMutations = parsed.pendingConfigMutations ? structuredClone(parsed.pendingConfigMutations) : []
           const timestamp = this.isoNow()
           groups = parsed.groups.map((group) => ({
             ...group,
@@ -209,6 +298,7 @@ export class GroupSessionService {
           canonicalRoot,
           filePath,
           groups,
+          pendingConfigMutations,
           writing: Promise.resolve(),
           mutating: Promise.resolve(),
         }
@@ -236,7 +326,15 @@ export class GroupSessionService {
 
   private async persistState(state: WorkspaceGroupState): Promise<void> {
     const snapshot = structuredClone(state.groups)
-    const encoded = `${JSON.stringify({ schemaVersion: 1, groups: snapshot }, null, 2)}\n`
+    const pendingSnapshot = state.pendingConfigMutations.length
+      ? structuredClone(state.pendingConfigMutations)
+      : undefined
+    const buildDocument = (groupsPayload: GroupSessionRecord[]) => ({
+      schemaVersion: 1 as const,
+      groups: groupsPayload,
+      ...(pendingSnapshot ? { pendingConfigMutations: pendingSnapshot } : {}),
+    })
+    const encoded = `${JSON.stringify(buildDocument(snapshot), null, 2)}\n`
     if (Buffer.byteLength(encoded, 'utf8') > GROUP_SESSION_LIMITS.maxStorageBytes) {
       // Prune oldest messages from largest groups if needed to stay within bounded storage.
       for (const group of snapshot) {
@@ -244,7 +342,7 @@ export class GroupSessionService {
           group.messages = group.messages.slice(-Math.max(50, Math.floor(group.messages.length * 0.7)))
         }
       }
-      const trimmed = `${JSON.stringify({ schemaVersion: 1, groups: snapshot }, null, 2)}\n`
+      const trimmed = `${JSON.stringify(buildDocument(snapshot), null, 2)}\n`
       if (Buffer.byteLength(trimmed, 'utf8') > GROUP_SESSION_LIMITS.maxStorageBytes) {
         throw new CollaborationError('BUSY', 'Group session storage limit reached for this workspace.')
       }
@@ -387,8 +485,15 @@ export class GroupSessionService {
         messages: [],
       })
       state.groups.push(created)
+      this.enqueueConfigMutation(state, {
+        mutationId: randomUUID(),
+        queuedAt: now,
+        action: 'set',
+        config: toSyncedGroupConfig(created),
+      })
       await this.persistState(state)
       this.notifyChanged(canonical)
+      this.triggerAsyncConfigSync(canonical)
       return structuredClone(created)
     })
   }
@@ -399,10 +504,18 @@ export class GroupSessionService {
     return this.runWorkspaceMutation(canonical, async (state) => {
       const group = state.groups.find((item) => item.id === request.groupId)
       if (!group) throw new CollaborationError('NOT_FOUND', 'Group session was not found.')
+      const now = this.isoNow()
       group.title = request.title.trim()
-      group.updatedAt = this.isoNow()
+      group.updatedAt = now
+      this.enqueueConfigMutation(state, {
+        mutationId: randomUUID(),
+        queuedAt: now,
+        action: 'set',
+        config: toSyncedGroupConfig(group),
+      })
       await this.persistState(state)
       this.notifyChanged(canonical)
+      this.triggerAsyncConfigSync(canonical)
       return structuredClone(group)
     })
   }
@@ -421,11 +534,19 @@ export class GroupSessionService {
         group.participants,
         onboardingBaselineSeq,
       )
+      const now = this.isoNow()
       group.participants = participants
-      group.updatedAt = this.isoNow()
+      group.updatedAt = now
+      this.enqueueConfigMutation(state, {
+        mutationId: randomUUID(),
+        queuedAt: now,
+        action: 'set',
+        config: toSyncedGroupConfig(group),
+      })
       await this.persistState(state)
       this.notifyChanged(canonical)
       this.cleanupUnusedWatchers(canonical)
+      this.triggerAsyncConfigSync(canonical)
       return structuredClone(group)
     })
   }
@@ -437,9 +558,138 @@ export class GroupSessionService {
       const index = state.groups.findIndex((item) => item.id === validId)
       if (index < 0) return
       state.groups.splice(index, 1)
+      this.enqueueConfigMutation(state, {
+        mutationId: randomUUID(),
+        queuedAt: this.isoNow(),
+        action: 'delete',
+        groupId: validId,
+      })
       await this.persistState(state)
       this.notifyChanged(canonical)
       this.cleanupUnusedWatchers(canonical)
+      this.triggerAsyncConfigSync(canonical)
+    })
+  }
+
+  async collectConfigMutationsForSync(
+    root: string,
+    knownGroupIds: ReadonlySet<GroupSessionId>,
+  ): Promise<PendingGroupConfigMutation[]> {
+    const canonical = await this.canonicalRoot(root)
+    return this.runWorkspaceMutation(canonical, async (state) => {
+      const queuedIds = new Set(
+        state.pendingConfigMutations.map((item) => item.action === 'delete' ? item.groupId : item.config.groupId),
+      )
+      let seeded = false
+      const now = this.isoNow()
+      for (const group of state.groups) {
+        if (!knownGroupIds.has(group.id) && !queuedIds.has(group.id)) {
+          state.pendingConfigMutations.push({
+            mutationId: randomUUID(),
+            queuedAt: now,
+            action: 'set',
+            config: toSyncedGroupConfig(group),
+          })
+          queuedIds.add(group.id)
+          seeded = true
+        }
+      }
+      if (seeded) {
+        await this.persistState(state)
+      }
+      return structuredClone(state.pendingConfigMutations)
+    })
+  }
+
+  async acknowledgeConfigMutations(root: string, mutationIds: readonly string[]): Promise<void> {
+    if (mutationIds.length === 0) return
+    const acknowledged = new Set(mutationIds)
+    const canonical = await this.canonicalRoot(root)
+    await this.runWorkspaceMutation(canonical, async (state) => {
+      const before = state.pendingConfigMutations.length
+      state.pendingConfigMutations = state.pendingConfigMutations.filter((item) => !acknowledged.has(item.mutationId))
+      if (state.pendingConfigMutations.length !== before) {
+        await this.persistState(state)
+      }
+    })
+  }
+
+  async applySyncedConfigs(root: string, resolved: ResolvedGroupSessionConfigs): Promise<boolean> {
+    const canonical = await this.canonicalRoot(root)
+    return this.runWorkspaceMutation(canonical, async (state) => {
+      const pendingGroupIds = new Set(
+        state.pendingConfigMutations.map((item) => item.action === 'delete' ? item.groupId : item.config.groupId),
+      )
+      let changed = false
+      let needsWatcherCleanup = false
+
+      for (const deletedId of resolved.deleted) {
+        if (pendingGroupIds.has(deletedId)) continue
+        const idx = state.groups.findIndex((item) => item.id === deletedId)
+        if (idx >= 0) {
+          state.groups.splice(idx, 1)
+          changed = true
+          needsWatcherCleanup = true
+        }
+      }
+
+      const activeConfigs = Object.values(resolved.active).sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt))
+      for (const synced of activeConfigs) {
+        if (pendingGroupIds.has(synced.groupId)) continue
+        const existing = state.groups.find((item) => item.id === synced.groupId)
+        if (!existing) {
+          if (state.groups.length >= GROUP_SESSION_LIMITS.maxGroupsPerWorkspace) continue
+          state.groups.push(groupSessionRecordSchema.parse({
+            id: synced.groupId,
+            taskId: synced.taskId,
+            title: synced.title,
+            createdAt: synced.createdAt,
+            updatedAt: synced.updatedAt,
+            nextSeq: 1,
+            participants: synced.participants.map((member) => ({
+              handle: member.handle,
+              taskId: member.taskId,
+              target: structuredClone(member.target),
+              labelSnapshot: member.labelSnapshot,
+              lastDeliveredSeq: 0,
+            })),
+            messages: [],
+          }))
+          changed = true
+          continue
+        }
+
+        if (!sameGroupConfig(existing, synced)) {
+          const priorByTarget = new Map(existing.participants.map((p) => [groupParticipantKey(p.target), p]))
+          const onboardingBaselineSeq = Math.max(0, existing.nextSeq - 1 - 5)
+          existing.taskId = synced.taskId
+          existing.title = synced.title
+          if (Date.parse(synced.updatedAt) > Date.parse(existing.updatedAt)) {
+            existing.updatedAt = synced.updatedAt
+          }
+          existing.participants = synced.participants.map((member) => {
+            const prior = priorByTarget.get(groupParticipantKey(member.target))
+            return {
+              handle: member.handle,
+              taskId: member.taskId,
+              target: structuredClone(member.target),
+              labelSnapshot: member.labelSnapshot,
+              lastDeliveredSeq: prior ? prior.lastDeliveredSeq : onboardingBaselineSeq,
+            }
+          })
+          changed = true
+          needsWatcherCleanup = true
+        }
+      }
+
+      if (changed) {
+        await this.persistState(state)
+        this.notifyChanged(canonical)
+        if (needsWatcherCleanup) {
+          this.cleanupUnusedWatchers(canonical)
+        }
+      }
+      return changed
     })
   }
 

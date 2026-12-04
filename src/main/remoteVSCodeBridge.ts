@@ -121,8 +121,10 @@ export function registerRemoteVSCodeBridge(requireWindow: (event: IpcMainInvokeE
     }, nativeTools)
   const gitSync = new WorkspaceSyncService({
     directory: app.getPath('userData'), keys, tunnels, host, devices,
+    groupSessions,
     identity: clientIdentity, onChange: onStatusChanged, onBindingsChanged,
   })
+  groupSessions.setConfigSyncNotifier((root) => gitSync.notifyGroupSessionChanged(root))
   registerGitSyncBridge(requireWindow, currentRoot, gitSync)
   const recovery = gitSync.restore().then(() => tunnels.startRecovery(async () => {
     const pairs = (await host.list()).filter((pair) => Date.parse(pair.expiresAt) > Date.now())

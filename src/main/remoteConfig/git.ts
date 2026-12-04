@@ -50,6 +50,7 @@ export class GitSyncError extends Error {
 const REF_PREFIX = 'refs/taskcontinuum/checkout-v2'
 const DESCRIPTOR = '.taskcontinuum/workspace.json'
 const RECORDS = '.taskcontinuum/records/v1/'
+const GROUP_SESSIONS = '.taskcontinuum/group-sessions/v1/'
 const MAX_FILE_BYTES = 256 * 1024
 const MAX_PUBLICATIONS = 10000
 const PUSH_ATTEMPTS = 3
@@ -57,6 +58,7 @@ const OID = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/
 const UUID = '[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}'
 const OPERATION = '[a-f0-9]{64}\\.json'
 const RECORD_PATH = new RegExp(`^\\.taskcontinuum/records/v1/(?:(?:devices|aliases)/${UUID}|invitations/${UUID}/${UUID}|bindings/T-[0-9]{4,}|settings/(?:workspace|${UUID})/(?:autoLink|tunnelEnabled|connectTimeoutMs))/${OPERATION}$`)
+const GROUP_SESSION_RECORD_PATH = new RegExp(`^\\.taskcontinuum/group-sessions/v1/${UUID}/${OPERATION}$`)
 const queues = new Map<string, Promise<unknown>>()
 
 interface GitResult {
@@ -113,7 +115,7 @@ function parsePorcelainEntries(raw: string): Array<{ xy: string; paths: string[]
 }
 
 function managedPath(path: string): boolean {
-  return path === DESCRIPTOR || RECORD_PATH.test(path)
+  return path === DESCRIPTOR || RECORD_PATH.test(path) || GROUP_SESSION_RECORD_PATH.test(path)
 }
 
 function validateContent(path: string, content: string): void {
@@ -602,7 +604,7 @@ export class GitReplica {
       const info = await lstat(directory)
       if (!info.isDirectory() || info.isSymbolicLink() || await realpath(directory) !== directory) integrity('The workspace or its Git metadata must not be redirected through a symbolic link.')
     }
-    for (const path of ['.taskcontinuum', '.taskcontinuum/records', '.taskcontinuum/records/v1']) {
+    for (const path of ['.taskcontinuum', '.taskcontinuum/records', '.taskcontinuum/records/v1', '.taskcontinuum/group-sessions', '.taskcontinuum/group-sessions/v1']) {
       const directory = join(this.root, ...path.split('/'))
       if (await exists(directory)) {
         const info = await lstat(directory)
@@ -699,7 +701,7 @@ export class GitReplica {
 
   private async history(revision: string, managedOnly: boolean, signal?: AbortSignal): Promise<void> {
     const args = ['log', '--format=', '--name-status', '-z', '--root', '--no-renames', '--no-ext-diff', '--no-textconv', '--diff-merges=separate', revision, '--']
-    if (managedOnly) args.push(this.repositoryPath(DESCRIPTOR), this.repositoryPath(RECORDS))
+    if (managedOnly) args.push(this.repositoryPath(DESCRIPTOR), this.repositoryPath(RECORDS), this.repositoryPath(GROUP_SESSIONS))
     const tokens = (await this.git(this.repositoryRoot, args, { signal })).stdout.toString('utf8').split('\0').filter(Boolean)
     for (let index = 0; index < tokens.length; index += 2) {
       if (tokens[index].trim() !== 'A' || !managedPath(this.workspacePath(tokens[index + 1] ?? '') ?? '')) integrity('An immutable configuration record was changed or removed in Git history. Synchronization is blocked.')
@@ -722,7 +724,8 @@ export class GitReplica {
       const [, mode, kind, oid, size, repositoryPath] = match
       const path = this.workspacePath(repositoryPath)
       if (path === undefined) integrity('The configuration tree contains a path outside the selected workspace.')
-      const relevant = path === DESCRIPTOR || path.startsWith(RECORDS) || ['.taskcontinuum', '.taskcontinuum/records', '.taskcontinuum/records/v1'].includes(path)
+      const relevant = path === DESCRIPTOR || path.startsWith(RECORDS) || path.startsWith(GROUP_SESSIONS)
+        || ['.taskcontinuum', '.taskcontinuum/records', '.taskcontinuum/records/v1', '.taskcontinuum/group-sessions', '.taskcontinuum/group-sessions/v1'].includes(path)
       if (!relevant) continue
       if (!managedPath(path) || mode !== '100644' || kind !== 'blob' || !OID.test(oid) || Number(size) > MAX_FILE_BYTES) integrity('The upstream contains an invalid, linked, executable, or oversized public configuration file.')
       entries.push({ path, oid, size: Number(size) })
