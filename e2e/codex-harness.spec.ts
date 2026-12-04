@@ -291,11 +291,11 @@ test('runs standalone Codex harness in Electron without VS Code: discovers threa
     await sidebar.getByRole('tab', { name: 'Link', exact: true }).click()
     await expect(sidebar.getByRole('region', { name: 'Host session Existing Codex Desktop Thread' })).toBeVisible()
 
-    // 2. Switch to Create tab -> This computer -> select Codex Harness (app-server) [Codex] and create a brand-new Codex session!
+    // 2. Switch to Create tab -> This computer -> select Codex Harness (app-server) · Codex and create a brand-new Codex session!
     await sidebar.getByRole('tab', { name: 'Create', exact: true }).click()
     await sidebar.getByLabel('Execution location').selectOption('local')
     const hostPicker = sidebar.getByLabel('Exact Agent Host')
-    await expect(hostPicker).toContainText('Codex Harness (app-server) [Codex]')
+    await expect(hostPicker).toContainText('Codex Harness (app-server) · Codex')
     await hostPicker.selectOption('codex-app-server')
     await sidebar.getByRole('button', { name: 'Create and assign to T-0001' }).click()
 

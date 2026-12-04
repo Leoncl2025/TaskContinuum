@@ -1856,7 +1856,7 @@ export const AgentHostPanel = memo(function AgentHostPanel({ task, workspace, ta
       {configErrors.map((message) => <p key={message} className="copilot-error message-notice" role="alert">{message}</p>)}
       <div className="composer">
         <ChatImages images={images} onRemove={imageInput.remove} disabled={busy} />
-        <textarea ref={composer} id={active ? 'chat-composer' : undefined} aria-label="Message Agent Host" placeholder={shouldQueue ? 'Queue message for next turn…' : activeProvider === 'codex' ? 'Message Codex' : 'Message original Agent'} rows={3} maxLength={MAX_CHAT_TEXT_LENGTH} value={draft} onChange={(event) => setDraft(event.target.value)} onPaste={imageInput.paste} onKeyDown={(event) => {
+        <textarea ref={composer} id={active ? 'chat-composer' : undefined} aria-label="Message Agent Host" placeholder={shouldQueue && bridge?.queue && queueSupported ? 'Queue message for next turn…' : `Message ${providerName}`} rows={3} maxLength={MAX_CHAT_TEXT_LENGTH} value={draft} onChange={(event) => setDraft(event.target.value)} onPaste={imageInput.paste} onKeyDown={(event) => {
           if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
             event.preventDefault()
             if (activeTurn && !canQueue && canSteer) void steerActiveTurn()

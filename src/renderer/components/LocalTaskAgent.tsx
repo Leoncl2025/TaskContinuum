@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import type { AgentHostCreationHost } from '../../shared/agentHostCreation'
-import { agentHostProtocolDescription } from '../../shared/agentHost'
+import { agentHostProtocolDescription, formatAgentHostProviders } from '../../shared/agentHost'
 import { MAX_CHAT_TEXT_LENGTH } from '../../shared/chatAttachments'
 import type { LocalAgentHostCreation, LocalAgentHostCreateRequest } from '../../shared/localAgentHostCreation'
 import type { WorkspaceSnapshot } from '../../shared/workspace'
@@ -169,7 +169,7 @@ export function LocalTaskAgent({ workspace, workspaces, onCreated, onReviewDraft
     {!loading && (!operationId || creation?.state === 'failed') && <>
       <label className="form-field">Local Agent Host<select aria-label="Local Agent Host" value={hostId} disabled={busy} onChange={(event) => setHostId(event.target.value)}>
         <option value="">Select a local Host</option>
-        {hosts.filter((host) => host.available).map((host) => <option key={host.hostId} value={host.hostId}>{host.name}</option>)}
+        {hosts.filter((host) => host.available).map((host) => <option key={host.hostId} value={host.hostId}>{host.name} · {formatAgentHostProviders(host)}</option>)}
       </select></label>
       <button type="button" className="primary-button" disabled={!bridge || !hostId || busy} onClick={() => {
         if (!bridge) return

@@ -1,6 +1,6 @@
 import { useEffect, useId, useRef, useState } from 'react'
 import type { DragEvent, KeyboardEvent } from 'react'
-import { agentHostKey, agentProviderLabel, inferAgentHostProvider, MAX_SESSION_TITLE_LENGTH } from '../../shared/agentHost'
+import { agentHostKey, agentProviderIcon, agentProviderLabel, inferAgentHostProvider, MAX_SESSION_TITLE_LENGTH } from '../../shared/agentHost'
 import type { AgentHostHistoryTransfer, AgentHostSession } from '../../shared/agentHost'
 import { sessionBindingTitle } from '../chat/sessionBindings'
 import type { SessionBinding } from '../chat/sessionBindings'
@@ -341,6 +341,9 @@ export function LinkedSessionTree({ taskId, entries, manualLayout, activeKey, po
     const cached = cachedTitles?.[hostKey]
     const label = cached || discovered?.title || sessionBindingTitle(binding)
     const sessionProvider = inferAgentHostProvider(binding.agentHost.sessionId, discovered?.provider)
+    const harnessLabel = agentProviderLabel(sessionProvider, binding.agentHost.sessionId)
+    const harnessIcon = agentProviderIcon(sessionProvider, binding.agentHost.sessionId)
+    const ownerText = machineLabel(binding.owner, aliases)
     const progress = historyTransfers?.[hostKey]
     const transfer = progress && transferProgress(progress)
     const open = expansion.keys.has(key)
@@ -350,6 +353,16 @@ export function LinkedSessionTree({ taskId, entries, manualLayout, activeKey, po
     const dropHint = position === 'group' ? 'Create group' : position === 'into' ? 'Add to group' : undefined
     const isPoppedOut = Boolean(popoutKeys?.has(key))
     const canDragRow = !renaming && (canArrange || Boolean(onSplit))
+    const metadataRow = (
+      <span className="session-machine" title={`${harnessLabel} · ${binding.owner.machineName}`}>
+        <span className="session-harness">
+          <Icon name={harnessIcon} />
+          <span>{harnessLabel}</span>
+        </span>
+        <span className="session-meta-sep" aria-hidden="true">·</span>
+        <span className="session-machine-name" title={binding.owner.machineName}>{ownerText}</span>
+      </span>
+    )
     return <li key={key} role="treeitem" className="session-tree-item" data-session-key={key} data-drop={position}
       aria-label={label} aria-description={binding.id} aria-selected={key === activeKey} aria-expanded={open} aria-level={parent ? 2 : 1}
       aria-keyshortcuts={onRenameSession ? 'F2' : undefined}
@@ -381,19 +394,14 @@ export function LinkedSessionTree({ taskId, entries, manualLayout, activeKey, po
               if (restoreFocus) requestAnimationFrame(() => focus(key))
             }}
           />
-          <span className="session-machine" title={binding.owner.machineName}>
-            <span title={binding.owner.machineName}>{machineLabel(binding.owner, aliases)}</span>
-          </span>
+          {metadataRow}
         </div> : <button type="button" tabIndex={-1} className="session-row" draggable={canDragRow || undefined} aria-label={`Open ${label}`} title={label}
           onClick={() => { if (suppressClick.current) return; focus(key); onSelect?.(binding) }}>
           <strong title={cached && !discovered ? 'Last known title saved on this device' : undefined}>{label}</strong>
           {dropHint ? <span className="session-drop-hint"><Icon name="add" />{dropHint}</span>
             : transfer ? <span className="session-transfer-status" title={transfer.description}>
               <Icon name="loading" className="codicon-modifier-spin" /><span>{transfer.label}</span><strong>{transfer.percent}%</strong>
-            </span> : <span className="session-machine" title={binding.owner.machineName}>
-              {sessionProvider === 'codex' && <span className="session-provider-badge">Codex</span>}
-              <span title={binding.owner.machineName}>{machineLabel(binding.owner, aliases)}</span>
-            </span>}
+            </span> : metadataRow}
         </button>}
       </div>
       {open && <div id={detailsId} className="session-details" role="group" aria-label={`Details for ${label}`}>

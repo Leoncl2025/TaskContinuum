@@ -28,8 +28,14 @@ export function agentProviderLabel(provider?: string, sessionId?: string): strin
   return inferAgentHostProvider(sessionId, provider) === 'codex' ? 'Codex' : 'Copilot'
 }
 
-export function agentProviderIcon(provider?: string, sessionId?: string): 'terminal' | 'copilot' {
-  return inferAgentHostProvider(sessionId, provider) === 'codex' ? 'terminal' : 'copilot'
+export function agentProviderIcon(provider?: string, sessionId?: string): 'codex' | 'copilot' {
+  return inferAgentHostProvider(sessionId, provider) === 'codex' ? 'codex' : 'copilot'
+}
+
+export function formatAgentHostProviders(host: { provider?: string; providers?: readonly string[] }): string {
+  const rawList = host.providers?.length ? host.providers : [host.provider ?? 'copilotcli']
+  const labels = [...new Set(rawList.map((prov) => agentProviderLabel(prov)))]
+  return labels.join(' / ')
 }
 
 export interface AgentHostTarget {

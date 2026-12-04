@@ -1,6 +1,6 @@
 import { useEffect, useEffectEvent, useRef, useState } from 'react'
 import type { AgentHostCreation, AgentHostCreateRequest, AgentHostCreationLocation, AgentHostWorker } from '../../shared/agentHostCreation'
-import { agentProviderLabel } from '../../shared/agentHost'
+import { agentProviderLabel, formatAgentHostProviders } from '../../shared/agentHost'
 import type { AgentHostSession, SupportedAgentHostProvider } from '../../shared/agentHost'
 import { Icon } from './Primitives'
 import { machineLabel, useMachineAliases } from '../machineAliases'
@@ -278,7 +278,7 @@ function CreationControls({ taskId, taskReady, disabled = false, onCreated }: Cr
         setHostId(nextHostId)
         const nextHost = worker?.hosts.find((item) => item.hostId === nextHostId)
         setProviderChoice(nextHost?.provider ?? '')
-      }}><option value="">Choose a Host</option>{worker?.hosts.map((item) => <option key={item.hostId} value={item.hostId}>{item.name}{item.provider === 'codex' ? ' [Codex]' : ''} — {item.available ? 'available' : 'unavailable'} ({item.hostId})</option>)}</select></label>
+      }}><option value="">Choose a Host</option>{worker?.hosts.map((item) => <option key={item.hostId} value={item.hostId}>{item.name} · {formatAgentHostProviders(item)} — {item.available ? 'available' : 'unavailable'} ({item.hostId})</option>)}</select></label>
       {host && host.providers && host.providers.length > 1 && (
         <label className="form-field">Harness<select aria-label="Agent harness" value={providerChoice || host.provider || host.providers[0]} disabled={busy || disabled} onChange={(event) => setProviderChoice(event.target.value as SupportedAgentHostProvider)}>{host.providers.map((prov) => <option key={prov} value={prov}>{agentProviderLabel(prov)}</option>)}</select></label>
       )}

@@ -607,7 +607,6 @@ export function attachAgentHostGateway(server: Server, options: AgentHostGateway
                 )) {
                   throw new Error('Interactive action submission requires a request ID and a supported interactive action.')
                 }
-                }
                 if (params.channel === target.sessionId && params.action.type === 'session/titleChanged') {
                   const action = z.object({ type: z.literal('session/titleChanged'), title: z.string().trim().min(1).max(200) }).strict().parse(params.action)
                   step = 'native'
