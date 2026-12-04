@@ -313,7 +313,7 @@ void app.whenReady().then(async () => {
   const workspaces = registerWorkspaceBridge(requireMainWindow, async (root, target) => {
     if (!remoteVSCode) throw new Error('Agent Host access is not ready.')
     return remoteVSCode.agentHosts.verifyLink(root, target)
-  }, async (root) => { await remoteVSCode?.gitSync.open(root) }, (root) => {
+  }, async (root) => { await remoteVSCode?.gitSync.openSafely(root) }, (root) => {
     sessionWindows?.syncWorkspace(root)
   }, requireTrustedWindow, () => {
     sessionWindows?.broadcast('remote-vscode:git-bindings-changed')
@@ -322,7 +322,7 @@ void app.whenReady().then(async () => {
     devUrl,
     storageFile: join(app.getPath('userData'), 'session-windows.json'),
     getWorkspaceState: workspaces.getState,
-    prepareWorkspace: async (root) => { await remoteVSCode?.gitSync.open(root) },
+    prepareWorkspace: async (root) => { await remoteVSCode?.gitSync.openSafely(root) },
     authorizeSession: async (root, target) => {
       if (!remoteVSCode) throw new Error('Agent Host access is not ready.')
       await remoteVSCode.agentHosts.authorize(root, target)

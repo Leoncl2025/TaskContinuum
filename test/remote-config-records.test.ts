@@ -486,4 +486,36 @@ describe('canonical signed immutable remote records', () => {
     await writeFile(join(root, recordPath(record)), 'x'.repeat(33000))
     await expect(readRecords(root)).rejects.toThrow('byte limit')
   })
+
+  it('accepts v2.1 binding records with codex:/ session identities and reports accurate paths for invalid v2.1 fields', async () => {
+    const codexTarget: SessionLink = {
+      provider: 'agent-host',
+      owner: { clientId: b.actor.deviceId, machineName: 'Studio-Codex' },
+      sessionId: 'codex:/01a23bf1-907c-7962-bd83-64ecb6074594',
+      chatId: 'ahp-chat:/codex/01a23bf1-907c-7962-bd83-64ecb6074594',
+    }
+    const mixedTargets: SessionLink[] = [
+      target('copilot-one'),
+      { ...target('ahp-one'), sessionId: 'ahp-session:/bc4a6f8c-5186-4078-97b8-0fd632ad44b9' },
+      codexTarget,
+    ]
+    const record = await make({
+      kind: 'binding',
+      payload: { schemaVersion: '2.1', action: 'set', taskId: 'T-0072', targets: mixedTargets },
+    })
+    expect(parseRecord(record)).toEqual(record)
+    expect(await verifyRecord(record, trust)).toEqual(record)
+    const resolved = await resolveRecords([record], trust)
+    expect(resolved.blocked).toBe(false)
+    expect(resolved.bindings['T-0072']).toEqual(mixedTargets)
+
+    // Invalid v2.1 field reports field path rather than falsely claiming pre-v2.1 schema migration failure
+    expect(() => parseRecord({
+      ...record,
+      payload: {
+        ...record.payload,
+        targets: [{ ...codexTarget, sessionId: 'http://not-an-agent-host' }],
+      },
+    })).toThrow(/record \(binding\) has an invalid or unsupported schema at payload\.targets\.0\.sessionId/)
+  })
 })

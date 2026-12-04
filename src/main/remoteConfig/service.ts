@@ -352,6 +352,29 @@ export class WorkspaceSyncService {
     if (runtime) await this.checkUpstream(runtime, true)
   }
 
+  private async registerBlockedWorkspaceBackend(root: string, error: unknown): Promise<void> {
+    const message = error instanceof Error ? error.message : 'The enrolled workspace configuration is unavailable. Legacy authorization is disabled.'
+    const fail = async (): Promise<never> => { throw new Error(message, { cause: error }) }
+    try {
+      const canonical = await canonicalPolicyRoot(root)
+      this.blockedBackends.get(canonical)?.()
+      this.blockedBackends.set(canonical, await registerRepositorySessionLinksBackend(canonical, { read: fail, update: fail }))
+    } catch (registrationError) {
+      if ((registrationError as NodeJS.ErrnoException).code !== 'ENOENT') {
+        console.error(`Cannot register the unavailable workspace (${root}):`, registrationError instanceof Error ? registrationError.message : 'Invalid workspace')
+      }
+    }
+  }
+
+  async openSafely(root: string): Promise<void> {
+    try {
+      await this.open(root)
+    } catch (error) {
+      await this.registerBlockedWorkspaceBackend(root, error)
+      console.error(`Workspace synchronization could not open (${root}):`, error instanceof Error ? error.message : 'Invalid remote configuration')
+    }
+  }
+
   async restore(): Promise<void> {
     this.restoring = true
     try {

@@ -7,7 +7,7 @@ export { agentHostModelSelectionSchema } from '../shared/agentHostModelConfig'
 export const agentHostModelInfoSchema = z.object({ id: agentHostModelSelectionSchema.shape.id, name: z.string().min(1).max(512), provider: z.string().min(1).max(100), policyState: z.string().optional(), configSchema: agentHostModelConfigSchema.optional() })
 
 export const agentHostIdSchema = z.string().regex(/^[a-zA-Z0-9_-]{8,128}$/)
-export const agentHostSessionIdSchema = z.string().max(512).regex(/^(ahp-session|copilotcli):\/[^\s?#]+$/)
+export const agentHostSessionIdSchema = z.string().max(512).regex(/^(ahp-session|copilotcli|codex):\/[^\s?#]+$/)
 export const agentHostChatIdSchema = z.string().max(512).regex(/^ahp-chat:\/[^\s?#]+$/)
 export const agentHostTerminalIdSchema = z.string().max(1024).regex(/^(ahp-terminal|agenthost-terminal):\/[^\s?#]+$/)
 export const agentHostIdentitySchema = z.object({ sessionId: agentHostSessionIdSchema, chatId: agentHostChatIdSchema }).strict()

@@ -185,7 +185,21 @@ export function parseRecord(input: unknown): RemoteRecord {
   if (Buffer.byteLength(encoded) > remoteConfigLimits.recordBytes) throw new RemoteConfigError('resource-limit', 'A remote configuration record exceeds the 32 KiB limit.')
   let record: RemoteRecord
   try { record = remoteRecordSchema.parse(input) as RemoteRecord }
-  catch { throw new RemoteConfigError('invalid-record', 'A remote configuration record has an invalid or unknown schema. Task session bindings require v2.1; previous bindings are unsupported and are not migrated. Use a fresh workspace binding configuration to link existing native sessions again.') }
+  catch (parseError) {
+    const isLegacyBinding = input !== null && typeof input === 'object' && 'kind' in input && input.kind === 'binding'
+      && 'payload' in input && input.payload !== null && typeof input.payload === 'object'
+      && (!('schemaVersion' in input.payload) || input.payload.schemaVersion !== '2.1')
+    if (isLegacyBinding) {
+      throw new RemoteConfigError('invalid-record', 'A remote configuration record has an invalid or unknown schema. Task session bindings require v2.1; previous bindings are unsupported and are not migrated. Use a fresh workspace binding configuration to link existing native sessions again.')
+    }
+    const kindHint = input !== null && typeof input === 'object' && 'kind' in input && typeof input.kind === 'string' && /^[a-z]{1,24}$/.test(input.kind)
+      ? ` (${input.kind})`
+      : ''
+    const pathHint = parseError instanceof z.ZodError && parseError.issues[0]?.path.length
+      ? ` at ${parseError.issues[0].path.map(String).join('.')}`
+      : ''
+    throw new RemoteConfigError('invalid-record', `A remote configuration record${kindHint} has an invalid or unsupported schema${pathHint}.`)
+  }
   if (canonicalJson(record) !== encoded) throw new RemoteConfigError('noncanonical-record', 'A signed record cannot contain values that require schema normalization.', entityKey(record), record.operationId)
   if (hash({ ...bodyOf(record), signature: record.signature }) !== record.operationId) throw new RemoteConfigError('hash-mismatch', 'An immutable record hash does not match its content.', entityKey(record), record.operationId)
   return record
