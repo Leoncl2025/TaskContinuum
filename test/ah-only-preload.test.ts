@@ -221,6 +221,24 @@ describe('native-only preload boundary', () => {
     ])
   })
 
+  it('exposes scoped tool confirmation, user input elicitation, and active-turn steering IPC channels', async () => {
+    const bridge = window.agentHost
+    if (!bridge) throw new Error('Agent Host preload API missing.')
+    const target = agentHostTargetFixture('codex-interactive')
+    const turnId = crypto.randomUUID()
+    const steerId = crypto.randomUUID()
+    await bridge.steer?.(target, steerId, 'Focus on parser.ts', undefined)
+    await bridge.steer?.(target, steerId, 'Bound to turn', undefined, turnId)
+    await bridge.confirmToolCall?.(target, { turnId, toolCallId: 'cmd-1', approved: true, selectedOptionId: 'accept' })
+    await bridge.respondToInput?.(target, { requestId: 'ask-1', response: 'accept', answers: { env: { state: 'submitted', value: { kind: 'text', value: 'staging' } } } })
+    expect(ipc.invoke.mock.calls).toEqual([
+      ['agent-host:steer', target, steerId, 'Focus on parser.ts', undefined],
+      ['agent-host:steer', target, steerId, 'Bound to turn', undefined, turnId],
+      ['agent-host:confirm-tool', target, { turnId, toolCallId: 'cmd-1', approved: true, selectedOptionId: 'accept' }],
+      ['agent-host:respond-input', target, { requestId: 'ask-1', response: 'accept', answers: { env: { state: 'submitted', value: { kind: 'text', value: 'staging' } } } }],
+    ])
+  })
+
   it('exposes explicit task creation and agent instructions without opening or sending to Agent Host', async () => {
     const bridge = window.workspace
     if (!bridge) throw new Error('Workspace preload API missing.')

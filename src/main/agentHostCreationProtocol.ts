@@ -1,5 +1,5 @@
 import { z } from 'zod'
-import { agentHostIdSchema, agentHostSessionSchema, agentHostTargetSchema } from './agentHostProtocol'
+import { agentHostIdSchema, agentHostSessionSchema, agentHostTargetSchema, supportedAgentHostProviderSchema } from './agentHostProtocol'
 import { agentHostCreationErrorCodes } from '../shared/agentHostCreation'
 
 export const agentHostCreationErrorResponseSchema = z.object({
@@ -14,7 +14,10 @@ const errorSchema = z.string().min(1).max(2000)
 
 export const agentHostCreationHostSchema = z.object({
   hostId: agentHostIdSchema, name: z.string().min(1).max(200),
-  available: z.boolean(), error: errorSchema.optional(),
+  available: z.boolean(),
+  provider: supportedAgentHostProviderSchema.optional(),
+  providers: z.array(supportedAgentHostProviderSchema).max(8).optional(),
+  error: errorSchema.optional(),
 }).strict()
 export const agentHostCreationWorkspaceSchema = z.object({
   id: creationWorkspaceIdSchema, name: z.string().min(1).max(300), canSend: z.boolean(),
@@ -28,7 +31,7 @@ export const agentHostWorkerCatalogSchema = z.object({
 }).strict()
 export const agentHostCreateCommandSchema = z.object({
   operationId: z.uuid(), taskId: creationTaskIdSchema, workspaceId: creationWorkspaceIdSchema,
-  hostId: agentHostIdSchema, expectedRevision: creationRevisionSchema,
+  hostId: agentHostIdSchema, provider: supportedAgentHostProviderSchema.optional(), expectedRevision: creationRevisionSchema,
 }).strict()
 export const agentHostCreateRequestSchema = agentHostCreateCommandSchema.extend({ workerId: z.uuid() }).strict()
 export const agentHostCreationLookupSchema = z.object({
@@ -38,7 +41,7 @@ export const agentHostCreationBindSchema = agentHostCreationLookupSchema.extend(
 export const agentHostCreationResultSchema = agentHostCreateCommandSchema.omit({ expectedRevision: true }).extend({
   state: z.enum(['creating', 'uncertain', 'failed', 'created-unbound', 'ready', 'abandoned']),
   nativeLifecycle: z.enum(['creating', 'ready', 'failed']).optional(),
-  session: agentHostSessionSchema.extend({ provider: z.literal('copilotcli') }).optional(), error: errorSchema.optional(),
+  session: agentHostSessionSchema.extend({ provider: supportedAgentHostProviderSchema }).optional(), error: errorSchema.optional(),
 }).strict().superRefine((result, context) => {
   if ((result.state === 'ready' || result.state === 'created-unbound') && !result.session) context.addIssue({ code: 'custom', message: 'A created session requires its verified identity.' })
 })

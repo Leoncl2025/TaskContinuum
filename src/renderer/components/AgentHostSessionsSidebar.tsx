@@ -1,5 +1,5 @@
 import { Fragment, useEffect, useId, useMemo, useRef, useState } from 'react'
-import { agentHostKey } from '../../shared/agentHost'
+import { agentHostKey, agentProviderIcon, agentProviderLabel, inferAgentHostProvider } from '../../shared/agentHost'
 import type { AgentHostHistoryTransfer, AgentHostSession } from '../../shared/agentHost'
 import { compareSessionNames, DEFAULT_SESSION_SORT_MODE, sessionBindingKey, sessionSortModes } from '../chat/sessionBindings'
 import type { SessionBinding, SessionBindings, SessionSortMode } from '../chat/sessionBindings'
@@ -242,7 +242,7 @@ export function AgentHostSessionsSidebar({ taskId, taskTitle, taskReady = false,
     const needle = query.trim().toLowerCase()
     const decorated = sessions
       .filter((session) => (location === 'all' || !localOwnerId || session.owner.clientId === localOwnerId)
-        && (!needle || `${cachedTitles?.[agentHostKey(session)] ?? session.title} ${session.sessionId} ${machineLabel(session.owner, aliases)} ${session.owner.machineName}`.toLowerCase().includes(needle)))
+        && (!needle || `${cachedTitles?.[agentHostKey(session)] ?? session.title} ${session.sessionId} ${agentProviderLabel(session.provider, session.sessionId)} ${machineLabel(session.owner, aliases)} ${session.owner.machineName}`.toLowerCase().includes(needle)))
       .map((session, index) => {
         const key = agentHostKey(session)
         const label = cachedTitles?.[key] ?? session.title
@@ -365,8 +365,10 @@ export function AgentHostSessionsSidebar({ taskId, taskTitle, taskReady = false,
         {!loading && !catalogueError && !filtered.length && <p className="muted">No available Agent Host sessions.</p>}
         {filtered.map((session) => {
           const label = cachedTitles?.[agentHostKey(session)] ?? session.title
+          const provider = inferAgentHostProvider(session.sessionId, session.provider)
+          const providerText = agentProviderLabel(provider, session.sessionId)
           const assigned = Object.entries(bindings).find(([, members]) => members.some((member) => member.owner.clientId === session.owner.clientId && member.id === session.sessionId))?.[0]
-          return <section key={agentHostKey(session)} className="ahp-catalog-item" aria-label={`Host session ${label}`}><div><strong><Icon name="copilot" />{label}</strong><p className="muted" title={session.owner.machineName}>{machineLabel(session.owner, aliases)} / {session.canSend ? 'Read and send' : 'Read only'}</p><span className="muted ahp-session-id">{session.sessionId}</span>{assigned && <p className="muted">Linked to {assigned}</p>}</div><IconButton icon="link" label={`Link ${label} to ${taskId ?? 'task'}`} disabled={loading || operating || busy || !taskReady || awaitingSyncCount > 0 || !taskId || Boolean(assigned && assigned !== taskId)} onClick={() => { void run(async () => { await onLink(session); setView('current') }) }} /></section>
+          return <section key={agentHostKey(session)} className="ahp-catalog-item" aria-label={`Host session ${label}`}><div><strong><Icon name={agentProviderIcon(provider, session.sessionId)} /><span>{label}</span></strong><p className="muted" title={session.owner.machineName}>{providerText} · {machineLabel(session.owner, aliases)} / {session.canSend ? 'Read and send' : 'Read only'}</p><span className="muted ahp-session-id">{session.sessionId}</span>{assigned && <p className="muted">Linked to {assigned}</p>}</div><IconButton icon="link" label={`Link ${label} to ${taskId ?? 'task'}`} disabled={loading || operating || busy || !taskReady || awaitingSyncCount > 0 || !taskId || Boolean(assigned && assigned !== taskId)} onClick={() => { void run(async () => { await onLink(session); setView('current') }) }} /></section>
         })}
       </>}
       {view === 'create' && <AgentHostCreationControls taskId={taskId} taskReady={taskReady && awaitingSyncCount === 0} disabled={operating || busy} onCreated={created} />}

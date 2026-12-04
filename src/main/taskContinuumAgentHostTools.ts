@@ -79,6 +79,10 @@ export class TaskContinuumAgentHostTools {
     return this.attachView({ root, connection, authorize }).close
   }
 
+  attachWithPublication(root: string, connection: AgentHostConnection, authorize: (root: string) => Promise<void>) {
+    return this.attachView({ root, connection, authorize })
+  }
+
   attachRemote(connection: AgentHostConnection, authorize: () => Promise<void>) {
     return this.attachView({ connection, authorize })
   }

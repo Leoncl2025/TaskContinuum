@@ -2,31 +2,36 @@ import { randomUUID } from 'node:crypto'
 import { mkdir, open, rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import { z } from 'zod'
-import type { AgentHostTarget } from '../shared/agentHost'
+import { CODEX_LOCAL_HOST_ID, isSupportedAgentHostProvider } from '../shared/agentHost'
+import type { AgentHostTarget, SupportedAgentHostProvider } from '../shared/agentHost'
 import type { LocalAgentHostCreateRequest, LocalAgentHostCreation } from '../shared/localAgentHostCreation'
-import { agentHostIdSchema, agentHostKey, agentHostSessionSchema, agentHostTargetSchema } from './agentHostProtocol'
+import { agentHostIdSchema, agentHostKey, agentHostSessionSchema, agentHostTargetSchema, supportedAgentHostProviderSchema } from './agentHostProtocol'
 import { AgentHostCreationError, isExplicitlyDeletedAgentHostSession } from './agentHostRegistry'
 import type { AgentHostCreationInspection, AgentHostRegistry, PreparedAgentHostCreation } from './agentHostRegistry'
 import { canonicalPolicyRoot } from './linkedSessionPolicy'
 import { readJsonBounded, writeJsonAtomic } from './shared/storage'
 
-export const localAgentHostCreateRequestSchema = z.object({ operationId: z.uuid(), hostId: agentHostIdSchema }).strict()
+export const localAgentHostCreateRequestSchema = z.object({
+  operationId: z.uuid(),
+  hostId: agentHostIdSchema,
+  provider: supportedAgentHostProviderSchema.optional(),
+}).strict()
 const resultSchema = localAgentHostCreateRequestSchema.extend({
   state: z.enum(['creating', 'uncertain', 'failed', 'ready']),
   nativeLifecycle: z.enum(['creating', 'ready', 'failed']).optional(),
-  session: agentHostSessionSchema.extend({ provider: z.literal('copilotcli'), canSend: z.literal(true) }).optional(),
+  session: agentHostSessionSchema.extend({ provider: supportedAgentHostProviderSchema, canSend: z.literal(true) }).optional(),
   error: z.string().min(1).max(2000).optional(),
 }).strict()
 const recordSchema = z.object({
   schemaVersion: z.literal(2),
   root: z.string().min(1).max(32768), createdAt: z.iso.datetime(),
   request: localAgentHostCreateRequestSchema, owner: agentHostTargetSchema.shape.owner,
-  nativeSessionId: z.string().regex(/^copilotcli:\/[0-9a-f-]{36}$/),
+  nativeSessionId: z.string().regex(/^(copilotcli|codex|ahp-session):\/[0-9a-f-]{36}$/),
   phase: z.enum(['reserved', 'dispatched']), nativeAcknowledged: z.boolean(),
   version: z.number().int().nonnegative(), result: resultSchema,
 }).strict().superRefine((record, context) => {
   const { request, result } = record
-  if (request.operationId !== result.operationId || request.hostId !== result.hostId
+  if (request.operationId !== result.operationId || request.hostId !== result.hostId || request.provider !== result.provider
     || result.session && (result.session.sessionId !== record.nativeSessionId
       || JSON.stringify(result.session.owner) !== JSON.stringify(record.owner))) {
     context.addIssue({ code: 'custom', message: 'Local creation identity changed.' })
@@ -137,7 +142,10 @@ export class LocalAgentHostCreationService {
       if (records.length >= 1000) throw new Error('The local creation history limit was reached. Existing records were not discarded.')
       if (this.running.size >= 16) throw new Error('Too many local creation operations are active.')
       if (records.some((record) => record.root === canonical && record.result.state !== 'failed')) throw new Error('This workspace already has a local creation operation. Resume that operation instead of creating another session.')
-      const record: CreationRecord = { schemaVersion: 2, root: canonical, createdAt: new Date().toISOString(), request, owner, nativeSessionId: `copilotcli:/${randomUUID()}`,
+      const provider: SupportedAgentHostProvider = request.provider && isSupportedAgentHostProvider(request.provider)
+        ? request.provider
+        : request.hostId === CODEX_LOCAL_HOST_ID ? 'codex' : 'copilotcli'
+      const record: CreationRecord = { schemaVersion: 2, root: canonical, createdAt: new Date().toISOString(), request, owner, nativeSessionId: `${provider}:/${randomUUID()}`,
         phase: 'reserved', nativeAcknowledged: false, version: 0, result: { ...request, state: 'creating' } }
       await this.verifyOwner(record)
       await this.current(authorize)

@@ -20,7 +20,7 @@ export const COLLABORATION_LIMITS = {
 
 export const collaborationTaskIdSchema = z.string().max(64).regex(/^T-\d{4,}$/)
 const collaborationMachineSchema = z.string().trim().regex(/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,252}$/)
-const collaborationSessionIdSchema = z.string().max(512).regex(/^(ahp-session|copilotcli):\/[^\s?#]+$/)
+const collaborationSessionIdSchema = z.string().max(512).regex(/^(ahp-session|copilotcli|codex):\/[^\s?#]+$/)
 const collaborationChatIdSchema = z.string().max(512).regex(/^ahp-chat:\/[^\s?#]+$/)
 
 export const collaborationOwnerSchema = z.object({

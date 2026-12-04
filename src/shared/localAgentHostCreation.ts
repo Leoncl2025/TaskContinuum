@@ -1,8 +1,9 @@
-import type { AgentHostSession } from './agentHost'
+import type { AgentHostSession, SupportedAgentHostProvider } from './agentHost'
 
 export interface LocalAgentHostCreateRequest {
   operationId: string
   hostId: string
+  provider?: SupportedAgentHostProvider
 }
 
 export interface LocalAgentHostCreation extends LocalAgentHostCreateRequest {

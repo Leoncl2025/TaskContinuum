@@ -8,6 +8,31 @@ export const QUEUE_DELIVERY_CAPABILITY = { taskcontinuumQueueDelivery: 1 } as co
 export const BOUNDED_QUEUE_DEDUP_CAPABILITY = { taskcontinuumBoundedQueueDedup: 1 } as const
 export const SUBMISSION_ID_META_KEY = 'taskcontinuumSubmissionId'
 export const VERIFY_HISTORY_META_KEY = 'taskcontinuumVerifyHistory'
+export const SUBMIT_INTERACTION_METHOD = 'taskcontinuum/submitInteraction'
+export const INTERACTIVE_ACTIONS_CAPABILITY = { taskcontinuumInteractiveActions: 2 } as const
+
+export function interactiveActionsVersion(meta: Record<string, unknown> | undefined): number {
+  const raw = meta?.taskcontinuumInteractiveActions
+  return typeof raw === 'number' && Number.isInteger(raw) && raw > 0 ? raw : 0
+}
+
+export const interactionReceiptSchema = z.discriminatedUnion('status', [
+  z.object({ status: z.literal('confirmed') }).strict(),
+  z.object({
+    status: z.literal('rejected'),
+    reason: z.enum(['authorization', 'validation', 'unavailable']),
+  }).strict(),
+])
+
+const interactionRejectionMessages = {
+  authorization: 'Interactive action rejected: access to the owner chat changed.',
+  validation: 'Interactive action rejected: invalid parameters.',
+  unavailable: 'The active turn or interactive prompt is no longer available on the owner Host.',
+} as const
+
+export function interactionRejectionMessage(reason: 'authorization' | 'validation' | 'unavailable'): string {
+  return interactionRejectionMessages[reason]
+}
 
 const rejectionMessages = {
   models: 'No turn was sent. The model or its configuration was rejected by the owner Host.',

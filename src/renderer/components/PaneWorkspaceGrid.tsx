@@ -1,7 +1,7 @@
 import { Activity, memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { CSSProperties, DragEvent, MouseEvent as ReactMouseEvent } from 'react'
 import { createPortal } from 'react-dom'
-import { agentHostKey } from '../../shared/agentHost'
+import { agentHostKey, agentProviderIcon, agentProviderLabel } from '../../shared/agentHost'
 import type { SessionWindowMode } from '../../shared/desktop'
 import type { TaskRecord } from '../../shared/tasks'
 import { sessionBindingKey, sessionBindingTitle } from '../chat/sessionBindings'
@@ -1182,10 +1182,12 @@ function PaneGroupBody({
                 <div className="split-picker-list">
                   {activeTaskBindings.map((candidate) => {
                     const key = sessionBindingKey(candidate)
+                    const candidateIcon = agentProviderIcon(undefined, candidate.agentHost.sessionId)
+                    const candidateHarness = agentProviderLabel(undefined, candidate.agentHost.sessionId)
                     return <button key={key} type="button" className="secondary-button split-picker-chip" onClick={() => onSelectSession(activeTask.id, key)}>
-                      <Icon name="copilot" />
+                      <Icon name={candidateIcon} />
                       <span>{sessionBindingTitle(candidate, cachedTitles)}</span>
-                      <small>{machineLabel(candidate.owner, aliases)}</small>
+                      <small>{candidateHarness} · {machineLabel(candidate.owner, aliases)}</small>
                     </button>
                   })}
                 </div>
