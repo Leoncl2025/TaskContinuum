@@ -545,7 +545,7 @@ describe('Group Sessions UI: right-click creation, visual distinction, and singl
     reloaded.unmount()
   })
 
-  it('attaches images via file picker in GroupSessionPanel, allows image-only send, and renders message thumbnails', async () => {
+  it('hides the attach-image toolbar icon in GroupSessionPanel while preserving paste/drop image attachment, image-only send, and message thumbnails', async () => {
     const user = userEvent.setup()
     const { devBinding, testBinding } = createMockBindings()
     const groupId: GroupSessionId = `room:${crypto.randomUUID()}`
@@ -602,12 +602,19 @@ describe('Group Sessions UI: right-click creation, visual distinction, and singl
 
     render(<ImageGroupHarness />)
 
-    // Attach image button & hidden file input are present in GroupSessionPanel composer
-    expect(screen.getByRole('button', { name: 'Attach images' })).toBeEnabled()
+    // No Attach images icon button is rendered in GroupSessionPanel composer
+    expect(screen.queryByRole('button', { name: 'Attach images' })).not.toBeInTheDocument()
     const sendBtn = screen.getByRole('button', { name: 'Send to Design Sync' })
     expect(sendBtn).toBeDisabled()
 
-    await user.upload(screen.getByLabelText('Image files'), pngFile)
+    // Pasting or dropping an image onto the composer attaches it cleanly!
+    const composer = screen.getByRole('textbox', { name: 'Message group Design Sync' })
+    fireEvent.drop(composer, {
+      dataTransfer: {
+        types: ['Files'],
+        files: [pngFile],
+      },
+    })
     expect(await screen.findByRole('button', { name: 'Preview ui-mockup.png' })).toBeInTheDocument()
 
     // Image-only send (with empty draft text) is enabled!

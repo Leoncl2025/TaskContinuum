@@ -29,7 +29,7 @@ import { useChatImageInput } from '../chat/useChatImageInput'
 import type { SplitDirection } from '../layout'
 import { machineLabel, useMachineAliases } from '../machineAliases'
 import { useUserProfile } from '../userProfile'
-import { ChatImagePicker, ChatImages, ChatImageStatus } from './ChatImages'
+import { ChatImages, ChatImageStatus } from './ChatImages'
 import { ChatMarkdown } from './ChatMarkdown'
 import { Dialog, Icon, IconButton } from './Primitives'
 
@@ -983,7 +983,6 @@ export function GroupSessionPanel({
 
           <div className="composer-toolbar group-composer-toolbar">
             <div className="group-composer-routing-bar" aria-label="Insert @mention">
-              <ChatImagePicker onFiles={imageInput.add} disabled={sending || group.participants.length === 0} />
               <button
                 type="button"
                 className="group-mention-chip is-all"
