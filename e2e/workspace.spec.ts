@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
 import { basename, join, resolve } from 'node:path'
 import { _electron as electron, expect, test } from '@playwright/test'
 import type { ElectronApplication, Page } from '@playwright/test'
@@ -50,6 +51,7 @@ test.beforeAll(async () => {
   delete environment.TASKCONTINUUM_WORKSPACE
   environment.TASKCONTINUUM_DATA_DIR = join(root, 'profile')
   environment.TASKCONTINUUM_VSCODE_USER_DATA_DIR = join(root, 'vscode')
+  environment.TASKCONTINUUM_AGENT_HOST_DISCOVERY = join(root, 'no-agent-hosts')
   await launch()
 })
 
@@ -70,6 +72,7 @@ test.afterAll(async () => { await app?.close() })
 test('opens a real folder through the restricted native bridge and reads task documents', async () => {
   const original = await readFile(join(firstRoot, 'tasks', 'T-0002-shared-id', 'Checklist.md'), 'utf8')
   await selectFolder(firstRoot)
+  await page.keyboard.press('Control+Alt+d')
   await expect(page.getByRole('heading', { level: 1 })).toHaveText('Real workspace task')
   await expect(page.getByRole('combobox', { name: 'Workspace' })).toHaveValue((await page.evaluate(() => window.workspace!.getState())).current!.id)
   await expect(page.getByRole('combobox', { name: 'Task status' })).toBeDisabled()
@@ -88,6 +91,7 @@ test('opens a real folder through the restricted native bridge and reads task do
 
 test('switches recent folders with the same task ID and retains the workspace on cancellation or failure', async () => {
   await selectFolder(firstRoot)
+  await page.keyboard.press('Control+Alt+d')
   const firstId = (await page.evaluate(() => window.workspace!.getState())).current!.id
   await selectFolder(secondRoot)
   await expect(page.getByRole('heading', { level: 1 })).toHaveText('Other workspace task')
@@ -116,6 +120,7 @@ test('restores the last selected workspace after a full desktop restart', async 
   const selected = (await page.evaluate(() => window.workspace!.getState())).current!
   await app.close()
   await launch()
+  await page.getByRole('button', { name: 'Toggle task details', exact: true }).click()
   await expect(page.getByRole('heading', { level: 1 })).toHaveText('Other workspace task')
   await expect(page.getByRole('combobox', { name: 'Workspace' })).toHaveValue(selected.id)
   const restored = await page.evaluate(() => window.workspace!.getState())
@@ -139,6 +144,7 @@ test('ignores legacy workspace files and browser bindings and requires Automatic
     await page.reload()
     await expect(page.locator('.workbench')).toHaveAttribute('aria-busy', 'false')
     await expect(readFile(linkPath)).rejects.toMatchObject({ code: 'ENOENT' })
+    await page.getByRole('button', { name: 'Toggle task details', exact: true }).click()
     for (const content of [legacy, '{invalid legacy configuration\n']) {
       await writeFile(linkPath, content)
       await page.reload()
@@ -169,7 +175,7 @@ test('ignores legacy workspace files and browser bindings and requires Automatic
 
 test('initializes Automatic enrollment without importing legacy workspace or browser bindings', async () => {
   test.setTimeout(90000)
-  const root = await mkdtemp(join(resolve('.runtime'), 'enroll-'))
+  const root = await mkdtemp(join(tmpdir(), 'continuum-enroll-'))
   const workspace = join(root, 'workspace')
   const taskDirectory = join(workspace, 'tasks', 'T-0002-immutable')
   const previousEnvironment = environment
@@ -256,6 +262,7 @@ test('renders a navigable multilevel task tree with independent folding and visi
   await page.keyboard.press('ArrowRight')
   await expect(leaf).toBeFocused()
   await page.keyboard.press('Enter')
+  await page.getByRole('button', { name: 'Toggle task details', exact: true }).click()
   await expect(page.getByRole('heading', { level: 1 })).toHaveText('Design Task Continuum icon')
   await tree.getByRole('button', { name: 'Collapse T-0001', exact: true }).click()
   await page.getByRole('textbox', { name: 'Filter tasks' }).fill('icon')
@@ -263,7 +270,9 @@ test('renders a navigable multilevel task tree with independent folding and visi
   await expect(leaf).toBeVisible()
   await page.getByRole('textbox', { name: 'Filter tasks' }).fill('')
   await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setSize(420, 760))
+  await expect(page.locator('.workbench')).toHaveAttribute('data-compact', 'true')
   await page.getByRole('button', { name: 'Tasks', exact: true }).click()
+  await leaf.scrollIntoViewIfNeeded()
   await expect(leaf).toBeInViewport()
   const fits = await tree.locator('.tree-row').evaluateAll((rows) => rows.every((row) => {
     const box = row.getBoundingClientRect()

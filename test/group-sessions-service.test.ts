@@ -9,7 +9,9 @@ import { connectLocalAgentHost } from '../src/main/agentHostTransport'
 import { newSshKeyPair, openSessionSshBridge, startSessionSshHost } from '../src/main/devTunnel/sessionSsh'
 import { GroupSessionService } from '../src/main/groupSessionService'
 import { canonicalPolicyRoot } from '../src/main/linkedSessionPolicy'
+import { createGroupSessionConfigRecord, resolveGroupSessionConfigs } from '../src/main/remoteConfig/groupSessionRecords'
 import { SessionCollaborationService } from '../src/main/sessionCollaborationService'
+import * as storageModule from '../src/main/shared/storage'
 import { VSCodeDeviceClient } from '../src/main/vscodeDeviceClient'
 import { VSCodeDeviceHost } from '../src/main/vscodeDeviceHost'
 import { deviceInvitationSchema } from '../src/main/vscodeDeviceProtocol'
@@ -854,5 +856,317 @@ describe('Single-Track Envelope Group Sessions service', () => {
       machineName: 'Studio-Local',
     })
     expect(upgraded.messages[1].text).toBe('Canary deployed successfully.')
+  })
+
+  it('broadcasts simultaneously to 6+ members without hitting a 4-slot BUSY ceiling and enforces strict <= 12,000-char envelope bounds', async () => {
+    const f = await createMultiSessionGroupFixture()
+    const extraHosts = await Promise.all([
+      startAgentHostFixture(undefined, '1.0.0'),
+      startAgentHostFixture(undefined, '1.0.0'),
+      startAgentHostFixture(undefined, '1.0.0'),
+    ])
+    for (const h of extraHosts) cleanups.push(() => h.close())
+
+    const allHosts = [f.hostDev, f.hostTest, f.hostBuild, ...extraHosts]
+    const allTargets: AgentHostTarget[] = allHosts.map((h) => ({
+      sessionId: h.sessionId,
+      chatId: h.chatId,
+      owner: { clientId: f.owner.clientId, machineName: f.owner.machineName },
+    }))
+    const endpointMap = new Map(allTargets.map((t, idx) => [agentHostKey(t), allHosts[idx].endpoint]))
+    const conns = new Map<string, AgentHostConnection>()
+    const sixAgentHosts = {
+      authorize: async () => {},
+      connection: async (_wsRoot: string, target: AgentHostTarget) => {
+        const k = agentHostKey(target)
+        let c = conns.get(k)
+        if (!c) {
+          c = new AgentHostConnection(target, join(f.dataDir, `six-${conns.size}`), (s) => connectLocalAgentHost(endpointMap.get(k)!, s), true)
+          conns.set(k, c)
+          cleanups.push(() => c!.close())
+        }
+        return c
+      },
+      hasConsent: async () => true,
+      local: { list: async () => ({ sessions: [], warnings: [] }) },
+    }
+    const linksSnapshot: SessionLinksSnapshot = {
+      document: {
+        schemaVersion: '2.1',
+        bindings: {
+          'T-0002': allTargets.map((t) => ({ ...t, provider: 'agent-host' as const })),
+        },
+      },
+      revision: 'b'.repeat(64),
+      localOwner: { clientId: f.owner.clientId, machineName: f.owner.machineName },
+    }
+    const collab = new SessionCollaborationService({
+      directory: join(f.dataDir, 'six-collab'),
+      agentHosts: sixAgentHosts,
+      devices: { list: async () => [] },
+      identity: async () => f.owner,
+      readLinks: async () => structuredClone(linksSnapshot),
+      readWorkspace: async () => ({ tasks: [{ id: 'T-0002', title: 'Release', parentId: undefined }] }),
+    })
+    cleanups.push(() => collab.close())
+    const svc = new GroupSessionService({
+      directory: join(f.dataDir, 'six-group'),
+      collaboration: collab,
+      agentHosts: sixAgentHosts,
+      identity: async () => f.owner,
+      readLinks: async () => structuredClone(linksSnapshot),
+      readWorkspace: async () => ({ tasks: [{ id: 'T-0002', title: 'Release', parentId: undefined }] }),
+    })
+    cleanups.push(() => svc.close())
+
+    const room = await svc.create(f.workspaceRoot, {
+      taskId: 'T-0002',
+      title: '6-Member Broadcast Room',
+      participants: allTargets.map((target, idx) => ({
+        handle: `m${idx + 1}`,
+        taskId: 'T-0002',
+        target,
+        label: `Member ${idx + 1}`,
+      })),
+    })
+
+    // Send a broadcast to all 6 members simultaneously -> ALL 6 must deliver cleanly without #5/#6 failing BUSY!
+    const sent = await svc.sendMessage(f.workspaceRoot, {
+      groupId: room.id,
+      messageId: randomUUID(),
+      text: 'hello all six sessions',
+    })
+    expect(sent.messages[0].deliveries).toHaveLength(6)
+    expect(sent.messages[0].deliveries.every((d) => d.state === 'delivered')).toBe(true)
+
+    // Verify envelope budget: 10 prior context messages of 1,200 chars + a 1,500-char current message stays <= 12,000 chars!
+    const hugeEnvelope = formatGroupSingleTrackEnvelope({
+      group: room,
+      recipient: room.participants[0],
+      unreadContext: Array.from({ length: 10 }, (_, idx) => ({
+        seq: idx + 1,
+        sender: { kind: 'user' as const, displayName: 'Leon' },
+        text: 'x'.repeat(1_200),
+      })),
+      currentMessage: {
+        seq: 11,
+        sender: { kind: 'user', displayName: 'Leon' },
+        text: 'y'.repeat(1_500),
+      },
+      replyOptional: true,
+    })
+    expect(hugeEnvelope.length).toBeLessThanOrEqual(12_000)
+  })
+
+  it('prevents Retry from sending to a replaced @handle session and avoids duplicate execution when an uncertain turn already completed', async () => {
+    const f = await createMultiSessionGroupFixture()
+    const svc1 = f.createService()
+    const room = await svc1.create(f.workspaceRoot, {
+      taskId: 'T-0002',
+      title: 'Safe Retry Room',
+      participants: [{ handle: 'dev', taskId: 'T-0002', target: f.devTarget, label: 'Dev Session' }],
+    })
+
+    // Simulate a delivery that actually completed on hostDev while local group record crashed in 'dispatching' state
+    const existingDeliveryId = randomUUID()
+    const envelopeText = formatGroupSingleTrackEnvelope({
+      group: room,
+      recipient: room.participants[0],
+      unreadContext: [],
+      currentMessage: { seq: 1, sender: { kind: 'user', displayName: 'Leon' }, text: '@dev run migration' },
+    })
+    f.hostDev.action({
+      type: 'chat/turnStarted',
+      turnId: existingDeliveryId,
+      startedAt: new Date().toISOString(),
+      message: { text: envelopeText, origin: { kind: 'user' as never } },
+    })
+    f.hostDev.action({
+      type: 'chat/responsePart',
+      turnId: existingDeliveryId,
+      part: { id: 'done', kind: 'markdown', content: 'Migration completed once.' },
+    })
+    f.hostDev.action({ type: 'chat/turnComplete', turnId: existingDeliveryId, duration: 10 })
+    await svc1.close()
+
+    const hash = (await import('node:crypto')).createHash('sha256').update(f.canonicalWorkspace).digest('hex')
+    const storageFile = join(f.dataDir, 'group-sessions', `${hash}.json`)
+    const msgId = randomUUID()
+    const now = new Date().toISOString()
+    await writeFile(storageFile, JSON.stringify({
+      schemaVersion: 1,
+      groups: [{
+        ...room,
+        nextSeq: 2,
+        messages: [{
+          id: msgId,
+          seq: 1,
+          createdAt: now,
+          sender: { kind: 'user', displayName: 'Leon' },
+          text: '@dev run migration',
+          mentions: ['dev'],
+          hop: 0,
+          deliveries: [{
+            handle: 'dev',
+            taskId: 'T-0002',
+            target: f.devTarget,
+            messageId: existingDeliveryId,
+            state: 'dispatching',
+            updatedAt: now,
+          }],
+        }],
+      }],
+    }, null, 2))
+
+    const svc2 = f.createService()
+    const recovered = (await svc2.get(f.workspaceRoot, room.id))!
+    expect(recovered.messages[0].deliveries[0].state).toBe('uncertain')
+
+    const dispatchesBeforeRetry = f.hostDev.dispatches.length
+    const afterRetry = await svc2.resumeDelivery(f.workspaceRoot, {
+      groupId: room.id,
+      messageId: msgId,
+      handle: 'dev',
+    })
+    // Adopts the already-completed turn and mirrors its reply WITHOUT dispatching a duplicate turn!
+    expect(f.hostDev.dispatches.length).toBe(dispatchesBeforeRetry)
+    expect(afterRetry.messages[0].deliveries[0].state).toBe('replied')
+    expect(afterRetry.messages).toHaveLength(2)
+    expect(afterRetry.messages[1].text).toBe('Migration completed once.')
+
+    // Now test replaced @handle protection on a genuinely failed delivery
+    const failedMsgId = randomUUID()
+    await svc2.close()
+    await writeFile(storageFile, JSON.stringify({
+      schemaVersion: 1,
+      groups: [{
+        ...room,
+        nextSeq: 2,
+        messages: [{
+          id: failedMsgId,
+          seq: 1,
+          createdAt: now,
+          sender: { kind: 'user', displayName: 'Leon' },
+          text: '@dev check old session',
+          mentions: ['dev'],
+          hop: 0,
+          deliveries: [{
+            handle: 'dev',
+            taskId: 'T-0002',
+            target: f.devTarget,
+            messageId: randomUUID(),
+            state: 'failed',
+            reason: 'Offline',
+            updatedAt: now,
+          }],
+        }],
+      }],
+    }, null, 2))
+
+    const svc3 = f.createService()
+    // Replace @dev with buildTarget under the SAME handle '@dev'
+    await svc3.updateParticipants(f.workspaceRoot, {
+      groupId: room.id,
+      participants: [{ handle: 'dev', taskId: 'T-0002', target: f.buildTarget, label: 'Build Session' }],
+    })
+    await expect(svc3.resumeDelivery(f.workspaceRoot, {
+      groupId: room.id,
+      messageId: failedMsgId,
+      handle: 'dev',
+    })).rejects.toMatchObject({ code: 'CONFLICT' })
+    expect(f.hostBuild.dispatches).toHaveLength(0)
+  })
+
+  it('enforces tombstone-wins over offline renames, ignores stale config pulls, and rolls back memory on disk write failure', async () => {
+    const f = await createMultiSessionGroupFixture()
+    const svc = f.createService()
+    const room = await svc.create(f.workspaceRoot, {
+      taskId: 'T-0002',
+      title: 'Original Title',
+      participants: [{ handle: 'dev', taskId: 'T-0002', target: f.devTarget, label: 'Dev' }],
+    })
+    await svc.acknowledgeConfigMutations(
+      f.workspaceRoot,
+      (await svc.collectConfigMutationsForSync(f.workspaceRoot, new Set([room.id]))).map((m) => m.mutationId),
+    )
+
+    // 1. Stale config pull with older updatedAt does NOT overwrite newer local rename
+    const renamed = await svc.rename(f.workspaceRoot, { groupId: room.id, title: 'Newer Local Title' })
+    await svc.acknowledgeConfigMutations(
+      f.workspaceRoot,
+      (await svc.collectConfigMutationsForSync(f.workspaceRoot, new Set([room.id]))).map((m) => m.mutationId),
+    )
+    const staleChanged = await svc.applySyncedConfigs(f.workspaceRoot, {
+      active: {
+        [room.id]: {
+          groupId: room.id,
+          taskId: room.taskId,
+          title: 'Stale Old Title',
+          createdAt: room.createdAt,
+          updatedAt: new Date(Date.parse(renamed.updatedAt) - 60_000).toISOString(),
+          participants: room.participants.map((p) => ({
+            handle: p.handle,
+            taskId: p.taskId,
+            target: p.target,
+            labelSnapshot: p.labelSnapshot,
+          })),
+        },
+      },
+      deleted: new Set(),
+      heads: {},
+      records: [],
+    })
+    expect(staleChanged).toBe(false)
+    expect((await svc.get(f.workspaceRoot, room.id))?.title).toBe('Newer Local Title')
+
+    // 2. Disk write failure during delete rolls back both state.groups and state.pendingConfigMutations!
+    const writeSpy = vi.spyOn(storageModule, 'writeTextAtomic').mockRejectedValueOnce(new Error('ENOSPC: disk full'))
+    await expect(svc.delete(f.workspaceRoot, room.id)).rejects.toThrow('ENOSPC')
+    writeSpy.mockRestore()
+    expect(await svc.get(f.workspaceRoot, room.id)).not.toBeNull()
+    expect(await svc.collectConfigMutationsForSync(f.workspaceRoot, new Set([room.id]))).toHaveLength(0)
+
+    // 3. Tombstone-wins in resolveGroupSessionConfigs: concurrent offline rename (later timestamp!) never resurrects a deleted room
+    const keyPair = newSshKeyPair()
+    const ssh2 = await import('ssh2')
+    const parsedKey = ssh2.default.utils.parseKey(keyPair.privateKey)
+    if (parsedKey instanceof Error || Array.isArray(parsedKey)) throw new Error('Bad key')
+    const sign = (bytes: Buffer) => {
+      const sig = parsedKey.sign(bytes)
+      if (sig instanceof Error) throw sig
+      return sig
+    }
+    const { sshFingerprint } = await import('../src/main/devTunnel/protocol')
+    const wsId = randomUUID()
+    const actor = { deviceId: f.owner.clientId, keyId: sshFingerprint(keyPair.publicKey) }
+    const deleteRec = await createGroupSessionConfigRecord({
+      workspaceId: wsId,
+      actor,
+      actorPublicKey: keyPair.publicKey,
+      createdAt: '2026-12-06T10:00:00.000Z',
+      payload: { action: 'delete', groupId: room.id },
+    }, sign)
+    const laterOfflineRenameRec = await createGroupSessionConfigRecord({
+      workspaceId: wsId,
+      actor,
+      actorPublicKey: keyPair.publicKey,
+      createdAt: '2026-12-06T10:05:00.000Z',
+      payload: {
+        action: 'set',
+        groupId: room.id,
+        taskId: room.taskId,
+        title: 'Offline Resurrection Attempt',
+        groupCreatedAt: room.createdAt,
+        groupUpdatedAt: '2026-12-06T10:05:00.000Z',
+        participants: [{ handle: 'dev', taskId: 'T-0002', target: f.devTarget, labelSnapshot: 'Dev' }],
+      },
+    }, sign)
+
+    const resolved = await resolveGroupSessionConfigs([deleteRec, laterOfflineRenameRec], {
+      workspaceId: wsId,
+      trustedKey: () => keyPair.publicKey,
+    })
+    expect(resolved.deleted.has(room.id)).toBe(true)
+    expect(resolved.active[room.id]).toBeUndefined()
   })
 })

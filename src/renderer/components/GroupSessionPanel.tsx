@@ -147,13 +147,27 @@ const GroupMessageItem = memo(function GroupMessageItem({
     () => sender.kind === 'session' ? normalizeGroupAgentReply(message.text) : message.text,
     [sender.kind, message.text],
   )
+  const retryableDeliveries = useMemo(
+    () => message.deliveries.filter((d) => d.state === 'failed' || d.state === 'blocked' || d.state === 'uncertain'),
+    [message.deliveries],
+  )
+  const distinctFailureReasons = useMemo(() => {
+    const reasons = new Set<string>()
+    for (const d of message.deliveries) {
+      if ((d.state === 'failed' || d.state === 'blocked' || d.state === 'uncertain') && d.reason?.trim()) {
+        reasons.add(d.reason.trim())
+      }
+    }
+    return [...reasons]
+  }, [message.deliveries])
+
   const deliveryNodes = message.deliveries.length > 0 && (
     <span className="group-turn-deliveries" aria-label="Member delivery status">
       {message.deliveries.map((delivery: GroupMessageDelivery) => {
         const meta = deliveryStatusMeta(delivery.state)
         const targetRef = linkedByTargetKey.get(agentHostKey(delivery.target))
         const itemKey = `${message.id}:${delivery.handle}`
-        const isResuming = resumingKey === itemKey
+        const isResuming = resumingKey === itemKey || resumingKey === `${message.id}:*`
         return (
           <span
             key={delivery.handle}
@@ -188,6 +202,26 @@ const GroupMessageItem = memo(function GroupMessageItem({
           </span>
         )
       })}
+      {retryableDeliveries.length > 1 && (
+        <button
+          type="button"
+          className="group-delivery-retry-btn"
+          disabled={resumingKey === `${message.id}:*`}
+          title={`Retry all ${retryableDeliveries.length} failed or blocked members`}
+          onClick={() => {
+            for (const d of retryableDeliveries) {
+              onResumeDelivery({ groupId, messageId: message.id, handle: d.handle })
+            }
+          }}
+        >
+          {`Retry all (${retryableDeliveries.length})`}
+        </button>
+      )}
+      {distinctFailureReasons.length > 0 && (
+        <span className="muted" style={{ flexBasis: '100%', fontSize: '11px' }}>
+          {distinctFailureReasons[0]}
+        </span>
+      )}
     </span>
   )
 

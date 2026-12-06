@@ -148,6 +148,7 @@ export class SessionCollaborationService {
   private loading?: Promise<void>
   private writing: Promise<void> = Promise.resolve()
   private activeOperations = 0
+  private readonly capacityWaiters: Array<{ grant: () => void; reject: (error: CollaborationError) => void; timer: ReturnType<typeof setTimeout> }> = []
   private readonly inFlightMessages = new Map<string, { taskId: string; requestHash: string; completion: Promise<CollaborationMessageStatus> }>()
   private readonly queuedImages = new Map<string, ChatImageAttachment[]>()
   private readonly targetOperations = new Map<string, Promise<void>>()
@@ -331,12 +332,44 @@ export class SessionCollaborationService {
 
   private async withCapacity<T>(action: () => Promise<T>): Promise<T> {
     if (this.closed) throw new CollaborationError('UNAVAILABLE', 'Session collaboration service is closed.')
-    if (this.activeOperations >= COLLABORATION_LIMITS.maxConcurrentOperations) {
-      throw new CollaborationError('BUSY', 'Session collaboration capacity is busy. Retry shortly.')
+    if (this.activeOperations >= COLLABORATION_LIMITS.maxServiceConcurrentOperations) {
+      if (this.capacityWaiters.length >= COLLABORATION_LIMITS.maxServiceWaitingOperations) {
+        throw new CollaborationError('BUSY', 'Session collaboration capacity is busy. Retry shortly.')
+      }
+      await new Promise<void>((resolve, reject) => {
+        const entry = {
+          grant: () => {
+            clearTimeout(entry.timer)
+            resolve()
+          },
+          reject: (error: CollaborationError) => {
+            clearTimeout(entry.timer)
+            reject(error)
+          },
+          timer: setTimeout(() => {
+            const idx = this.capacityWaiters.indexOf(entry)
+            if (idx >= 0) this.capacityWaiters.splice(idx, 1)
+            reject(new CollaborationError('BUSY', 'Session collaboration capacity is busy. Retry shortly.'))
+          }, 15_000),
+        }
+        entry.timer.unref?.()
+        this.capacityWaiters.push(entry)
+      })
+      if (this.closed) throw new CollaborationError('UNAVAILABLE', 'Session collaboration service is closed.')
+    } else {
+      this.activeOperations++
     }
-    this.activeOperations++
-    try { return await action() }
-    finally { this.activeOperations-- }
+    try {
+      return await action()
+    } finally {
+      const next = this.capacityWaiters.shift()
+      if (next && !this.closed) {
+        next.grant()
+      } else {
+        this.activeOperations--
+        if (next) next.reject(new CollaborationError('UNAVAILABLE', 'Session collaboration service is closed.'))
+      }
+    }
   }
 
   private async resolveTargetLink(canonicalRoot: string, targetRef: string, expectedTaskId?: string): Promise<{ taskId: string; link: AgentHostTarget }> {
@@ -474,7 +507,10 @@ export class SessionCollaborationService {
       } catch (error) {
         release?.()
         if (error instanceof CollaborationError && this.closed) throw error
-        throw new CollaborationError('UNAVAILABLE', 'Could not connect to the target Agent Host session.')
+        const detail = error instanceof Error && error.message.trim()
+          ? error.message.trim().slice(0, 320)
+          : 'Could not connect to the target Agent Host session.'
+        throw new CollaborationError('UNAVAILABLE', detail)
       }
     }
     throw new CollaborationError('UNAVAILABLE', 'Could not connect to the target Agent Host session.')
@@ -908,6 +944,9 @@ export class SessionCollaborationService {
   async close(): Promise<void> {
     this.closed = true
     clearInterval(this.expiryTimer)
+    for (const waiter of this.capacityWaiters.splice(0)) {
+      waiter.reject(new CollaborationError('UNAVAILABLE', 'Session collaboration service is closed.'))
+    }
     for (const watcher of this.watchers.values()) watcher.unlisten()
     this.watchers.clear()
     for (const attached of this.attachedTools.values()) attached.close()

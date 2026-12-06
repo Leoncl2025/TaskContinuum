@@ -343,7 +343,13 @@ export async function resolveGroupSessionConfigs(
     const candidates = currentHeads.length > 0 ? currentHeads : groupRecords
     heads[groupId] = candidates.map((rec) => rec.operationId).sort()
 
-    // Deterministic LWW across concurrent heads: latest timestamp wins, broken by operationId.
+    // Tombstone-wins: once a room:<uuid> has been deleted by any authorized record, concurrent offline renames must never resurrect it.
+    if (groupRecords.some((rec) => rec.payload.action === 'delete')) {
+      deleted.add(groupId)
+      continue
+    }
+
+    // Deterministic LWW across concurrent set heads: latest timestamp wins, broken by operationId.
     const sortedCandidates = [...candidates].sort((left, right) => {
       const timeDiff = Date.parse(right.createdAt) - Date.parse(left.createdAt)
       if (timeDiff !== 0) return timeDiff

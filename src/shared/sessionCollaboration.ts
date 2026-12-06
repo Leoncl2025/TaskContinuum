@@ -15,6 +15,8 @@ export const COLLABORATION_LIMITS = {
   maxContextTurns: 20,
   maxContextBytes: 64 * 1024,
   maxConcurrentOperations: 4,
+  maxServiceConcurrentOperations: 24,
+  maxServiceWaitingOperations: 64,
   maxToolRequestBytes: 64 * 1024,
 } as const
 

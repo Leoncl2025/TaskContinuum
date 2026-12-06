@@ -365,7 +365,15 @@ export class GroupSessionService {
     this.activeCount++
     try {
       await previous
-      return await fn(state)
+      const backupGroups = structuredClone(state.groups)
+      const backupPending = structuredClone(state.pendingConfigMutations)
+      try {
+        return await fn(state)
+      } catch (error) {
+        state.groups = backupGroups
+        state.pendingConfigMutations = backupPending
+        throw error
+      }
     } finally {
       this.activeCount--
       release()
@@ -711,14 +719,18 @@ export class GroupSessionService {
   async applySyncedConfigs(root: string, resolved: ResolvedGroupSessionConfigs): Promise<boolean> {
     const canonical = await this.canonicalRoot(root)
     return this.runWorkspaceMutation(canonical, async (state) => {
-      const pendingGroupIds = new Set(
-        state.pendingConfigMutations.map((item) => item.action === 'delete' ? item.groupId : item.config.groupId),
-      )
       let changed = false
       let needsWatcherCleanup = false
 
       for (const deletedId of resolved.deleted) {
-        if (pendingGroupIds.has(deletedId)) continue
+        const beforePendingLen = state.pendingConfigMutations.length
+        state.pendingConfigMutations = state.pendingConfigMutations.filter((item) => {
+          const id = item.action === 'delete' ? item.groupId : item.config.groupId
+          return id !== deletedId
+        })
+        if (state.pendingConfigMutations.length !== beforePendingLen) {
+          changed = true
+        }
         const idx = state.groups.findIndex((item) => item.id === deletedId)
         if (idx >= 0) {
           state.groups.splice(idx, 1)
@@ -726,6 +738,10 @@ export class GroupSessionService {
           needsWatcherCleanup = true
         }
       }
+
+      const pendingGroupIds = new Set(
+        state.pendingConfigMutations.map((item) => item.action === 'delete' ? item.groupId : item.config.groupId),
+      )
 
       const activeConfigs = Object.values(resolved.active).sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt))
       for (const synced of activeConfigs) {
@@ -750,6 +766,12 @@ export class GroupSessionService {
             messages: [],
           }))
           changed = true
+          continue
+        }
+
+        const syncedUpdatedMs = Date.parse(synced.updatedAt)
+        const existingUpdatedMs = Date.parse(existing.updatedAt)
+        if (Number.isFinite(syncedUpdatedMs) && Number.isFinite(existingUpdatedMs) && syncedUpdatedMs < existingUpdatedMs) {
           continue
         }
 
@@ -893,6 +915,77 @@ export class GroupSessionService {
     const request = resumeGroupDeliveryRequestSchema.parse(rawRequest)
     const canonical = await this.canonicalRoot(root)
 
+    // 1. Inspect current group/delivery and verify participant identity matches the original delivery target.
+    const initial = await this.get(canonical, request.groupId)
+    if (!initial) throw new CollaborationError('NOT_FOUND', 'Group session was not found.')
+    const initialMessage = initial.messages.find((item) => item.id === request.messageId)
+    if (!initialMessage) throw new CollaborationError('NOT_FOUND', 'Group message was not found.')
+    const initialDelivery = initialMessage.deliveries.find((item) => item.handle === request.handle)
+    if (!initialDelivery) throw new CollaborationError('NOT_FOUND', 'Delivery entry was not found.')
+    const initialParticipant = initial.participants.find((item) => item.handle === request.handle)
+    if (!initialParticipant) throw new CollaborationError('NOT_FOUND', `Participant @${request.handle} is no longer in this group.`)
+    if (
+      agentHostKey(initialParticipant.target) !== agentHostKey(initialDelivery.target)
+      || initialParticipant.taskId !== initialDelivery.taskId
+    ) {
+      throw new CollaborationError(
+        'CONFLICT',
+        `Participant @${request.handle} now points to a different session; send a new message instead of retrying the previous session.`,
+      )
+    }
+    if (isActiveDeliveryState(initialDelivery.state) || initialDelivery.state === 'replied' || initialDelivery.state === 'listened') {
+      return initial
+    }
+
+    // 2. Verify against the collaboration ledger and native Agent Host chat before minting a new UUID,
+    //    preventing duplicate execution when an interrupted/uncertain delivery already succeeded.
+    const priorMessageId = initialDelivery.messageId
+    const priorTurnId = initialDelivery.turnId ?? initialDelivery.messageId
+    const collabApi = this.deps.collaboration.forWorkspace(canonical)
+    let priorCollabStatus: Awaited<ReturnType<typeof collabApi.messageStatus>> | undefined
+    try {
+      priorCollabStatus = await collabApi.messageStatus(priorMessageId)
+    } catch {
+      // Not recorded in local collaboration ledger; inspect native session next.
+    }
+
+    let nativeCompletedTurn: Turn | undefined
+    let nativeTurnActive = false
+    {
+      let release: (() => void) | undefined
+      let timer: ReturnType<typeof setTimeout> | undefined
+      try {
+        const connection = await this.deps.agentHosts.connection(canonical, initialDelivery.target)
+        release = connection.retain()
+        await Promise.race([
+          connection.open(),
+          new Promise<never>((_, reject) => {
+            timer = setTimeout(() => reject(new Error('Native check timed out.')), 4_000)
+            timer.unref?.()
+          }),
+        ])
+        const chat = connection.view.chat
+        if (chat?.activeTurn?.id === priorTurnId) {
+          nativeTurnActive = true
+        } else {
+          nativeCompletedTurn = chat?.turns.find((turn) => turn.id === priorTurnId)
+        }
+      } catch {
+        // Best-effort check before retrying.
+      } finally {
+        if (timer) clearTimeout(timer)
+        release?.()
+      }
+    }
+
+    let pendingMirror: {
+      sourceTurnId: string
+      replyMessageId: string
+      replyText: string
+      parentHop: number
+    } | undefined
+    let watchTargetAfterAdopt: AgentHostTarget | undefined
+
     const plan = await this.runWorkspaceMutation(canonical, async (state) => {
       const group = state.groups.find((item) => item.id === request.groupId)
       if (!group) throw new CollaborationError('NOT_FOUND', 'Group session was not found.')
@@ -902,12 +995,75 @@ export class GroupSessionService {
       if (!participant) throw new CollaborationError('NOT_FOUND', `Participant @${request.handle} is no longer in this group.`)
       const delivery = message.deliveries.find((item) => item.handle === request.handle)
       if (!delivery) throw new CollaborationError('NOT_FOUND', 'Delivery entry was not found.')
-      if (isActiveDeliveryState(delivery.state) || delivery.state === 'replied' || delivery.state === 'listened') {
+      if (agentHostKey(participant.target) !== agentHostKey(delivery.target) || participant.taskId !== delivery.taskId) {
+        throw new CollaborationError(
+          'CONFLICT',
+          `Participant @${request.handle} now points to a different session; send a new message instead of retrying the previous session.`,
+        )
+      }
+      if (
+        delivery.messageId !== priorMessageId
+        || isActiveDeliveryState(delivery.state)
+        || delivery.state === 'replied'
+        || delivery.state === 'listened'
+      ) {
+        return { groupSnapshot: structuredClone(group), dispatch: undefined }
+      }
+
+      const now = this.isoNow()
+
+      if (
+        nativeCompletedTurn
+        && nativeCompletedTurn.state !== ('cancelled' as TurnState)
+        && nativeCompletedTurn.state !== ('error' as TurnState)
+      ) {
+        const replyText = delivery.explicitPost ? '' : extractMarkdownReply(nativeCompletedTurn.responseParts)
+        const silent = !delivery.explicitPost && (!replyText || isSilentGroupAck(replyText))
+        delivery.state = silent ? 'listened' : 'replied'
+        delivery.turnId = priorTurnId
+        delivery.reason = undefined
+        delivery.updatedAt = now
+        participant.lastDeliveredSeq = Math.max(participant.lastDeliveredSeq, message.seq)
+        group.updatedAt = now
+        if (!delivery.explicitPost && !silent && replyText) {
+          pendingMirror = {
+            sourceTurnId: priorTurnId,
+            replyMessageId: deterministicUuid(`${group.id}:${priorMessageId}:auto-reply`),
+            replyText,
+            parentHop: message.hop,
+          }
+        }
+        await this.persistState(state)
+        this.notifyChanged(canonical)
+        return { groupSnapshot: structuredClone(group), dispatch: undefined }
+      }
+
+      if (nativeTurnActive || priorCollabStatus?.state === 'delivered') {
+        delivery.state = 'delivered'
+        delivery.turnId = priorCollabStatus?.turnId ?? priorTurnId
+        delivery.reason = undefined
+        delivery.updatedAt = now
+        participant.lastDeliveredSeq = Math.max(participant.lastDeliveredSeq, message.seq)
+        group.updatedAt = now
+        watchTargetAfterAdopt = structuredClone(delivery.target)
+        await this.persistState(state)
+        this.notifyChanged(canonical)
+        return { groupSnapshot: structuredClone(group), dispatch: undefined }
+      }
+
+      if (priorCollabStatus?.state === 'queued' || priorCollabStatus?.state === 'dispatching') {
+        delivery.state = 'queued'
+        delivery.reason = priorCollabStatus.reason
+        delivery.updatedAt = now
+        participant.lastDeliveredSeq = Math.max(participant.lastDeliveredSeq, message.seq)
+        group.updatedAt = now
+        watchTargetAfterAdopt = structuredClone(delivery.target)
+        await this.persistState(state)
+        this.notifyChanged(canonical)
         return { groupSnapshot: structuredClone(group), dispatch: undefined }
       }
 
       const freshDeliveryId = randomUUID()
-      const now = this.isoNow()
       delivery.messageId = freshDeliveryId
       delivery.state = 'dispatching'
       delivery.reason = undefined
@@ -939,6 +1095,26 @@ export class GroupSessionService {
         },
       }
     })
+
+    if (pendingMirror) {
+      await this.postFromParticipant(
+        canonical,
+        request.groupId,
+        initialDelivery.target,
+        pendingMirror.replyMessageId,
+        pendingMirror.replyText,
+        {
+          sourceTurnId: pendingMirror.sourceTurnId,
+          parentHop: pendingMirror.parentHop,
+        },
+      )
+      return (await this.get(canonical, request.groupId)) ?? plan.groupSnapshot
+    }
+
+    if (watchTargetAfterAdopt) {
+      await this.ensureWatcher(canonical, watchTargetAfterAdopt).catch(() => {})
+      return plan.groupSnapshot
+    }
 
     if (!plan.dispatch) return plan.groupSnapshot
     await this.executeSingleTrackDelivery(

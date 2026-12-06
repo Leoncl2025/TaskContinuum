@@ -111,7 +111,7 @@ test('launches the production workbench with a sandboxed renderer', async () => 
   expect(surface).toEqual({ require: 'undefined', process: 'undefined', bridge: ['close', 'copyText', 'getFullScreen', 'getInfo', 'links', 'minimize', 'onFullScreenChanged', 'toggleFullScreen', 'toggleMaximize', 'windows'], retiredBridges: [] })
   await expect(page.getByRole('complementary', { name: 'Task explorer' })).toBeVisible()
   await expect(page.getByRole('complementary', { name: 'Task chat' })).toBeVisible()
-  await expect(page.getByRole('complementary', { name: 'Task chat' })).toContainText('Select a task to open its Agent Host chat.')
+  await expect(page.getByRole('complementary', { name: 'Task chat' })).toContainText('Create your task repository')
   await expect(page.getByRole('contentinfo')).toHaveCount(0)
   await expect(page.getByRole('tab')).toHaveCount(0)
   await expect(page.getByText(/Local demo workspace|Demo data|LOCAL DEMO/)).toHaveCount(0)
@@ -124,6 +124,7 @@ test('filters explicitly opened tasks and keeps real documents read-only', async
   await openFixture()
   await page.getByRole('textbox', { name: 'Filter tasks' }).fill('backend')
   await page.getByRole('button', { name: 'T-0003 Backend service', exact: true }).click()
+  await page.keyboard.press('Control+Alt+d')
   await expect(page.getByRole('heading', { level: 1 })).toHaveText('Backend service')
   await page.getByRole('tab', { name: /^Checklist/ }).click()
   await expect(page.getByRole('checkbox', { name: /Review the Session Host contract/ })).toBeDisabled()
@@ -167,6 +168,7 @@ test('supports native dialogs, keyboard shortcuts, and light appearance', async 
 })
 
 test('keeps chat centered while resizing Explorer and Details and restoring their widths', async () => {
+  await page.getByRole('button', { name: 'Toggle task details', exact: true }).click()
   const sidebar = page.getByRole('complementary', { name: 'Task explorer' })
   const chat = page.getByRole('complementary', { name: 'Task chat' })
   const details = page.getByRole('complementary', { name: 'Task details' })
@@ -220,7 +222,7 @@ test('keeps chat centered while resizing Explorer and Details and restoring thei
   expect(await width('sidebar')).toBeGreaterThanOrEqual(220)
   expect(await width('details')).toBeGreaterThanOrEqual(320)
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true)
-  expect(await page.evaluate(() => JSON.parse(localStorage.getItem('taskcontinuum:layout:v2')!))).toMatchObject({ sidebarWidth: 338, detailsWidth: 500 })
+  expect(await page.evaluate(() => JSON.parse(localStorage.getItem('taskcontinuum:layout:v3')!))).toMatchObject({ sidebarWidth: 338, detailsWidth: 500 })
   await page.screenshot({ path: resolve('artifacts/workbench-resizable-constrained.png') })
   await app.evaluate(({ BrowserWindow }) => { BrowserWindow.getAllWindows()[0].setSize(1440, 940) })
   await expect(sidebarSash).toHaveAttribute('aria-valuenow', '338')

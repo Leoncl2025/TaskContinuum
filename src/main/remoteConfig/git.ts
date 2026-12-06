@@ -1070,8 +1070,9 @@ export class GitReplica {
       }
     } else {
       const managedRoot = this.repositoryPath('.taskcontinuum')
+      const legacyBindingsPath = this.repositoryPath('.taskcontinuum/session-bindings.json')
       const touchesManaged = (path: string) => path === managedRoot || path.startsWith(`${managedRoot}/`) || managedRoot.startsWith(`${path}/`)
-      if (entries.some(({ paths }) => paths.some(touchesManaged))) {
+      if (entries.some(({ xy, paths }) => paths.some((path) => touchesManaged(path) && !(xy === '??' && path === legacyBindingsPath)))) {
         return { reason: 'The workspace .taskcontinuum metadata has uncommitted local changes.' }
       }
     }

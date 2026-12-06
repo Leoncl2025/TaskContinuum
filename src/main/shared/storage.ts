@@ -37,6 +37,18 @@ export async function writeTextAtomic(file: string, text: string, exclusive = fa
   try {
     const handle = await open(temporary, 'wx', 0o600)
     try { await handle.writeFile(text); await handle.sync() } finally { await handle.close() }
-    await rename(temporary, file)
+    for (let attempt = 0; ; attempt++) {
+      try {
+        await rename(temporary, file)
+        break
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code
+        if (process.platform === 'win32' && attempt < 4 && (code === 'EPERM' || code === 'EACCES' || code === 'EBUSY')) {
+          await new Promise<void>((resolve) => setTimeout(resolve, 15 * (attempt + 1)))
+          continue
+        }
+        throw error
+      }
+    }
   } finally { await rm(temporary, { force: true }) }
 }

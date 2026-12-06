@@ -231,6 +231,9 @@ export class WorkspaceSyncService {
         const nextHeads = new Map<GroupSessionId, string[]>()
         for (const mutation of mutations) {
           const groupId = mutation.action === 'delete' ? mutation.groupId : mutation.config.groupId
+          if (resolved.deleted.has(groupId)) {
+            continue
+          }
           const parents = nextHeads.get(groupId) ?? resolved.heads[groupId] ?? []
           if (mutation.action === 'set' && !nextHeads.has(groupId)) {
             const currentActive = resolved.active[groupId]
@@ -240,9 +243,6 @@ export class WorkspaceSyncService {
               && canonicalJson(currentActive.participants) === canonicalJson(mutation.config.participants)) {
               continue
             }
-          }
-          if (mutation.action === 'delete' && !nextHeads.has(groupId) && resolved.deleted.has(groupId)) {
-            continue
           }
           const created = await createGroupSessionConfigRecord({
             workspaceId: runtime.enrollment.workspaceId,
@@ -284,18 +284,20 @@ export class WorkspaceSyncService {
   }
   private async reconcileGroupState(runtime: Runtime): Promise<boolean> {
     if (!this.options.groupSessions || runtime.closed || this.closed) return false
+    const checkoutInitial = await readGroupSessionConfigRecords(runtime.root).catch(() => [] as GroupSessionConfigRecord[])
+    if (checkoutInitial.length > 0) {
+      await this.cacheGroupRecords(checkoutInitial, runtime.groupRecordsRoot)
+    }
+    const hasPending = await this.drainGroupMutations(runtime)
     const [cached, outbox, checkout] = await Promise.all([
       readGroupSessionConfigRecords(runtime.groupRecordsRoot),
       readGroupSessionConfigRecords(runtime.groupOutboxRoot),
       readGroupSessionConfigRecords(runtime.root).catch(() => [] as GroupSessionConfigRecord[]),
     ])
-    if (checkout.length > 0) {
-      await this.cacheGroupRecords(checkout, runtime.groupRecordsRoot)
-    }
     const merged = unionGroupSessionConfigRecords(cached, checkout, outbox)
     const resolved = await resolveGroupSessionConfigs(merged, runtime.groupTrust)
     await this.options.groupSessions.applySyncedConfigs(runtime.root, resolved)
-    return this.drainGroupMutations(runtime)
+    return hasPending
   }
   notifyGroupSessionChanged(root: string): void {
     if (this.closed || !this.options.groupSessions) return
@@ -1001,6 +1003,8 @@ export class WorkspaceSyncService {
   async enable(root: string): Promise<void> {
     const runtime = await this.ensure(root, true)
     if (!runtime) throw new Error('Workspace enrollment did not complete.')
+    this.reconcilePeers(runtime)
+    runtime.scheduler.start()
     runtime.scheduler.request('enrollment')
     await runtime.scheduler.whenIdle()
     if (runtime.status.error) throw new Error(runtime.status.error)
@@ -1014,6 +1018,8 @@ export class WorkspaceSyncService {
   async syncNow(root: string): Promise<void> {
     const runtime = await this.ensure(root, true)
     if (!runtime) throw new Error('Workspace synchronization is unavailable.')
+    this.reconcilePeers(runtime)
+    runtime.scheduler.start()
     runtime.scheduler.request('manual')
     await runtime.scheduler.whenIdle()
     if (runtime.status.error) throw new Error(runtime.status.error)
@@ -1454,18 +1460,18 @@ export class WorkspaceSyncService {
   async close(): Promise<void> {
     this.closed = true
     this.lifetime.abort(new Error('Workspace synchronization is closed.'))
-    await Promise.all([...this.starting.values()])
+    await Promise.allSettled([...this.starting.values()])
     for (const runtime of this.runtimes.values()) {
       runtime.closed = true
       clearTimeout(runtime.refreshTimer)
       for (const watcher of runtime.recordWatchers) watcher.close()
       runtime.connectionAbort.abort()
-      await Promise.all([...runtime.recoveredOwners].map((id) => this.options.devices.disconnectOwner(runtime.root, id)))
+      await Promise.allSettled([...runtime.recoveredOwners].map((id) => this.options.devices.disconnectOwner(runtime.root, id)))
       runtime.recoveredOwners.clear()
       await runtime.scheduler.stop()
       await runtime.peers.close()
       await runtime.control.close()
-      await Promise.all([...runtime.network])
+      await Promise.allSettled([...runtime.network])
       await runtime.settings.close()
       await runtime.refreshWork?.catch(() => undefined)
       await runtime.store.close()
