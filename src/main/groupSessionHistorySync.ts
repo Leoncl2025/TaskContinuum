@@ -254,13 +254,36 @@ function mergeDeliveries(
   return [...byHandle.values()].slice(0, GROUP_SESSION_LIMITS.maxParticipants)
 }
 
+function deliveriesOverlap(
+  left: readonly GroupMessageDelivery[],
+  right: readonly GroupMessageDelivery[],
+): boolean {
+  if (!left.length || !right.length) return false
+  const leftIds = new Set<string>()
+  for (const d of left) {
+    leftIds.add(d.messageId)
+    if (d.turnId) leftIds.add(d.turnId)
+  }
+  for (const d of right) {
+    if (leftIds.has(d.messageId) || (d.turnId && leftIds.has(d.turnId))) {
+      return true
+    }
+  }
+  return false
+}
+
 function isSyntheticRehydratedId(groupId: GroupSessionId, msg: GroupSessionMessage): boolean {
   const actorKey = senderIdentityKey(msg.sender)
+  const legacyKey = `${actorKey}:${normalizeComparableText(msg.text)}:${(msg.images ?? []).map((i) => i.id).join(',')}`
   return msg.id === deterministicGroupUuid(`${groupId}:rehydrated-seq:${msg.seq}:${actorKey}`)
+    || msg.id === deterministicGroupUuid(`${groupId}:legacy-env:${legacyKey}`)
     || msg.id === deterministicGroupUuid(`${groupId}:context-seq:${msg.seq}:${actorKey}`)
+    || msg.id === deterministicGroupUuid(`${groupId}:context:${actorKey}:${normalizeComparableText(msg.text)}`)
 }
 
 interface RehydratedEnvelopeEntry {
+  id: string
+  hasExplicitId: boolean
   seq: number
   createdAt: string
   sender: GroupMessageSender
@@ -270,6 +293,7 @@ interface RehydratedEnvelopeEntry {
 }
 
 interface ContextLineEntry {
+  id: string
   seq: number
   createdAt: string
   sender: GroupMessageSender
@@ -277,6 +301,7 @@ interface ContextLineEntry {
 }
 
 interface AgentReplyCandidate {
+  parentMessageId: string
   parentSeq: number
   participant: GroupSessionParticipant
   turnId: string
@@ -297,8 +322,8 @@ export function reconcileGroupHistorySnapshot(
     messages: group.messages,
   })
 
-  const envelopeBySeq = new Map<number, RehydratedEnvelopeEntry>()
-  const contextBySeq = new Map<number, ContextLineEntry>()
+  const envelopeById = new Map<string, RehydratedEnvelopeEntry>()
+  const contextByKey = new Map<string, ContextLineEntry>()
   const replyCandidates: AgentReplyCandidate[] = []
   const seenReplyKeys = new Set<string>()
   const activeTargetsByKey = new Map<string, AgentHostTarget>()
@@ -327,11 +352,13 @@ export function reconcileGroupHistorySnapshot(
         for (const match of parsed.unreadContextBlock.matchAll(UNREAD_CONTEXT_LINE_REGEX)) {
           const ctxSeq = Number.parseInt(match[1], 10)
           if (!Number.isSafeInteger(ctxSeq) || ctxSeq <= 0 || ctxSeq >= parsed.seq) continue
-          if (contextBySeq.has(ctxSeq)) continue
           const ctxSender = resolveSenderFromLabel(match[2], group.participants, participant, group.taskId)
           const ctxText = match[3].trim()
           if (!ctxText) continue
-          contextBySeq.set(ctxSeq, {
+          const ctxKey = `${senderIdentityKey(ctxSender)}:${normalizeComparableText(ctxText)}`
+          if (contextByKey.has(ctxKey)) continue
+          contextByKey.set(ctxKey, {
+            id: deterministicGroupUuid(`${group.id}:context:${ctxKey}`),
             seq: ctxSeq,
             createdAt: turnStartedAt,
             sender: ctxSender,
@@ -345,6 +372,8 @@ export function reconcileGroupHistorySnapshot(
         ? ''
         : parsed.currentMessageText
       const sender = resolveSenderFromLabel(parsed.senderLabel, group.participants, participant, group.taskId)
+      const legacyKey = `${senderIdentityKey(sender)}:${normalizeComparableText(cleanedBody)}:${images.map((i) => i.id).join(',')}`
+      const envelopeId = parsed.messageId ?? deterministicGroupUuid(`${group.id}:legacy-env:${legacyKey}`)
 
       let deliveryState: GroupDeliveryState
       let reason: string | undefined
@@ -369,6 +398,7 @@ export function reconcileGroupHistorySnapshot(
           if (!seenReplyKeys.has(replyKey)) {
             seenReplyKeys.add(replyKey)
             replyCandidates.push({
+              parentMessageId: envelopeId,
               parentSeq: parsed.seq,
               participant: structuredClone(participant),
               turnId: turn.id,
@@ -385,16 +415,18 @@ export function reconcileGroupHistorySnapshot(
         handle: participant.handle,
         taskId: participant.taskId,
         target: structuredClone(participant.target),
-        messageId: validTurnUuid ?? deterministicGroupUuid(`${group.id}:seq:${parsed.seq}:delivery:${participant.handle}`),
+        messageId: validTurnUuid ?? deterministicGroupUuid(`${group.id}:msg:${envelopeId}:delivery:${participant.handle}`),
         state: deliveryState,
         ...(validTurnUuid ? { turnId: validTurnUuid } : {}),
         ...(reason ? { reason } : {}),
         updatedAt,
       }
 
-      const existingEnv = envelopeBySeq.get(parsed.seq)
+      const existingEnv = envelopeById.get(envelopeId)
       if (!existingEnv) {
-        envelopeBySeq.set(parsed.seq, {
+        envelopeById.set(envelopeId, {
+          id: envelopeId,
+          hasExplicitId: Boolean(parsed.messageId),
           seq: parsed.seq,
           createdAt: turnStartedAt,
           sender,
@@ -421,12 +453,44 @@ export function reconcileGroupHistorySnapshot(
   }
 
   // ── 2. Merge peer batches (Layer 2) with local messages ──
-  const merged: GroupSessionMessage[] = structuredClone(group.messages)
+  const merged: GroupSessionMessage[] = []
+  for (const localMsg of group.messages) {
+    const duplicate = merged.find((item) =>
+      item.id === localMsg.id
+      || deliveriesOverlap(item.deliveries, localMsg.deliveries)
+      || (
+        isSyntheticRehydratedId(group.id, item)
+        && isSyntheticRehydratedId(group.id, localMsg)
+        && sameActor(item.sender, localMsg.sender)
+        && textsMatchOrTruncated(item.text, localMsg.text)
+        && Math.abs(Date.parse(item.createdAt) - Date.parse(localMsg.createdAt)) <= 5_000
+      ),
+    )
+    if (duplicate) {
+      if (isSyntheticRehydratedId(group.id, duplicate) && !isSyntheticRehydratedId(group.id, localMsg)) {
+        duplicate.id = localMsg.id
+        duplicate.sender = structuredClone(localMsg.sender)
+      }
+      duplicate.deliveries = mergeDeliveries(duplicate.deliveries, localMsg.deliveries)
+      if (!duplicate.images?.length && localMsg.images?.length) {
+        duplicate.images = structuredClone(localMsg.images)
+      }
+    } else {
+      merged.push(structuredClone(localMsg))
+    }
+  }
 
   for (const batch of peerMessageBatches) {
     for (const incoming of batch) {
       const byId = merged.find((item) => item.id === incoming.id)
       if (byId) {
+        if (byId.sender.kind === 'user' && incoming.sender.kind === 'user') {
+          byId.sender = {
+            ...byId.sender,
+            ...(byId.sender.machineName ? {} : incoming.sender.machineName ? { machineName: incoming.sender.machineName } : {}),
+            ...(byId.sender.clientId ? {} : incoming.sender.clientId ? { clientId: incoming.sender.clientId } : {}),
+          }
+        }
         byId.deliveries = mergeDeliveries(byId.deliveries, incoming.deliveries)
         if (!byId.images?.length && incoming.images?.length) {
           byId.images = structuredClone(incoming.images)
@@ -460,13 +524,15 @@ export function reconcileGroupHistorySnapshot(
       }
 
       const syntheticMatch = merged.find((item) =>
-        isSyntheticRehydratedId(group.id, item)
-        && item.seq === incoming.seq
-        && sameActor(item.sender, incoming.sender)
-        && (
-          textsMatchOrTruncated(item.text, incoming.text)
-          || (!incoming.text.trim() && IMAGE_PLACEHOLDER_ONLY_REGEX.test(item.text.trim()))
-          || (Boolean(item.images?.length) && Boolean(incoming.images?.length))
+        deliveriesOverlap(item.deliveries, incoming.deliveries)
+        || (
+          isSyntheticRehydratedId(group.id, item)
+          && sameActor(item.sender, incoming.sender)
+          && (
+            textsMatchOrTruncated(item.text, incoming.text)
+            || (!incoming.text.trim() && IMAGE_PLACEHOLDER_ONLY_REGEX.test(item.text.trim()))
+            || (Boolean(item.images?.length) && Boolean(incoming.images?.length))
+          )
         ),
       )
       if (syntheticMatch) {
@@ -490,21 +556,32 @@ export function reconcileGroupHistorySnapshot(
     }
   }
 
-  // ── 3. Merge Layer 1 reconstructed envelopes into merged list ──
-  const sortedEnvelopes = [...envelopeBySeq.values()].sort((a, b) => a.seq - b.seq)
+  // ── 3. Merge Layer 1 reconstructed envelopes into merged list (keyed by stable ID, never seq!) ──
+  const sortedEnvelopes = [...envelopeById.values()].sort((a, b) =>
+    (a.seq - b.seq) || (Date.parse(a.createdAt) - Date.parse(b.createdAt)) || a.id.localeCompare(b.id),
+  )
   for (const env of sortedEnvelopes) {
     const existing = merged.find((item) =>
-      (item.seq === env.seq && sameActor(item.sender, env.sender))
+      item.id === env.id
+      || deliveriesOverlap(item.deliveries, env.deliveries)
+      || (
+        !env.hasExplicitId
+        && isSyntheticRehydratedId(group.id, item)
+        && sameActor(item.sender, env.sender)
+        && textsMatchOrTruncated(item.text, env.text)
+      )
       || (
         env.sender.kind === 'session'
         && item.sender.kind === 'session'
         && item.sender.handle === env.sender.handle
         && textsMatchOrTruncated(item.text, env.text)
-        && Math.abs(item.seq - env.seq) <= 2
       ),
     )
 
     if (existing) {
+      if (env.hasExplicitId && isSyntheticRehydratedId(group.id, existing)) {
+        existing.id = env.id
+      }
       existing.deliveries = mergeDeliveries(existing.deliveries, env.deliveries)
       if (!existing.images?.length && env.images.length > 0) {
         existing.images = structuredClone(env.images)
@@ -528,7 +605,7 @@ export function reconcileGroupHistorySnapshot(
       : mentionResolution.handles
 
     const candidateMessage = groupSessionMessageSchema.safeParse({
-      id: deterministicGroupUuid(`${group.id}:rehydrated-seq:${env.seq}:${senderIdentityKey(env.sender)}`),
+      id: env.id,
       seq: env.seq,
       createdAt: env.createdAt,
       sender: env.sender,
@@ -544,27 +621,25 @@ export function reconcileGroupHistorySnapshot(
   }
 
   // ── 4. Fill missing earlier messages from Unread group context blocks ──
-  const sortedContext = [...contextBySeq.values()].sort((a, b) => a.seq - b.seq)
+  const sortedContext = [...contextByKey.values()].sort((a, b) => a.seq - b.seq)
   for (const ctx of sortedContext) {
     const alreadyPresent = merged.some((item) =>
-      item.seq === ctx.seq
-      || (sameActor(item.sender, ctx.sender) && textsMatchOrTruncated(ctx.text, item.text) && Math.abs(item.seq - ctx.seq) <= 2),
+      item.id === ctx.id
+      || (sameActor(item.sender, ctx.sender) && textsMatchOrTruncated(ctx.text, item.text)),
     )
     if (alreadyPresent) continue
 
-    // Check if one of the full agent reply candidates matches this context line so we use its untruncated body & UUID.
     const matchingReply = ctx.sender.kind === 'session'
       ? replyCandidates.find((cand) =>
           cand.participant.handle === (ctx.sender as Extract<GroupMessageSender, { kind: 'session' }>).handle
-          && cand.parentSeq < ctx.seq
           && textsMatchOrTruncated(ctx.text, cand.text),
         )
       : undefined
 
     const effectiveText = matchingReply ? matchingReply.text : ctx.text
-    const effectiveId = matchingReply
-      ? matchingReply.replyMessageId
-      : deterministicGroupUuid(`${group.id}:context-seq:${ctx.seq}:${senderIdentityKey(ctx.sender)}`)
+    const effectiveId = matchingReply ? matchingReply.replyMessageId : ctx.id
+    if (merged.some((item) => item.id === effectiveId)) continue
+
     const effectiveSender: GroupMessageSender = matchingReply
       ? {
           kind: 'session',
@@ -606,7 +681,6 @@ export function reconcileGroupHistorySnapshot(
       || (
         item.sender.kind === 'session'
         && item.sender.handle === reply.participant.handle
-        && item.seq > reply.parentSeq
         && textsMatchOrTruncated(item.text, reply.text)
       ),
     )
@@ -623,10 +697,14 @@ export function reconcileGroupHistorySnapshot(
       continue
     }
 
+    const parentMsg = merged.find((m) => m.id === reply.parentMessageId)
+      ?? merged.find((m) => m.deliveries.some((d) => d.turnId === reply.turnId || d.messageId === reply.turnId))
+      ?? merged.find((m) => m.seq === reply.parentSeq)
+    const baseSeq = parentMsg?.seq ?? reply.parentSeq
+
     const occupiedSeqs = new Set(merged.map((m) => m.seq))
-    let assignedSeq = reply.parentSeq + 1
+    let assignedSeq = baseSeq + 1
     while (occupiedSeqs.has(assignedSeq)) {
-      // Check if an unoccupied gap exists before the next prompt, otherwise place right after parentSeq and let monotonic pass shift if needed.
       const blocker = merged.find((m) => m.seq === assignedSeq)
       if (blocker && Date.parse(blocker.createdAt) > Date.parse(reply.createdAt)) {
         break
@@ -634,7 +712,6 @@ export function reconcileGroupHistorySnapshot(
       assignedSeq++
     }
 
-    const parentMsg = merged.find((m) => m.seq === reply.parentSeq)
     const mentions = extractGroupMentions(reply.text, group.participants, {
       allowImplicitAll: false,
       excludeHandle: reply.participant.handle,

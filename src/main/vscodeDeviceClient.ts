@@ -28,6 +28,7 @@ const peerGroupSessionMessagesResponseSchema = z.object({
   deviceId: z.uuid(),
   groupId: groupSessionIdSchema,
   messages: z.array(groupSessionMessageSchema).max(GROUP_SESSION_LIMITS.maxMessagesPerGroup),
+  nextCursor: z.number().int().positive().max(GROUP_SESSION_LIMITS.maxMessagesPerGroup).optional(),
 }).strict()
 
 const peerSchema = z.object({ id: z.uuid(), root: z.string().min(1), invitation: deviceInvitationSchema,
@@ -310,33 +311,44 @@ export class VSCodeDeviceClient {
     const enabledPeers = this.peers.filter((item) => item.root === canonical && item.enabled)
     if (!enabledPeers.length) return []
     const batches = await Promise.all(enabledPeers.map(async (peer) => {
-      const deadline = AbortSignal.timeout(REMOTE_SESSION_DISCOVERY_TIMEOUT_MS)
       try {
+        const connectDeadline = AbortSignal.timeout(REMOTE_SESSION_DISCOVERY_TIMEOUT_MS)
         const pending = this.connecting.get(peer.id)
-        if (pending) await abortable(pending, deadline)
+        if (pending) await abortable(pending, connectDeadline)
         if (!this.active.has(peer.id)) {
           const warming = this.ensure(peer)
           void warming.catch(() => undefined)
-          await abortable(warming, deadline)
+          await abortable(warming, connectDeadline)
         }
-        const active = this.active.get(peer.id)!
-        this.currentPeer(peer, active)
-        const signal = AbortSignal.any([active.abort.signal, deadline])
-        const response = peerGroupSessionMessagesResponseSchema.parse(
-          await deviceRequest(
-            active.tunnel.port,
-            peer.invitation.port,
-            peer.invitation.token,
-            '/device/group-sessions/messages',
-            { groupId: validGroupId },
-            signal,
-          ),
-        )
-        this.currentPeer(peer, active)
-        if (response.ownerId !== peer.invitation.ownerId || response.deviceId !== peer.invitation.id || response.groupId !== validGroupId) {
-          throw new Error('Device identity changed.')
+        const collected: GroupSessionMessage[] = []
+        let cursor: number | undefined = 0
+        for (let pageIndex = 0; pageIndex < 32 && cursor !== undefined; pageIndex++) {
+          const active = this.active.get(peer.id)!
+          this.currentPeer(peer, active)
+          const pageSignal = AbortSignal.any([active.abort.signal, AbortSignal.timeout(10_000)])
+          const response = peerGroupSessionMessagesResponseSchema.parse(
+            await deviceRequest(
+              active.tunnel.port,
+              peer.invitation.port,
+              peer.invitation.token,
+              '/device/group-sessions/messages',
+              cursor > 0 ? { groupId: validGroupId, cursor } : { groupId: validGroupId },
+              pageSignal,
+            ),
+          )
+          this.currentPeer(peer, active)
+          if (response.ownerId !== peer.invitation.ownerId || response.deviceId !== peer.invitation.id || response.groupId !== validGroupId) {
+            throw new Error('Device identity changed.')
+          }
+          collected.push(...response.messages)
+          if (collected.length >= GROUP_SESSION_LIMITS.maxMessagesPerGroup) {
+            break
+          }
+          cursor = response.nextCursor !== undefined && response.nextCursor > cursor
+            ? response.nextCursor
+            : undefined
         }
-        return response.messages
+        return collected.slice(-GROUP_SESSION_LIMITS.maxMessagesPerGroup)
       } catch {
         return []
       }

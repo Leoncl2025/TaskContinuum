@@ -1,37 +1,36 @@
 # Automatic workspace links
 
-Task Continuum can synchronize public device identities, recipient-bound
-invitations, session bindings and typed remote settings through the workspace's
-existing Git upstream. Task documents retain the fixed AgentDesk-compatible
-format; their checker is owned by TaskCon.
+Task Continuum synchronizes public device identities, recipient-bound
+invitations, session bindings, group session configurations and typed remote
+settings through the workspace's existing Git upstream. Task documents retain
+the fixed AgentDesk-compatible format; their checker is owned by TaskCon.
 
-## Enable
+## Automatic activation
 
-1. Open the repository root as a task workspace. Its current branch must track
-   one existing remote branch; no `main` or remote URL is guessed.
-2. Open **Remote devices** in the activity bar.
-3. Sign in to the same owner account for the private Dev Tunnel on each device.
-4. Under **Automatic workspace links**, select **Enable automatic links** and
-   read the native consent dialog. Do this on existing B/C before enrolling A.
+1. Open a Git repository root (or tracked workspace directory) whose current
+   branch tracks an existing remote branch; no `main` or remote URL is guessed.
+2. **Automatic workspace links** is enabled by default without a separate
+   consent popup or `Off` / `Pause` toggle. Opening a valid Git workspace
+   starts synchronization in the background without blocking task document reads.
+3. Open **Remote devices** in the activity bar and sign in to the same owner
+   account for the private Dev Tunnel on each device that publishes sessions.
 
-Consent covers publishing the public metadata and using immutable Agent Host bindings,
-automatic metadata exchange with signed devices in this shared repository, and
-read and send access to previously owner-confirmed linked sessions, plus explicit
-native session creation and assignment in this shared workspace. Write access
-includes association; there is no additional per-device session-link permission.
+Automatic workspace links publishes public `.taskcontinuum/` metadata, uses
+immutable Agent Host bindings, exchanges signed device metadata in the shared
+repository, and grants read and send access to linked sessions in this shared
+workspace, plus explicit native session creation and assignment. Write access
+includes association; there is no additional per-device session-link switch.
 Existing read-only grants for active enrolled devices are upgraded on reconciliation,
 including after restart. Other workspaces and revoked devices are not granted access.
 Linking does not automatically create a session or send a prompt, grant OS shell
-access, approve tools, or generate owner receipts from remote binding data.
-Manual pairing, identity/invitation file exchange and per-device access switches
-are no longer part of the UI. Pause, disconnect and device revocation remain available.
+access, or bypass native tool approvals on the execution machine.
+Manual pairing, identity/invitation file exchange, `Pause`/`Off` states and
+per-device access switches are not part of the UI; device disconnection and
+explicit device revocation remain available.
 
-An unconfigured workspace only reads its documents. Session binding reads and
-writes require enabling the immutable backend; there is no legacy fallback.
-Opening a workspace or
-canceling the native dialog does not create Git enrollment or publish keys.
-Pause stops automatic synchronization and workspace connections; it does not
-fall back to the archived binding file.
+A non-Git folder without an upstream still reads its task documents normally, while
+session binding reads and writes require the immutable Git-backed backend; there is
+no legacy `session-bindings.json` fallback.
 
 ## Switching branches
 

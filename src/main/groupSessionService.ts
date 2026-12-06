@@ -87,10 +87,12 @@ const pendingGroupConfigMutationSchema = z.discriminatedUnion('action', [
 
 export type PendingGroupConfigMutation = z.infer<typeof pendingGroupConfigMutationSchema>
 
+const MAX_PENDING_CONFIG_MUTATIONS = 512
+
 const workspaceGroupDocumentSchema = z.object({
   schemaVersion: z.literal(1),
   groups: z.array(groupSessionRecordSchema).max(GROUP_SESSION_LIMITS.maxGroupsPerWorkspace),
-  pendingConfigMutations: z.array(pendingGroupConfigMutationSchema).max(512).optional(),
+  pendingConfigMutations: z.array(pendingGroupConfigMutationSchema).max(4096).optional(),
 }).strict()
 
 function toSyncedGroupConfig(group: GroupSessionRecord): SyncedGroupSessionConfig {
@@ -99,7 +101,7 @@ function toSyncedGroupConfig(group: GroupSessionRecord): SyncedGroupSessionConfi
     taskId: group.taskId,
     title: group.title,
     createdAt: group.createdAt,
-    updatedAt: group.updatedAt,
+    updatedAt: group.configUpdatedAt ?? group.createdAt,
     participants: group.participants.map((member) => ({
       handle: member.handle,
       taskId: member.taskId,
@@ -245,7 +247,13 @@ export class GroupSessionService {
         try {
           const raw = await readJsonBounded(filePath, GROUP_SESSION_LIMITS.maxStorageBytes)
           const parsed = workspaceGroupDocumentSchema.parse(raw)
-          pendingConfigMutations = parsed.pendingConfigMutations ? structuredClone(parsed.pendingConfigMutations) : []
+          const rawMutations = parsed.pendingConfigMutations ? structuredClone(parsed.pendingConfigMutations) : []
+          if (rawMutations.length > MAX_PENDING_CONFIG_MUTATIONS) {
+            pendingConfigMutations = rawMutations.slice(-MAX_PENDING_CONFIG_MUTATIONS)
+            recovered = true
+          } else {
+            pendingConfigMutations = rawMutations
+          }
           const timestamp = this.isoNow()
           groups = parsed.groups.map((group) => ({
             ...group,
@@ -582,6 +590,7 @@ export class GroupSessionService {
         title: defaultTitle.slice(0, GROUP_SESSION_LIMITS.maxTitleLength),
         createdAt: now,
         updatedAt: now,
+        configUpdatedAt: now,
         nextSeq: 1,
         participants,
         messages: [],
@@ -609,6 +618,7 @@ export class GroupSessionService {
       const now = this.isoNow()
       group.title = request.title.trim()
       group.updatedAt = now
+      group.configUpdatedAt = now
       this.enqueueConfigMutation(state, {
         mutationId: randomUUID(),
         queuedAt: now,
@@ -639,6 +649,7 @@ export class GroupSessionService {
       const now = this.isoNow()
       group.participants = participants
       group.updatedAt = now
+      group.configUpdatedAt = now
       this.enqueueConfigMutation(state, {
         mutationId: randomUUID(),
         queuedAt: now,
@@ -685,6 +696,7 @@ export class GroupSessionService {
       let seeded = false
       const now = this.isoNow()
       for (const group of state.groups) {
+        if (state.pendingConfigMutations.length >= MAX_PENDING_CONFIG_MUTATIONS) break
         if (!knownGroupIds.has(group.id) && !queuedIds.has(group.id)) {
           state.pendingConfigMutations.push({
             mutationId: randomUUID(),
@@ -755,6 +767,7 @@ export class GroupSessionService {
             title: synced.title,
             createdAt: synced.createdAt,
             updatedAt: synced.updatedAt,
+            configUpdatedAt: synced.updatedAt,
             nextSeq: 1,
             participants: synced.participants.map((member) => ({
               handle: member.handle,
@@ -770,8 +783,8 @@ export class GroupSessionService {
         }
 
         const syncedUpdatedMs = Date.parse(synced.updatedAt)
-        const existingUpdatedMs = Date.parse(existing.updatedAt)
-        if (Number.isFinite(syncedUpdatedMs) && Number.isFinite(existingUpdatedMs) && syncedUpdatedMs < existingUpdatedMs) {
+        const existingConfigMs = Date.parse(existing.configUpdatedAt ?? existing.createdAt)
+        if (Number.isFinite(syncedUpdatedMs) && Number.isFinite(existingConfigMs) && syncedUpdatedMs < existingConfigMs) {
           continue
         }
 
@@ -780,6 +793,7 @@ export class GroupSessionService {
           const onboardingBaselineSeq = Math.max(0, existing.nextSeq - 1 - 5)
           existing.taskId = synced.taskId
           existing.title = synced.title
+          existing.configUpdatedAt = synced.updatedAt
           if (Date.parse(synced.updatedAt) > Date.parse(existing.updatedAt)) {
             existing.updatedAt = synced.updatedAt
           }
@@ -949,8 +963,11 @@ export class GroupSessionService {
       // Not recorded in local collaboration ledger; inspect native session next.
     }
 
+    const wasUncertain = initialDelivery.state === 'uncertain' || priorCollabStatus?.state === 'uncertain'
     let nativeCompletedTurn: Turn | undefined
+    let nativeConfirmedOnEarlierPage = false
     let nativeTurnActive = false
+    let provenAbsentOnNative = false
     {
       let release: (() => void) | undefined
       let timer: ReturnType<typeof setTimeout> | undefined
@@ -960,18 +977,38 @@ export class GroupSessionService {
         await Promise.race([
           connection.open(),
           new Promise<never>((_, reject) => {
-            timer = setTimeout(() => reject(new Error('Native check timed out.')), 4_000)
+            timer = setTimeout(() => reject(new Error('Native check timed out.')), 6_000)
             timer.unref?.()
           }),
         ])
-        const chat = connection.view.chat
+        let chat = connection.view.chat
         if (chat?.activeTurn?.id === priorTurnId) {
           nativeTurnActive = true
         } else {
           nativeCompletedTurn = chat?.turns.find((turn) => turn.id === priorTurnId)
+          if (!nativeCompletedTurn && typeof (connection as Partial<AgentHostConnection>).containsTurn === 'function') {
+            const existsInHistory = await Promise.race([
+              connection.containsTurn(priorTurnId),
+              new Promise<never>((_, reject) => {
+                const histTimer = setTimeout(() => reject(new Error('History check timed out.')), 8_000)
+                histTimer.unref?.()
+              }),
+            ])
+            chat = connection.view.chat
+            if (existsInHistory) {
+              nativeCompletedTurn = chat?.turns.find((turn) => turn.id === priorTurnId)
+              if (!nativeCompletedTurn) {
+                nativeConfirmedOnEarlierPage = true
+              }
+            } else {
+              provenAbsentOnNative = true
+            }
+          } else if (!nativeCompletedTurn && !connection.view.history?.hasMore) {
+            provenAbsentOnNative = Boolean(chat)
+          }
         }
       } catch {
-        // Best-effort check before retrying.
+        // Unable to verify full native history right now.
       } finally {
         if (timer) clearTimeout(timer)
         release?.()
@@ -1013,13 +1050,18 @@ export class GroupSessionService {
       const now = this.isoNow()
 
       if (
-        nativeCompletedTurn
-        && nativeCompletedTurn.state !== ('cancelled' as TurnState)
-        && nativeCompletedTurn.state !== ('error' as TurnState)
+        (nativeCompletedTurn
+          && nativeCompletedTurn.state !== ('cancelled' as TurnState)
+          && nativeCompletedTurn.state !== ('error' as TurnState))
+        || nativeConfirmedOnEarlierPage
       ) {
-        const replyText = delivery.explicitPost ? '' : extractMarkdownReply(nativeCompletedTurn.responseParts)
+        const replyText = (delivery.explicitPost || !nativeCompletedTurn)
+          ? ''
+          : extractMarkdownReply(nativeCompletedTurn.responseParts)
         const silent = !delivery.explicitPost && (!replyText || isSilentGroupAck(replyText))
-        delivery.state = silent ? 'listened' : 'replied'
+        delivery.state = nativeConfirmedOnEarlierPage && !nativeCompletedTurn
+          ? 'replied'
+          : (silent ? 'listened' : 'replied')
         delivery.turnId = priorTurnId
         delivery.reason = undefined
         delivery.updatedAt = now
@@ -1061,6 +1103,15 @@ export class GroupSessionService {
         await this.persistState(state)
         this.notifyChanged(canonical)
         return { groupSnapshot: structuredClone(group), dispatch: undefined }
+      }
+
+      // If the original delivery was uncertain and we could not positively confirm absence across full Native history,
+      // preserve the original delivery ID and refuse to mint a new UUID that could cause duplicate execution.
+      if (wasUncertain && !provenAbsentOnNative) {
+        throw new CollaborationError(
+          'CONFLICT',
+          'Cannot verify whether the previous uncertain delivery already ran because the member session or its earlier history is unavailable. Inspect the member session before sending a new message.',
+        )
       }
 
       const freshDeliveryId = randomUUID()

@@ -1169,4 +1169,440 @@ describe('Single-Track Envelope Group Sessions service', () => {
     expect(resolved.deleted.has(room.id)).toBe(true)
     expect(resolved.active[room.id]).toBeUndefined()
   })
+
+  it('verifies earlier Native history pages on uncertain Retry without re-sending, and preserves original delivery ID when host is unreachable', async () => {
+    const f = await createMultiSessionGroupFixture()
+    const svc1 = f.createService()
+    const room = await svc1.create(f.workspaceRoot, {
+      taskId: 'T-0002',
+      title: 'Paged History Retry Room',
+      participants: [{ handle: 'dev', taskId: 'T-0002', target: f.devTarget, label: 'Dev Session' }],
+    })
+    await svc1.close()
+
+    // 1. Place the completed delivery turn on an EARLIER Native history page (pushed out of page 1 by later turns)
+    const olderDeliveryId = randomUUID()
+    const msgId = randomUUID()
+    const envelopeText = formatGroupSingleTrackEnvelope({
+      group: room,
+      recipient: room.participants[0],
+      unreadContext: [],
+      currentMessage: { id: msgId, seq: 1, sender: { kind: 'user', displayName: 'Leon' }, text: '@dev execute once' },
+    })
+    f.hostDev.action({
+      type: 'chat/turnStarted',
+      turnId: olderDeliveryId,
+      startedAt: '2026-12-06T10:00:00.000Z',
+      message: { text: envelopeText, origin: { kind: 'user' as never } },
+    })
+    f.hostDev.action({
+      type: 'chat/responsePart',
+      turnId: olderDeliveryId,
+      part: { id: 'older-ans', kind: 'markdown', content: 'Executed on older page.' },
+    })
+    f.hostDev.action({ type: 'chat/turnComplete', turnId: olderDeliveryId, duration: 15 })
+
+    // Add 3 unrelated turns and window page 1 down to ONLY the last 1 turn so olderDeliveryId is ONLY on an older page!
+    for (let i = 0; i < 3; i++) {
+      const fillerId = randomUUID()
+      f.hostDev.action({
+        type: 'chat/turnStarted',
+        turnId: fillerId,
+        startedAt: `2026-12-06T10:0${i + 1}:00.000Z`,
+        message: { text: `Unrelated 1-on-1 turn ${i}`, origin: { kind: 'user' as never } },
+      })
+      f.hostDev.action({ type: 'chat/turnComplete', turnId: fillerId, duration: 5 })
+    }
+    f.hostDev.historyWindow(1, 5)
+
+    const hash = (await import('node:crypto')).createHash('sha256').update(f.canonicalWorkspace).digest('hex')
+    const storageFile = join(f.dataDir, 'group-sessions', `${hash}.json`)
+    const now = new Date().toISOString()
+    await writeFile(storageFile, JSON.stringify({
+      schemaVersion: 1,
+      groups: [{
+        ...room,
+        nextSeq: 2,
+        messages: [{
+          id: msgId,
+          seq: 1,
+          createdAt: now,
+          sender: { kind: 'user', displayName: 'Leon' },
+          text: '@dev execute once',
+          mentions: ['dev'],
+          hop: 0,
+          deliveries: [{
+            handle: 'dev',
+            taskId: 'T-0002',
+            target: f.devTarget,
+            messageId: olderDeliveryId,
+            state: 'dispatching',
+            updatedAt: now,
+          }],
+        }],
+      }],
+    }, null, 2))
+
+    // Use a fresh profile/connection pool so page 1 genuinely lacks olderDeliveryId until containsTurn fetches earlier pages!
+    const freshDataDir = join(f.workspaceRoot, '..', 'paged-retry-profile')
+    await mkdir(join(freshDataDir, 'group-sessions'), { recursive: true })
+    await writeFile(join(freshDataDir, 'group-sessions', `${hash}.json`), await (await import('node:fs/promises')).readFile(storageFile, 'utf8'))
+
+    let allowConnect = true
+    const freshConns = new Map<string, AgentHostConnection>()
+    const freshAgentHosts = {
+      authorize: async () => {},
+      connection: async (_wsRoot: string, target: AgentHostTarget) => {
+        if (!allowConnect) throw new Error('Host temporarily unreachable')
+        const k = agentHostKey(target)
+        let c = freshConns.get(k)
+        if (!c) {
+          c = new AgentHostConnection(target, join(freshDataDir, `conn-${freshConns.size}`), (s) => connectLocalAgentHost(f.hostDev.endpoint, s), true)
+          freshConns.set(k, c)
+          cleanups.push(() => c!.close())
+        }
+        return c
+      },
+      hasConsent: async () => true,
+      local: { list: async () => ({ sessions: [], warnings: [] }) },
+    }
+    const freshCollab = new SessionCollaborationService({
+      directory: freshDataDir,
+      agentHosts: freshAgentHosts,
+      devices: { list: async () => [] },
+      identity: async () => f.owner,
+    })
+    cleanups.push(() => freshCollab.close())
+    const svc2 = new GroupSessionService({
+      directory: freshDataDir,
+      collaboration: freshCollab,
+      agentHosts: freshAgentHosts,
+      identity: async () => f.owner,
+    })
+    cleanups.push(() => svc2.close())
+
+    // Case A: While host is unreachable, Retry on an uncertain delivery MUST refuse to mint a new UUID or re-send!
+    allowConnect = false
+    await expect(svc2.resumeDelivery(f.workspaceRoot, {
+      groupId: room.id,
+      messageId: msgId,
+      handle: 'dev',
+    })).rejects.toMatchObject({ code: 'CONFLICT' })
+    expect((await svc2.get(f.workspaceRoot, room.id))!.messages[0].deliveries[0].messageId).toBe(olderDeliveryId)
+    expect(f.hostDev.dispatches).toHaveLength(0)
+
+    // Case B: Once host is reachable, Retry pages back through Native history, finds olderDeliveryId, adopts reply, and sends 0 turns!
+    allowConnect = true
+    const adopted = await svc2.resumeDelivery(f.workspaceRoot, {
+      groupId: room.id,
+      messageId: msgId,
+      handle: 'dev',
+    })
+    expect(f.hostDev.dispatches).toHaveLength(0)
+    expect(adopted.messages[0].deliveries[0].state).toBe('replied')
+    expect(adopted.messages[0].deliveries[0].messageId).toBe(olderDeliveryId)
+    expect(adopted.messages[1].text).toBe('Executed on older page.')
+  })
+
+  it('converges remote group rename even after local chat activity advances updatedAt, and caps seed queue at 512', async () => {
+    const f = await createMultiSessionGroupFixture()
+    let currentTime = Date.parse('2026-12-06T12:00:00.000Z')
+    const svc = new GroupSessionService({
+      directory: join(f.dataDir, 'config-vs-chat'),
+      collaboration: new SessionCollaborationService({
+        directory: join(f.dataDir, 'config-vs-chat-collab'),
+        agentHosts: f.agentHosts,
+        devices: { list: async () => [] },
+        identity: async () => f.owner,
+        readLinks: async () => ({
+          document: { schemaVersion: '2.1', bindings: { 'T-0002': [{ ...f.devTarget, provider: 'agent-host' }] } },
+          revision: 'c'.repeat(64),
+          localOwner: { clientId: f.owner.clientId, machineName: f.owner.machineName },
+        }),
+        readWorkspace: async () => ({ tasks: [{ id: 'T-0002', title: 'Auth API', parentId: undefined }] }),
+      }),
+      agentHosts: f.agentHosts,
+      identity: async () => f.owner,
+      readLinks: async () => ({
+        document: { schemaVersion: '2.1', bindings: { 'T-0002': [{ ...f.devTarget, provider: 'agent-host' }] } },
+        revision: 'c'.repeat(64),
+        localOwner: { clientId: f.owner.clientId, machineName: f.owner.machineName },
+      }),
+      readWorkspace: async () => ({ tasks: [{ id: 'T-0002', title: 'Auth API', parentId: undefined }] }),
+      now: () => currentTime,
+    })
+    cleanups.push(() => svc.close())
+
+    const room = await svc.create(f.workspaceRoot, {
+      taskId: 'T-0002',
+      title: 'Initial Title',
+      participants: [{ handle: 'dev', taskId: 'T-0002', target: f.devTarget, label: 'Dev' }],
+    })
+    const initialMuts = await svc.collectConfigMutationsForSync(f.workspaceRoot, new Set([room.id]))
+    await svc.acknowledgeConfigMutations(f.workspaceRoot, initialMuts.map((m) => m.mutationId))
+
+    // Device A renamed at T0 + 10s, while local Device B sent a chat message at T0 + 60s (advancing group.updatedAt > rename time!)
+    const remoteRenameTime = new Date(currentTime + 10_000).toISOString()
+    currentTime += 60_000
+    await svc.sendMessage(f.workspaceRoot, {
+      groupId: room.id,
+      messageId: randomUUID(),
+      text: '@dev local message before git pull',
+    })
+
+    const applied = await svc.applySyncedConfigs(f.workspaceRoot, {
+      active: {
+        [room.id]: {
+          groupId: room.id,
+          taskId: room.taskId,
+          title: 'Remote Winner Title',
+          createdAt: room.createdAt,
+          updatedAt: remoteRenameTime,
+          participants: room.participants.map((p) => ({
+            handle: p.handle,
+            taskId: p.taskId,
+            target: p.target,
+            labelSnapshot: p.labelSnapshot,
+          })),
+        },
+      },
+      deleted: new Set(),
+      heads: {},
+      records: [],
+    })
+    expect(applied).toBe(true)
+    const converged = (await svc.get(f.workspaceRoot, room.id))!
+    expect(converged.title).toBe('Remote Winner Title')
+    expect(converged.messages).toHaveLength(1)
+
+    // P3 counterexample: 512 existing pending mutations + 1 unseeded group must NOT produce an unreadable 513-item file on restart!
+    await svc.close()
+    const hash = (await import('node:crypto')).createHash('sha256').update(f.canonicalWorkspace).digest('hex')
+    const storageFile = join(f.dataDir, 'config-vs-chat', 'group-sessions', `${hash}.json`)
+    const fullQueue = Array.from({ length: 512 }, () => ({
+      mutationId: randomUUID(),
+      queuedAt: new Date(currentTime).toISOString(),
+      action: 'delete' as const,
+      groupId: `room:${randomUUID()}` as const,
+    }))
+    await writeFile(storageFile, JSON.stringify({
+      schemaVersion: 1,
+      groups: [converged],
+      pendingConfigMutations: fullQueue,
+    }, null, 2))
+
+    const svcReopened1 = new GroupSessionService({
+      directory: join(f.dataDir, 'config-vs-chat'),
+      collaboration: f.createService()['deps'].collaboration,
+      agentHosts: f.agentHosts,
+      identity: async () => f.owner,
+    })
+    cleanups.push(() => svcReopened1.close())
+    const collected = await svcReopened1.collectConfigMutationsForSync(f.workspaceRoot, new Set())
+    expect(collected.length).toBeLessThanOrEqual(512)
+    await svcReopened1.close()
+
+    const svcReopened2 = new GroupSessionService({
+      directory: join(f.dataDir, 'config-vs-chat'),
+      collaboration: f.createService()['deps'].collaboration,
+      agentHosts: f.agentHosts,
+      identity: async () => f.owner,
+    })
+    cleanups.push(() => svcReopened2.close())
+    expect((await svcReopened2.get(f.workspaceRoot, room.id))?.title).toBe('Remote Winner Title')
+  })
+
+  it('preserves two distinct offline seq=1 messages by ID during Native rehydration, never truncates 10,000-char 16-member messages, and transfers 3 MiB PNGs over peer sync', async () => {
+    const f = await createMultiSessionGroupFixture()
+
+    // 1. P2 #4: 16 participants with 200-char labels + 10,000-char input -> 0 chars truncated and total envelope <= 12,000!
+    const sixteenMembers = Array.from({ length: 16 }, (_, idx) => ({
+      handle: `member-handle-${String(idx + 1).padStart(2, '0')}`,
+      taskId: 'T-0002',
+      target: f.devTarget,
+      labelSnapshot: `Very Long Descriptive Session Label ${idx + 1} `.repeat(6).slice(0, 200),
+      lastDeliveredSeq: 0,
+    }))
+    const tenKBody = `${'A'.repeat(9_990)}END_MARKER`
+    expect(tenKBody).toHaveLength(10_000)
+    const maxEnvelope = formatGroupSingleTrackEnvelope({
+      group: {
+        id: `room:${randomUUID()}`,
+        taskId: 'T-0002',
+        title: 'X'.repeat(80),
+        participants: sixteenMembers,
+      },
+      recipient: sixteenMembers[0],
+      unreadContext: [],
+      currentMessage: {
+        id: randomUUID(),
+        seq: 1,
+        sender: { kind: 'user', displayName: 'Leon' },
+        text: tenKBody,
+      },
+      replyOptional: true,
+    })
+    expect(maxEnvelope.length).toBeLessThanOrEqual(12_000)
+    const parsedMax = parseGroupSingleTrackEnvelope(maxEnvelope)!
+    expect(parsedMax.currentMessageText).toBe(tenKBody)
+    expect(parsedMax.currentMessageText.endsWith('END_MARKER')).toBe(true)
+
+    // 2. P2 #3: Desktop A and Desktop B both send distinct messages at local seq = 1 into Native hostDev;
+    //    Desktop C (without peer sync) recovers BOTH messages by stable ID and stays idempotent across repeated syncs!
+    const groupId = `room:${randomUUID()}` as const
+    const msgIdDesktopA = randomUUID()
+    const msgIdDesktopB = randomUUID()
+    const participantDev = {
+      handle: 'dev',
+      taskId: 'T-0002',
+      target: f.devTarget,
+      labelSnapshot: 'Dev Session',
+      lastDeliveredSeq: 0,
+    }
+    const envDesktopA = formatGroupSingleTrackEnvelope({
+      group: { id: groupId, taskId: 'T-0002', title: 'Dual Seq=1 Room', participants: [participantDev] },
+      recipient: participantDev,
+      unreadContext: [],
+      currentMessage: { id: msgIdDesktopA, seq: 1, sender: { kind: 'user', displayName: 'Leon' }, text: 'Message from Desktop A' },
+    })
+    const envDesktopB = formatGroupSingleTrackEnvelope({
+      group: { id: groupId, taskId: 'T-0002', title: 'Dual Seq=1 Room', participants: [participantDev] },
+      recipient: participantDev,
+      unreadContext: [],
+      currentMessage: { id: msgIdDesktopB, seq: 1, sender: { kind: 'user', displayName: 'Leon' }, text: 'Message from Desktop B' },
+    })
+    const turnA = randomUUID()
+    const turnB = randomUUID()
+    f.hostDev.action({
+      type: 'chat/turnStarted',
+      turnId: turnA,
+      startedAt: '2026-12-06T11:00:00.000Z',
+      message: { text: envDesktopA, origin: { kind: 'user' as never } },
+    })
+    f.hostDev.action({ type: 'chat/turnComplete', turnId: turnA, duration: 5 })
+    f.hostDev.action({
+      type: 'chat/turnStarted',
+      turnId: turnB,
+      startedAt: '2026-12-06T11:00:10.000Z',
+      message: { text: envDesktopB, origin: { kind: 'user' as never } },
+    })
+    f.hostDev.action({ type: 'chat/turnComplete', turnId: turnB, duration: 5 })
+
+    const desktopCDir = join(f.workspaceRoot, '..', 'desktop-c-dual-seq')
+    await mkdir(desktopCDir, { recursive: true })
+    const desktopC = new GroupSessionService({
+      directory: desktopCDir,
+      collaboration: f.createService()['deps'].collaboration,
+      agentHosts: f.agentHosts,
+      identity: async () => f.owner,
+    })
+    cleanups.push(() => desktopC.close())
+    await desktopC.applySyncedConfigs(f.workspaceRoot, {
+      active: {
+        [groupId]: {
+          groupId,
+          taskId: 'T-0002',
+          title: 'Dual Seq=1 Room',
+          createdAt: '2026-12-06T10:59:00.000Z',
+          updatedAt: '2026-12-06T10:59:00.000Z',
+          participants: [{ handle: 'dev', taskId: 'T-0002', target: f.devTarget, labelSnapshot: 'Dev Session' }],
+        },
+      },
+      deleted: new Set(),
+      heads: {},
+      records: [],
+    })
+
+    const pass1 = (await desktopC.syncHistory(f.workspaceRoot, groupId))!
+    expect(pass1.messages.map((m) => ({ id: m.id, text: m.text }))).toEqual([
+      { id: msgIdDesktopA, text: 'Message from Desktop A' },
+      { id: msgIdDesktopB, text: 'Message from Desktop B' },
+    ])
+    // Second and third sync passes are strictly idempotent (no duplicate insertions or seq drift!)
+    const pass2 = (await desktopC.syncHistory(f.workspaceRoot, groupId))!
+    expect(pass2.messages).toHaveLength(2)
+    expect(pass2.nextSeq).toBe(pass1.nextSeq)
+
+    // 3. P2 #5: ~3 MiB PNG transferred over authenticated VSCodeDeviceHost <-> VSCodeDeviceClient without stripping attachment!
+    const threeMiBPngBase64 = Buffer.concat([
+      Buffer.from('89504e470d0a1a0a', 'hex'),
+      Buffer.alloc(3 * 1024 * 1024, 0x5a),
+    ]).toString('base64')
+    const protector = {
+      available: () => true,
+      encrypt: (value: string) => Buffer.from(value),
+      decrypt: (value: Buffer) => value.toString(),
+    }
+    const imgRoomId = `room:${randomUUID()}` as const
+    const imgId = randomUUID()
+    const imgMsgId = randomUUID()
+    const sourceMessage = {
+      id: imgMsgId,
+      seq: 1,
+      createdAt: '2026-12-06T11:10:00.000Z',
+      sender: { kind: 'user' as const, displayName: 'Leon' },
+      text: '',
+      images: [{ id: imgId, name: 'large-3mb-capture.png', mimeType: 'image/png' as const, data: threeMiBPngBase64 }],
+      mentions: ['dev'],
+      hop: 0,
+      deliveries: [],
+    }
+
+    const hostDir = join(f.workspaceRoot, '..', 'large-img-host')
+    const clientDir = join(f.workspaceRoot, '..', 'large-img-client')
+    await Promise.all([mkdir(hostDir, { recursive: true }), mkdir(clientDir, { recursive: true })])
+    const deviceHost = new VSCodeDeviceHost(hostDir, protector)
+    cleanups.push(() => deviceHost.close())
+    deviceHost.setGroupSessionReader(async (_ws, requestedId) => requestedId === imgRoomId ? [sourceMessage] : undefined)
+
+    const clientKey = newSshKeyPair()
+    const peerInfo = { clientId: randomUUID(), username: 'leon', machineName: 'Peer-Desktop' }
+    const pair = await deviceHost.pair(peerInfo, clientKey.publicKey)
+    await deviceHost.setWorkspace(pair.id, f.workspaceRoot, true)
+    const hostPort = await deviceHost.start()
+    const ssh = await startSessionSshHost(newSshKeyPair())
+    cleanups.push(() => ssh.close())
+    ssh.allow(pair.id, clientKey.publicKey, hostPort, pair.expiresAt)
+
+    const invitation = deviceInvitationSchema.parse({
+      schemaVersion: 2,
+      provider: 'vscode-copilot-device',
+      id: pair.id,
+      ownerId: await deviceHost.ownerId(),
+      ownerClientId: f.devTarget.owner.clientId,
+      machineName: f.devTarget.owner.machineName,
+      participant: peerInfo,
+      token: pair.token,
+      expiresAt: pair.expiresAt,
+      port: hostPort,
+      devTunnel: {
+        kind: 'dev-tunnel',
+        tunnelId: `taskcontinuum-${'c'.repeat(32)}.jpe1`,
+        sshPort: ssh.port,
+        hostPublicKey: ssh.publicKey,
+        clientPublicKey: clientKey.publicKey,
+      },
+    })
+    const deviceClient = new VSCodeDeviceClient(
+      clientDir,
+      protector,
+      (inv: DeviceInvitation, signal: AbortSignal) => openSessionSshBridge(createConnection(ssh.port, '127.0.0.1'), {
+        key: clientKey,
+        hostPublicKey: inv.devTunnel.hostPublicKey,
+        grantId: inv.id,
+        targetPort: inv.port,
+        signal,
+      }),
+      async () => {},
+    )
+    cleanups.push(() => deviceClient.close())
+    await deviceClient.import(f.workspaceRoot, invitation, true)
+
+    const batches = await deviceClient.fetchGroupSessionMessages(f.workspaceRoot, imgRoomId)
+    expect(batches).toHaveLength(1)
+    expect(batches[0]).toHaveLength(1)
+    expect(batches[0][0].images).toHaveLength(1)
+    expect(batches[0][0].images?.[0].name).toBe('large-3mb-capture.png')
+    expect(batches[0][0].images?.[0].data).toBe(threeMiBPngBase64)
+  })
 })

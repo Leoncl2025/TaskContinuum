@@ -25,7 +25,7 @@ import { DEVICE_TRUST_LIMITS, PRIVATE_DEVICE_LIFETIME_MS, PRIVATE_DEVICE_RENEWAL
 import type { AgentHostAuthorizationLease } from './agentHostAuthorization'
 import type { DesktopOperations } from './desktopOperations'
 import { DesktopOperationUnavailableError } from './desktopOperations'
-import { groupSessionIdSchema } from '../shared/groupSessions'
+import { GROUP_SESSION_LIMITS, groupSessionIdSchema } from '../shared/groupSessions'
 import type { GroupSessionId, GroupSessionMessage } from '../shared/groupSessions'
 
 const workspacePolicySchema = z.object({ root: z.string().min(1), canSend: z.boolean() }).strict()
@@ -298,11 +298,12 @@ export class VSCodeDeviceHost {
     return !this.closed && !!pair && Date.parse(pair.expiresAt) > Date.now()
   }
 
-  private async peerGroupSessionMessages(pair: Pairing, groupId: GroupSessionId): Promise<{
+  private async peerGroupSessionMessages(pair: Pairing, groupId: GroupSessionId, cursor = 0): Promise<{
     ownerId: string
     deviceId: string
     groupId: GroupSessionId
     messages: GroupSessionMessage[]
+    nextCursor?: number
   }> {
     const empty = { ownerId: this.state!.ownerId, deviceId: pair.id, groupId, messages: [] as GroupSessionMessage[] }
     if (!this.groupSessionReader || !pair.workspaces.length) return empty
@@ -319,29 +320,29 @@ export class VSCodeDeviceHost {
       if (this.closed || !current || !this.permitted(pair.id) || !current.workspaces.some((item) => item.root === workspace.root)) {
         throw new DeviceRequestError(403)
       }
-      const messages = structuredClone(found)
-      const maxPayloadBytes = 3_500_000
-      const buildResponse = (items: GroupSessionMessage[]) => ({
+      const startIndex = Math.max(0, Math.min(cursor, found.length))
+      if (startIndex >= found.length) return empty
+      const maxPageBytes = 16 * 1024 * 1024
+      const page: GroupSessionMessage[] = []
+      let usedBytes = 256
+      let endIndex = startIndex
+      for (let i = startIndex; i < found.length; i++) {
+        const item = structuredClone(found[i])
+        const itemBytes = Buffer.byteLength(JSON.stringify(item), 'utf8') + 2
+        if (page.length > 0 && usedBytes + itemBytes > maxPageBytes) {
+          break
+        }
+        page.push(item)
+        usedBytes += itemBytes
+        endIndex = i + 1
+      }
+      return {
         ownerId: this.state!.ownerId,
         deviceId: pair.id,
         groupId,
-        messages: items,
-      })
-      if (Buffer.byteLength(JSON.stringify(buildResponse(messages)), 'utf8') > maxPayloadBytes) {
-        for (let i = 0; i < messages.length; i++) {
-          const msg = messages[i]
-          if (!msg.images?.length) continue
-          if (!msg.text.trim()) {
-            msg.text = `[Attached ${msg.images.length} image${msg.images.length === 1 ? '' : 's'}: ${msg.images.map((img) => img.name).join(', ')}]`
-          }
-          delete msg.images
-          if (Buffer.byteLength(JSON.stringify(buildResponse(messages)), 'utf8') <= maxPayloadBytes) break
-        }
+        messages: page,
+        ...(endIndex < found.length ? { nextCursor: endIndex } : {}),
       }
-      while (messages.length > 1 && Buffer.byteLength(JSON.stringify(buildResponse(messages)), 'utf8') > maxPayloadBytes) {
-        messages.shift()
-      }
-      return buildResponse(messages)
     }
     return empty
   }
@@ -435,8 +436,11 @@ export class VSCodeDeviceHost {
             z.object({}).strict().parse(body)
             result = await this.agentHostCatalog(pair, callerProviders)
           } else if (request.url === '/device/group-sessions/messages') {
-            const { groupId } = z.object({ groupId: groupSessionIdSchema }).strict().parse(body)
-            result = await this.peerGroupSessionMessages(pair, groupId)
+            const { groupId, cursor } = z.object({
+              groupId: groupSessionIdSchema,
+              cursor: z.number().int().nonnegative().max(GROUP_SESSION_LIMITS.maxMessagesPerGroup).optional(),
+            }).strict().parse(body)
+            result = await this.peerGroupSessionMessages(pair, groupId, cursor ?? 0)
           } else {
             response.writeHead(404).end()
             return

@@ -18,6 +18,13 @@ export function registerWorkspaceBridge(
   const taskCli = app.isPackaged
     ? join(dirname(app.getAppPath()), 'cli', 'task-documents.cjs')
     : join(app.getAppPath(), 'scripts', 'task-documents.mjs')
+  function scheduleOpen(state: WorkspaceState): WorkspaceState {
+    if (state.current && onOpen) {
+      void onOpen(state.current.root).catch(() => {})
+    }
+    onWorkspaceRootChanged?.(state.current?.root)
+    return state
+  }
   async function authorize(state: WorkspaceState): Promise<WorkspaceState> {
     if (state.current) await onOpen?.(state.current.root)
     onWorkspaceRootChanged?.(state.current?.root)
@@ -26,12 +33,12 @@ export function registerWorkspaceBridge(
   function handle<Result>(channel: string, action: (window: BrowserWindow, value: unknown) => Promise<Result>, guard = requireWindow): void {
     handleDesktopOperation(ipcMain, `workspace:${channel}`, (event, value: unknown) => action(guard(event), value))
   }
-  handle('state', async () => authorize(await store.getState()), requireReadWindow)
+  handle('state', async () => scheduleOpen(await store.getState()), requireReadWindow)
   handle('open-folder', async (window) => {
     const state = await store.getState()
     const chosen = await dialog.showOpenDialog(window, { title: 'Open AgentDesk workspace', properties: ['openDirectory'], defaultPath: state.current?.root ?? process.cwd() })
     if (chosen.canceled || !chosen.filePaths[0]) return null
-    return authorize(await store.openFolder(chosen.filePaths[0]))
+    return scheduleOpen(await store.openFolder(chosen.filePaths[0]))
   })
   handle('choose-parent-folder', async (window) => {
     const state = await store.getState()
@@ -42,7 +49,7 @@ export function registerWorkspaceBridge(
     })
     return chosen.canceled ? null : chosen.filePaths[0] ?? null
   })
-  handle('create-repository', async (_window, request) => authorize(await store.createRepository(request)))
+  handle('create-repository', async (_window, request) => scheduleOpen(await store.createRepository(request)))
   handle('task-creation-context', async (_window, id) => store.getTaskCreationContext(id))
   handle('create-task', async (_window, request) => { const created = await store.createTask(request); onBindingsMutated?.(); return created })
   handle('task-agent-instructions', async (_window, request) => store.getTaskAgentInstructions(request, taskCli))
@@ -50,8 +57,8 @@ export function registerWorkspaceBridge(
   handle('open-repository-creation', async (_window, id) => { await shell.openExternal(await store.getRepositoryCreationUrl(id)) })
   handle('repository-push-plan', async (_window, request) => store.getRepositoryPushPlan(request))
   handle('verify-repository-publication', async (_window, request) => store.verifyRepositoryPublication(request))
-  handle('open-recent', async (_window, id) => authorize(await store.openRecent(id)))
-  handle('refresh', async () => { const refreshed = await authorize(await store.refresh()); onBindingsMutated?.(); return refreshed })
+  handle('open-recent', async (_window, id) => scheduleOpen(await store.openRecent(id)))
+  handle('refresh', async () => { const refreshed = scheduleOpen(await store.refresh()); onBindingsMutated?.(); return refreshed })
   handle('close', async () => { const state = await store.closeWorkspace(); onWorkspaceRootChanged?.(undefined); return state })
   handle('session-links', async (_window, id) => { await authorize(await store.getState()); return store.getSessionLinks(id) }, requireReadWindow)
   handle('update-session-link', async (_window, request) => {

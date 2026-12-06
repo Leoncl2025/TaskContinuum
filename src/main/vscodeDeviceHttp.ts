@@ -48,9 +48,14 @@ export async function deviceRequest(port: number, remotePort: number, token: str
       }
       const chunks: Buffer[] = []
       let length = 0
+      const maxResponseBytes = diagnostic
+        ? 4096
+        : path === '/device/group-sessions/messages'
+          ? 20 * 1024 * 1024
+          : 4 * 1024 * 1024
       response.on('data', (chunk: Buffer) => {
         length += chunk.length
-        if (length > (diagnostic ? 4096 : 4 * 1024 * 1024)) response.destroy(new Error('Device response exceeds its limit.'))
+        if (length > maxResponseBytes) response.destroy(new Error('Device response exceeds its limit.'))
         else chunks.push(chunk)
       })
       response.on('end', () => {
