@@ -2,6 +2,7 @@ import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { DragEvent as ReactDragEvent, KeyboardEvent as ReactKeyboardEvent, MouseEvent as ReactMouseEvent } from 'react'
 import { createPortal } from 'react-dom'
 import { agentHostKey, agentProviderIcon, agentProviderLabel } from '../../shared/agentHost'
+import { CHAT_IMAGE_TYPES } from '../../shared/chatAttachments'
 import type { ChatImageAttachment } from '../../shared/chatAttachments'
 import {
   extractGroupMentions,
@@ -372,6 +373,7 @@ export function GroupSessionPanel({
   const followingRef = useRef(true)
   const prevMessageCountRef = useRef(group.messages.length)
   const textareaRef = useRef<HTMLTextAreaElement>(null)
+  const fileInputRef = useRef<HTMLInputElement>(null)
   const draftRef = useRef(draft)
   useEffect(() => {
     draftRef.current = draft
@@ -435,11 +437,16 @@ export function GroupSessionPanel({
       if (event.key === 'F5' && !event.ctrlKey && !event.metaKey && !event.altKey) {
         event.preventDefault()
         void triggerHistorySync()
+      } else if ((event.ctrlKey || event.metaKey) && event.shiftKey && !event.altKey && event.key.toLowerCase() === 'u') {
+        if (!sending && group.participants.length > 0) {
+          event.preventDefault()
+          fileInputRef.current?.click()
+        }
       }
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [visible, active, triggerHistorySync])
+  }, [visible, active, sending, group.participants.length, triggerHistorySync])
 
   useEffect(() => {
     const el = logRef.current
@@ -825,6 +832,22 @@ export function GroupSessionPanel({
             <dt>Task</dt><dd>{`${task.id} · ${task.title}`}</dd>
             <dt>Room ID</dt><dd><code>{group.id}</code></dd>
             <dt>Mode</dt><dd>Single-track room · Listen-all, optional reply</dd>
+            <dt>Images</dt>
+            <dd>
+              Paste (Ctrl+V), drag and drop, or{' '}
+              <button
+                type="button"
+                className="text-button"
+                disabled={sending || group.participants.length === 0}
+                onClick={() => {
+                  setDetailsOpen(false)
+                  fileInputRef.current?.click()
+                }}
+              >
+                choose image files…
+              </button>{' '}
+              <small className="muted">(Ctrl+Shift+U)</small>
+            </dd>
             <dt>Members ({group.participants.length})</dt>
             <dd className="group-details-member-list">
               {group.participants.map((member: GroupSessionParticipant) => {
@@ -962,6 +985,21 @@ export function GroupSessionPanel({
               ))}
             </div>
           )}
+
+          <input
+            ref={fileInputRef}
+            type="file"
+            aria-label="Image files"
+            accept={CHAT_IMAGE_TYPES.join(',')}
+            multiple
+            hidden
+            disabled={sending || group.participants.length === 0}
+            onChange={(event) => {
+              const files = Array.from(event.target.files ?? [])
+              event.target.value = ''
+              void imageInput.add(files)
+            }}
+          />
 
           <ChatImages images={images} onRemove={imageInput.remove} disabled={sending} />
 

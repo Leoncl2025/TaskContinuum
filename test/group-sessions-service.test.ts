@@ -25,6 +25,7 @@ import {
   GROUP_SESSION_LIMITS,
   parseGroupSingleTrackEnvelope,
 } from '../src/shared/groupSessions'
+import type { GroupSessionMessage } from '../src/shared/groupSessions'
 import type { SessionLinksSnapshot } from '../src/shared/sessionBindings'
 import { startAgentHostFixture } from './agent-host-fixture'
 
@@ -1604,5 +1605,395 @@ describe('Single-Track Envelope Group Sessions service', () => {
     expect(batches[0][0].images).toHaveLength(1)
     expect(batches[0][0].images?.[0].name).toBe('large-3mb-capture.png')
     expect(batches[0][0].images?.[0].data).toBe(threeMiBPngBase64)
+  })
+
+  it('loads earlier Gateway history pages on Retry so cancelled turns become failed (never replied), preserves identical-text replies & legacy prompts, honors causal DAG over 1s clock skew, paginates by afterMessageId across evictions, and keeps delete tombstones on >512 recovery', async () => {
+    const f = await createMultiSessionGroupFixture()
+
+    // ── 1. Gateway paged Retry: older page has a CANCELLED turn; containsTurn returns true BEFORE loadHistory loads page 2 ──
+    const cancelledTurnId = randomUUID()
+    const roomId = `room:${randomUUID()}` as const
+    const msgId = randomUUID()
+    let olderPageLoaded = false
+    const gatewayStyleConn = {
+      retain: () => () => {},
+      open: async () => {},
+      containsTurn: async (id: string) => id === cancelledTurnId,
+      loadHistory: async () => { olderPageLoaded = true },
+      get view() {
+        return {
+          chat: {
+            resource: f.devTarget.chatId,
+            title: 'Dev',
+            modifiedAt: '2026-12-06T12:00:00.000Z',
+            status: 1,
+            turns: olderPageLoaded
+              ? [{
+                  id: cancelledTurnId,
+                  state: 'cancelled' as never,
+                  startedAt: '2026-12-06T11:55:00.000Z',
+                  message: { text: 'prior prompt', origin: { kind: 'user' as never } },
+                  responseParts: [],
+                  usage: undefined,
+                }]
+              : [],
+          },
+          history: {
+            hasMore: !olderPageLoaded,
+            loadedTurns: olderPageLoaded ? 1 : 0,
+            loading: false,
+          },
+        }
+      },
+    } as unknown as AgentHostConnection
+
+    const retryDir = join(f.workspaceRoot, '..', 'gateway-cancelled-retry')
+    const hash = (await import('node:crypto')).createHash('sha256').update(f.canonicalWorkspace).digest('hex')
+    await mkdir(join(retryDir, 'group-sessions'), { recursive: true })
+    await writeFile(join(retryDir, 'group-sessions', `${hash}.json`), JSON.stringify({
+      schemaVersion: 1,
+      groups: [{
+        id: roomId,
+        taskId: 'T-0002',
+        title: 'Gateway Retry Room',
+        createdAt: '2026-12-06T11:50:00.000Z',
+        updatedAt: '2026-12-06T11:55:00.000Z',
+        nextSeq: 2,
+        participants: [{ handle: 'dev', taskId: 'T-0002', target: f.devTarget, labelSnapshot: 'Dev', lastDeliveredSeq: 1 }],
+        messages: [{
+          id: msgId,
+          seq: 1,
+          createdAt: '2026-12-06T11:55:00.000Z',
+          sender: { kind: 'user', displayName: 'Leon' },
+          text: '@dev check deployment',
+          mentions: ['dev'],
+          hop: 0,
+          deliveries: [{
+            handle: 'dev',
+            taskId: 'T-0002',
+            target: f.devTarget,
+            messageId: cancelledTurnId,
+            state: 'dispatching',
+            updatedAt: '2026-12-06T11:55:00.000Z',
+          }],
+        }],
+      }],
+      // ── 5. P3 counterexample: 1 delete tombstone + 512 set mutations (513 total) -> delete tombstone MUST survive compaction! ──
+      pendingConfigMutations: [
+        {
+          mutationId: randomUUID(),
+          queuedAt: '2026-12-06T11:00:00.000Z',
+          action: 'delete',
+          groupId: 'room:11111111-2222-4333-8444-555555555555',
+        },
+        ...Array.from({ length: 512 }, (_, idx) => ({
+          mutationId: randomUUID(),
+          queuedAt: '2026-12-06T11:01:00.000Z',
+          action: 'set' as const,
+          config: {
+            groupId: `room:00000000-0000-4000-8000-${String(idx + 1).padStart(12, '0')}`,
+            taskId: 'T-0002',
+            title: `Group ${idx + 1}`,
+            createdAt: '2026-12-06T11:01:00.000Z',
+            updatedAt: '2026-12-06T11:01:00.000Z',
+            participants: [{ handle: 'dev', taskId: 'T-0002', target: f.devTarget, labelSnapshot: 'Dev' }],
+          },
+        })),
+      ],
+    }, null, 2))
+
+    const gwSvc = new GroupSessionService({
+      directory: retryDir,
+      collaboration: f.createService()['deps'].collaboration,
+      agentHosts: {
+        authorize: async () => {},
+        connection: async () => gatewayStyleConn,
+      },
+      identity: async () => f.owner,
+    })
+    cleanups.push(() => gwSvc.close())
+
+    const compactedMuts = await gwSvc.collectConfigMutationsForSync(f.workspaceRoot, new Set([roomId]))
+    expect(compactedMuts.length).toBeLessThanOrEqual(512)
+    expect(compactedMuts.some((m) => m.action === 'delete' && m.groupId === 'room:11111111-2222-4333-8444-555555555555')).toBe(true)
+
+    const resolvedCancelled = await gwSvc.resumeDelivery(f.workspaceRoot, {
+      groupId: roomId,
+      messageId: msgId,
+      handle: 'dev',
+    })
+    expect(olderPageLoaded).toBe(true)
+    expect(resolvedCancelled.messages[0].deliveries[0].state).toBe('failed')
+    expect(resolvedCancelled.messages[0].deliveries[0].reason).toContain('cancelled')
+    expect(f.hostDev.dispatches).toHaveLength(0)
+
+    // ── 2. Identical-text agent replies ("Looks good." twice) & legacy identical-text prompts ("Check status" at seq 1 & seq 3) ──
+    const dupTextRoomId = `room:${randomUUID()}` as const
+    const legacyEnv1 = `[TaskContinuum Group Session · Status Room | ${dupTextRoomId} | task:T-0002 | seq:1 | to:@dev]\nParticipants: @dev (Dev — You)\nCurrent message (#1 from Leon (User)):\nCheck status\n\n---\nReply instructions (Group Session ${dupTextRoomId}): Reply normally.`
+    const legacyEnv2 = `[TaskContinuum Group Session · Status Room | ${dupTextRoomId} | task:T-0002 | seq:3 | to:@dev]\nParticipants: @dev (Dev — You)\nCurrent message (#3 from Leon (User)):\nCheck status\n\n---\nReply instructions (Group Session ${dupTextRoomId}): Reply normally.`
+    const tLegacy1 = randomUUID()
+    const tLegacy2 = randomUUID()
+    f.hostTest.action({
+      type: 'chat/turnStarted',
+      turnId: tLegacy1,
+      startedAt: '2026-12-06T12:10:00.000Z',
+      message: { text: legacyEnv1, origin: { kind: 'user' as never } },
+    })
+    f.hostTest.action({
+      type: 'chat/responsePart',
+      turnId: tLegacy1,
+      part: { id: 'lg-1', kind: 'markdown', content: 'Looks good.' },
+    })
+    f.hostTest.action({ type: 'chat/turnComplete', turnId: tLegacy1, duration: 5 })
+
+    f.hostTest.action({
+      type: 'chat/turnStarted',
+      turnId: tLegacy2,
+      startedAt: '2026-12-06T12:12:00.000Z',
+      message: { text: legacyEnv2, origin: { kind: 'user' as never } },
+    })
+    f.hostTest.action({
+      type: 'chat/responsePart',
+      turnId: tLegacy2,
+      part: { id: 'lg-2', kind: 'markdown', content: 'Looks good.' },
+    })
+    f.hostTest.action({ type: 'chat/turnComplete', turnId: tLegacy2, duration: 5 })
+
+    await gwSvc.close()
+    const dupRehydrateDir = join(f.workspaceRoot, '..', 'dup-text-rehydrate')
+    await mkdir(dupRehydrateDir, { recursive: true })
+    const dupSvc = new GroupSessionService({
+      directory: dupRehydrateDir,
+      collaboration: f.createService()['deps'].collaboration,
+      agentHosts: f.agentHosts,
+      identity: async () => f.owner,
+    })
+    cleanups.push(() => dupSvc.close())
+    await dupSvc.applySyncedConfigs(f.workspaceRoot, {
+      active: {
+        [dupTextRoomId]: {
+          groupId: dupTextRoomId,
+          taskId: 'T-0003',
+          title: 'Status Room',
+          createdAt: '2026-12-06T12:09:00.000Z',
+          updatedAt: '2026-12-06T12:09:00.000Z',
+          participants: [{ handle: 'dev', taskId: 'T-0003', target: f.testTarget, labelSnapshot: 'Dev' }],
+        },
+      },
+      deleted: new Set(),
+      heads: {},
+      records: [],
+    })
+    const rehydratedDup = (await dupSvc.syncHistory(f.workspaceRoot, dupTextRoomId))!
+    expect(rehydratedDup.messages.map((m) => `${m.sender.kind}:${m.text}`)).toEqual([
+      'user:Check status',
+      'session:Looks good.',
+      'user:Check status',
+      'session:Looks good.',
+    ])
+
+    // ── 3. Causal DAG convergence despite 1s slower clock + same-content head frontier advancement ──
+    const keyPair = newSshKeyPair()
+    const ssh2 = await import('ssh2')
+    const parsedKey = ssh2.default.utils.parseKey(keyPair.privateKey)
+    if (parsedKey instanceof Error || Array.isArray(parsedKey)) throw new Error('Bad key')
+    const sign = (bytes: Buffer) => {
+      const sig = parsedKey.sign(bytes)
+      if (sig instanceof Error) throw sig
+      return sig
+    }
+    const { sshFingerprint } = await import('../src/main/devTunnel/protocol')
+    const wsId = randomUUID()
+    const actor = { deviceId: f.owner.clientId, keyId: sshFingerprint(keyPair.publicKey) }
+    const causalRoomId = `room:${randomUUID()}` as const
+    const trust = { workspaceId: wsId, trustedKey: () => keyPair.publicKey }
+
+    const opA = await createGroupSessionConfigRecord({
+      workspaceId: wsId,
+      actor,
+      actorPublicKey: keyPair.publicKey,
+      createdAt: '2026-12-06T12:30:05.000Z',
+      payload: {
+        action: 'set',
+        groupId: causalRoomId,
+        taskId: 'T-0003',
+        title: 'Title A',
+        groupCreatedAt: '2026-12-06T12:30:00.000Z',
+        groupUpdatedAt: '2026-12-06T12:30:05.000Z',
+        participants: [{ handle: 'dev', taskId: 'T-0003', target: f.testTarget, labelSnapshot: 'Dev' }],
+      },
+    }, sign)
+    // opB inherits opA via parents, EVEN THOUGH B's wall-clock is 1 second behind A!
+    const opB = await createGroupSessionConfigRecord({
+      workspaceId: wsId,
+      actor,
+      actorPublicKey: keyPair.publicKey,
+      parents: [opA.operationId],
+      createdAt: '2026-12-06T12:30:04.000Z',
+      payload: {
+        action: 'set',
+        groupId: causalRoomId,
+        taskId: 'T-0003',
+        title: 'Title B From Slower Clock',
+        groupCreatedAt: '2026-12-06T12:30:00.000Z',
+        groupUpdatedAt: '2026-12-06T12:30:04.000Z',
+        participants: [{ handle: 'dev', taskId: 'T-0003', target: f.testTarget, labelSnapshot: 'Dev' }],
+      },
+    }, sign)
+    const opMid = await createGroupSessionConfigRecord({
+      workspaceId: wsId,
+      actor,
+      actorPublicKey: keyPair.publicKey,
+      parents: [opB.operationId],
+      createdAt: '2026-12-06T12:30:06.000Z',
+      payload: {
+        action: 'set',
+        groupId: causalRoomId,
+        taskId: 'T-0003',
+        title: 'Intermediate Title',
+        groupCreatedAt: '2026-12-06T12:30:00.000Z',
+        groupUpdatedAt: '2026-12-06T12:30:06.000Z',
+        participants: [{ handle: 'dev', taskId: 'T-0003', target: f.testTarget, labelSnapshot: 'Dev' }],
+      },
+    }, sign)
+    // opC reverts back to the SAME content ('Title B From Slower Clock'), inheriting opMid!
+    const opC = await createGroupSessionConfigRecord({
+      workspaceId: wsId,
+      actor,
+      actorPublicKey: keyPair.publicKey,
+      parents: [opMid.operationId],
+      createdAt: '2026-12-06T12:30:07.000Z',
+      payload: {
+        action: 'set',
+        groupId: causalRoomId,
+        taskId: 'T-0003',
+        title: 'Title B From Slower Clock',
+        groupCreatedAt: '2026-12-06T12:30:00.000Z',
+        groupUpdatedAt: '2026-12-06T12:30:07.000Z',
+        participants: [{ handle: 'dev', taskId: 'T-0003', target: f.testTarget, labelSnapshot: 'Dev' }],
+      },
+    }, sign)
+
+    await dupSvc.applySyncedConfigs(f.workspaceRoot, await resolveGroupSessionConfigs([opA], trust))
+    expect((await dupSvc.get(f.workspaceRoot, causalRoomId))?.title).toBe('Title A')
+
+    // Apply opB (1s slower clock than opA, but causal child of opA) -> MUST converge to 'Title B From Slower Clock'!
+    await dupSvc.applySyncedConfigs(f.workspaceRoot, await resolveGroupSessionConfigs([opA, opB], trust))
+    expect((await dupSvc.get(f.workspaceRoot, causalRoomId))?.title).toBe('Title B From Slower Clock')
+
+    // Apply opC (same content as opB, advancing frontier to [opC]) -> subsequent stale [opA, opB, opMid] snapshot MUST be ignored!
+    await dupSvc.applySyncedConfigs(f.workspaceRoot, await resolveGroupSessionConfigs([opA, opB, opMid, opC], trust))
+    await dupSvc.applySyncedConfigs(f.workspaceRoot, await resolveGroupSessionConfigs([opA, opB, opMid], trust))
+    expect((await dupSvc.get(f.workspaceRoot, causalRoomId))?.title).toBe('Title B From Slower Clock')
+
+    // ── 4. afterMessageId pagination across ring-buffer eviction between pages (never skips message #2!) ──
+    const protector = {
+      available: () => true,
+      encrypt: (value: string) => Buffer.from(value),
+      decrypt: (value: Buffer) => value.toString(),
+    }
+    const pagedRoomId = `room:${randomUUID()}` as const
+    const fiftyKbPng = Buffer.concat([Buffer.from('89504e470d0a1a0a', 'hex'), Buffer.alloc(45_000, 0x33)]).toString('base64')
+    const serverMessages: GroupSessionMessage[] = [1, 2, 3].map((n) => ({
+      id: randomUUID(),
+      seq: n,
+      createdAt: `2026-12-06T12:40:0${n}.000Z`,
+      sender: { kind: 'user' as const, displayName: 'Leon' },
+      text: `${n}:${'P'.repeat(10_000)}`,
+      images: [{ id: randomUUID(), name: 'p.png', mimeType: 'image/png', data: fiftyKbPng }],
+      mentions: ['dev'],
+      hop: 0,
+      deliveries: [],
+    }))
+    const expectedSecondId = serverMessages[1].id
+    let readCalls = 0
+    const pagedHostDir = join(f.workspaceRoot, '..', 'paged-evict-host')
+    const pagedClientDir = join(f.workspaceRoot, '..', 'paged-evict-client')
+    await Promise.all([mkdir(pagedHostDir, { recursive: true }), mkdir(pagedClientDir, { recursive: true })])
+    const pagedHost = new VSCodeDeviceHost(pagedHostDir, protector)
+    cleanups.push(() => pagedHost.close())
+    pagedHost.setGroupSessionReader(async (_ws, id) => {
+      if (id !== pagedRoomId) return undefined
+      readCalls++
+      if (readCalls === 2) {
+        // Evict message #1 and append message #4 right before page 2 arrives!
+        serverMessages.shift()
+        serverMessages.push({
+          id: randomUUID(),
+          seq: 4,
+          createdAt: '2026-12-06T12:40:04.000Z',
+          sender: { kind: 'user', displayName: 'Leon' },
+          text: `4:${'P'.repeat(10_000)}`,
+          images: [{ id: randomUUID(), name: 'p.png', mimeType: 'image/png', data: fiftyKbPng }],
+          mentions: ['dev'],
+          hop: 0,
+          deliveries: [],
+        })
+      }
+      return serverMessages
+    })
+
+    const clientKey = newSshKeyPair()
+    const peerInfo = { clientId: randomUUID(), username: 'leon', machineName: 'Pager-Client' }
+    const pair = await pagedHost.pair(peerInfo, clientKey.publicKey)
+    await pagedHost.setWorkspace(pair.id, f.workspaceRoot, true)
+    const hostPort = await pagedHost.start()
+    const ssh = await startSessionSshHost(newSshKeyPair())
+    cleanups.push(() => ssh.close())
+    ssh.allow(pair.id, clientKey.publicKey, hostPort, pair.expiresAt)
+
+    const invitation = deviceInvitationSchema.parse({
+      schemaVersion: 2,
+      provider: 'vscode-copilot-device',
+      id: pair.id,
+      ownerId: await pagedHost.ownerId(),
+      ownerClientId: f.devTarget.owner.clientId,
+      machineName: f.devTarget.owner.machineName,
+      participant: peerInfo,
+      token: pair.token,
+      expiresAt: pair.expiresAt,
+      port: hostPort,
+      devTunnel: {
+        kind: 'dev-tunnel',
+        tunnelId: `taskcontinuum-${'d'.repeat(32)}.jpe1`,
+        sshPort: ssh.port,
+        hostPublicKey: ssh.publicKey,
+        clientPublicKey: clientKey.publicKey,
+      },
+    })
+    const pagedClient = new VSCodeDeviceClient(
+      pagedClientDir,
+      protector,
+      (inv: DeviceInvitation, signal: AbortSignal) => openSessionSshBridge(createConnection(ssh.port, '127.0.0.1'), {
+        key: clientKey,
+        hostPublicKey: inv.devTunnel.hostPublicKey,
+        grantId: inv.id,
+        targetPort: inv.port,
+        signal,
+      }),
+      async () => {},
+    )
+    cleanups.push(() => pagedClient.close())
+    await pagedClient.import(f.workspaceRoot, invitation, true)
+
+    const pagedBatches = await pagedClient.fetchGroupSessionMessages(f.workspaceRoot, pagedRoomId, 65_536)
+    expect(readCalls).toBeGreaterThanOrEqual(2)
+    const receivedIds = pagedBatches[0].map((m) => m.id)
+    // Message #2 (expectedSecondId) MUST NOT be skipped even though Message #1 was evicted before page 2!
+    expect(receivedIds).toContain(expectedSecondId)
+    expect(pagedBatches[0].map((m) => m.seq)).toEqual([1, 2, 3, 4])
+
+    // Rolling-upgrade check: legacy `{ groupId }`-only request omits `nextAfterMessageId` and stays < 4 MiB!
+    const { deviceRequest } = await import('../src/main/vscodeDeviceHttp')
+    const legacyResp = await deviceRequest(
+      hostPort,
+      hostPort,
+      pair.token,
+      '/device/group-sessions/messages',
+      { groupId: pagedRoomId },
+      AbortSignal.timeout(5_000),
+    ) as Record<string, unknown>
+    expect('nextAfterMessageId' in legacyResp).toBe(false)
+    expect(Buffer.byteLength(JSON.stringify(legacyResp), 'utf8')).toBeLessThan(4 * 1024 * 1024)
   })
 })

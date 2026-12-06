@@ -25,7 +25,7 @@ import { DEVICE_TRUST_LIMITS, PRIVATE_DEVICE_LIFETIME_MS, PRIVATE_DEVICE_RENEWAL
 import type { AgentHostAuthorizationLease } from './agentHostAuthorization'
 import type { DesktopOperations } from './desktopOperations'
 import { DesktopOperationUnavailableError } from './desktopOperations'
-import { GROUP_SESSION_LIMITS, groupSessionIdSchema } from '../shared/groupSessions'
+import { groupSessionIdSchema } from '../shared/groupSessions'
 import type { GroupSessionId, GroupSessionMessage } from '../shared/groupSessions'
 
 const workspacePolicySchema = z.object({ root: z.string().min(1), canSend: z.boolean() }).strict()
@@ -298,12 +298,16 @@ export class VSCodeDeviceHost {
     return !this.closed && !!pair && Date.parse(pair.expiresAt) > Date.now()
   }
 
-  private async peerGroupSessionMessages(pair: Pairing, groupId: GroupSessionId, cursor = 0): Promise<{
+  private async peerGroupSessionMessages(
+    pair: Pairing,
+    groupId: GroupSessionId,
+    options: { afterMessageId?: string; maxPageBytes?: number } = {},
+  ): Promise<{
     ownerId: string
     deviceId: string
     groupId: GroupSessionId
     messages: GroupSessionMessage[]
-    nextCursor?: number
+    nextAfterMessageId?: string
   }> {
     const empty = { ownerId: this.state!.ownerId, deviceId: pair.id, groupId, messages: [] as GroupSessionMessage[] }
     if (!this.groupSessionReader || !pair.workspaces.length) return empty
@@ -320,28 +324,62 @@ export class VSCodeDeviceHost {
       if (this.closed || !current || !this.permitted(pair.id) || !current.workspaces.some((item) => item.root === workspace.root)) {
         throw new DeviceRequestError(403)
       }
-      const startIndex = Math.max(0, Math.min(cursor, found.length))
+
+      const paginated = options.maxPageBytes !== undefined || options.afterMessageId !== undefined
+      if (!paginated) {
+        // Rolling-upgrade compatibility for older 4 MiB strict clients sending `{ groupId }` only.
+        const legacyMaxBytes = 3_500_000
+        const legacyItems = structuredClone(found)
+        const buildLegacy = (items: GroupSessionMessage[]) => ({
+          ownerId: this.state!.ownerId,
+          deviceId: pair.id,
+          groupId,
+          messages: items,
+        })
+        if (Buffer.byteLength(JSON.stringify(buildLegacy(legacyItems)), 'utf8') > legacyMaxBytes) {
+          for (let i = 0; i < legacyItems.length; i++) {
+            const msg = legacyItems[i]
+            if (!msg.images?.length) continue
+            if (!msg.text.trim()) {
+              msg.text = `[Attached ${msg.images.length} image${msg.images.length === 1 ? '' : 's'}: ${msg.images.map((img) => img.name).join(', ')}]`
+            }
+            delete msg.images
+            if (Buffer.byteLength(JSON.stringify(buildLegacy(legacyItems)), 'utf8') <= legacyMaxBytes) break
+          }
+        }
+        while (legacyItems.length > 1 && Buffer.byteLength(JSON.stringify(buildLegacy(legacyItems)), 'utf8') > legacyMaxBytes) {
+          legacyItems.shift()
+        }
+        return buildLegacy(legacyItems)
+      }
+
+      const anchorIndex = options.afterMessageId
+        ? found.findIndex((msg) => msg.id === options.afterMessageId)
+        : -1
+      const startIndex = anchorIndex >= 0 ? anchorIndex + 1 : 0
       if (startIndex >= found.length) return empty
-      const maxPageBytes = 16 * 1024 * 1024
+
+      const pageBudget = Math.min(options.maxPageBytes ?? 16 * 1024 * 1024, 16 * 1024 * 1024)
       const page: GroupSessionMessage[] = []
       let usedBytes = 256
       let endIndex = startIndex
       for (let i = startIndex; i < found.length; i++) {
         const item = structuredClone(found[i])
         const itemBytes = Buffer.byteLength(JSON.stringify(item), 'utf8') + 2
-        if (page.length > 0 && usedBytes + itemBytes > maxPageBytes) {
+        if (page.length > 0 && usedBytes + itemBytes > pageBudget) {
           break
         }
         page.push(item)
         usedBytes += itemBytes
         endIndex = i + 1
       }
+      const lastItem = page.at(-1)
       return {
         ownerId: this.state!.ownerId,
         deviceId: pair.id,
         groupId,
         messages: page,
-        ...(endIndex < found.length ? { nextCursor: endIndex } : {}),
+        ...(endIndex < found.length && lastItem ? { nextAfterMessageId: lastItem.id } : {}),
       }
     }
     return empty
@@ -436,11 +474,12 @@ export class VSCodeDeviceHost {
             z.object({}).strict().parse(body)
             result = await this.agentHostCatalog(pair, callerProviders)
           } else if (request.url === '/device/group-sessions/messages') {
-            const { groupId, cursor } = z.object({
+            const { groupId, afterMessageId, maxPageBytes } = z.object({
               groupId: groupSessionIdSchema,
-              cursor: z.number().int().nonnegative().max(GROUP_SESSION_LIMITS.maxMessagesPerGroup).optional(),
+              afterMessageId: z.uuid().optional(),
+              maxPageBytes: z.number().int().min(65_536).max(16 * 1024 * 1024).optional(),
             }).strict().parse(body)
-            result = await this.peerGroupSessionMessages(pair, groupId, cursor ?? 0)
+            result = await this.peerGroupSessionMessages(pair, groupId, { afterMessageId, maxPageBytes })
           } else {
             response.writeHead(404).end()
             return

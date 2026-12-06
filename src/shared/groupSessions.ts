@@ -146,6 +146,7 @@ export const groupSessionRecordSchema = z.object({
   createdAt: z.iso.datetime(),
   updatedAt: z.iso.datetime(),
   configUpdatedAt: z.iso.datetime().optional(),
+  syncedConfigHeadIds: z.array(z.string().regex(/^[a-f0-9]{64}$/)).max(64).optional(),
   nextSeq: z.number().int().positive(),
   participants: z.array(groupSessionParticipantSchema).max(GROUP_SESSION_LIMITS.maxParticipants),
   messages: z.array(groupSessionMessageSchema).max(GROUP_SESSION_LIMITS.maxMessagesPerGroup),

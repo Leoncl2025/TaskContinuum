@@ -68,6 +68,8 @@ test('opens links on the client and copies their original addresses without navi
     const network: string[] = []
     page.on('pageerror', (error) => errors.push(error.message))
     page.on('request', (request) => { if (/^(https?|wss?):/.test(request.url())) network.push(request.url()) })
+    await expect(page.getByRole('tab', { name: 'Verify seamless links', exact: true })).toBeVisible()
+    await page.getByRole('button', { name: 'Toggle task details', exact: true }).click()
     await expect(page.getByRole('heading', { name: 'Verify seamless links', level: 1 })).toBeVisible()
     await enableAutomaticLinks(app, page, profile)
     await app.evaluate(({ dialog, shell }, { openedFile, copied, openedCopies }) => {

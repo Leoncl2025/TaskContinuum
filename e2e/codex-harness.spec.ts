@@ -280,7 +280,7 @@ test('runs standalone Codex harness in Electron without VS Code: discovers threa
     app = await electron.launch({ args: [resolve('.')], cwd: resolve('.'), env: environment })
     const page: Page = await app.firstWindow()
     page.on('pageerror', (err) => pageErrors.push(err.message))
-    await expect(page.getByRole('heading', { level: 1, name: 'Standalone Codex Harness E2E' })).toBeVisible()
+    await expect(page.getByRole('tab', { name: 'Standalone Codex Harness E2E', exact: true })).toBeVisible()
     await app.evaluate(({ dialog }) => { dialog.showMessageBox = async () => ({ response: 1, checkboxChecked: false }) })
     await enableAutomaticLinks(app, page, profile)
     await expect.poll(() => page.evaluate(async () => (await window.remoteVSCode!.gitSync!.status()).state), { timeout: 25_000 }).toBe('idle')

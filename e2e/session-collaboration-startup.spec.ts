@@ -36,7 +36,7 @@ test('opens the desktop and runs native collaboration when the optional MCP desc
     })
     app = await electron.launch({ args: [resolve('.')], cwd: resolve('.'), env: environment })
     const page = await app.firstWindow()
-    await expect(page.getByRole('heading', { level: 1, name: 'Verify desktop startup' })).toBeVisible()
+    await expect(page.getByRole('tab', { name: 'Verify desktop startup', exact: true })).toBeVisible()
     await enableAutomaticLinks(app, page, profile)
     await app.evaluate(({ dialog }) => { dialog.showMessageBox = async () => ({ response: 1, checkboxChecked: false }) })
     await page.getByRole('button', { name: 'Agent Host sessions', exact: true }).click()

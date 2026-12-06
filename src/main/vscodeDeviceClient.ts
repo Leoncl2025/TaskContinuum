@@ -28,7 +28,7 @@ const peerGroupSessionMessagesResponseSchema = z.object({
   deviceId: z.uuid(),
   groupId: groupSessionIdSchema,
   messages: z.array(groupSessionMessageSchema).max(GROUP_SESSION_LIMITS.maxMessagesPerGroup),
-  nextCursor: z.number().int().positive().max(GROUP_SESSION_LIMITS.maxMessagesPerGroup).optional(),
+  nextAfterMessageId: z.uuid().optional(),
 }).strict()
 
 const peerSchema = z.object({ id: z.uuid(), root: z.string().min(1), invitation: deviceInvitationSchema,
@@ -304,7 +304,11 @@ export class VSCodeDeviceClient {
     return { sessions, warnings }
   }
 
-  async fetchGroupSessionMessages(root: string, groupId: GroupSessionId): Promise<GroupSessionMessage[][]> {
+  async fetchGroupSessionMessages(
+    root: string,
+    groupId: GroupSessionId,
+    maxPageBytes = 16 * 1024 * 1024,
+  ): Promise<GroupSessionMessage[][]> {
     const validGroupId = groupSessionIdSchema.parse(groupId)
     await this.load()
     const canonical = await this.root(root)
@@ -321,32 +325,57 @@ export class VSCodeDeviceClient {
           await abortable(warming, connectDeadline)
         }
         const collected: GroupSessionMessage[] = []
-        let cursor: number | undefined = 0
-        for (let pageIndex = 0; pageIndex < 32 && cursor !== undefined; pageIndex++) {
+        const seenIds = new Set<string>()
+        let afterMessageId: string | undefined
+        for (let pageIndex = 0; pageIndex < GROUP_SESSION_LIMITS.maxMessagesPerGroup + 4; pageIndex++) {
           const active = this.active.get(peer.id)!
           this.currentPeer(peer, active)
           const pageSignal = AbortSignal.any([active.abort.signal, AbortSignal.timeout(10_000)])
-          const response = peerGroupSessionMessagesResponseSchema.parse(
-            await deviceRequest(
+          let rawResponse: unknown
+          try {
+            rawResponse = await deviceRequest(
               active.tunnel.port,
               peer.invitation.port,
               peer.invitation.token,
               '/device/group-sessions/messages',
-              cursor > 0 ? { groupId: validGroupId, cursor } : { groupId: validGroupId },
+              {
+                groupId: validGroupId,
+                maxPageBytes,
+                ...(afterMessageId ? { afterMessageId } : {}),
+              },
               pageSignal,
-            ),
-          )
+            )
+          } catch (error) {
+            if (pageIndex === 0 && error instanceof DeviceRequestError && error.status === 400) {
+              // Rolling-upgrade fallback for older hosts that accept `{ groupId }` only.
+              rawResponse = await deviceRequest(
+                active.tunnel.port,
+                peer.invitation.port,
+                peer.invitation.token,
+                '/device/group-sessions/messages',
+                { groupId: validGroupId },
+                pageSignal,
+              )
+            } else {
+              throw error
+            }
+          }
+          const response = peerGroupSessionMessagesResponseSchema.parse(rawResponse)
           this.currentPeer(peer, active)
           if (response.ownerId !== peer.invitation.ownerId || response.deviceId !== peer.invitation.id || response.groupId !== validGroupId) {
             throw new Error('Device identity changed.')
           }
-          collected.push(...response.messages)
-          if (collected.length >= GROUP_SESSION_LIMITS.maxMessagesPerGroup) {
+          let addedThisPage = 0
+          for (const msg of response.messages) {
+            if (seenIds.has(msg.id)) continue
+            seenIds.add(msg.id)
+            collected.push(msg)
+            addedThisPage++
+          }
+          if (!response.nextAfterMessageId || addedThisPage === 0) {
             break
           }
-          cursor = response.nextCursor !== undefined && response.nextCursor > cursor
-            ? response.nextCursor
-            : undefined
+          afterMessageId = response.nextAfterMessageId
         }
         return collected.slice(-GROUP_SESSION_LIMITS.maxMessagesPerGroup)
       } catch {

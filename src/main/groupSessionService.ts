@@ -249,7 +249,22 @@ export class GroupSessionService {
           const parsed = workspaceGroupDocumentSchema.parse(raw)
           const rawMutations = parsed.pendingConfigMutations ? structuredClone(parsed.pendingConfigMutations) : []
           if (rawMutations.length > MAX_PENDING_CONFIG_MUTATIONS) {
-            pendingConfigMutations = rawMutations.slice(-MAX_PENDING_CONFIG_MUTATIONS)
+            const byGroup = new Map<string, PendingGroupConfigMutation>()
+            for (const item of rawMutations) {
+              const id = item.action === 'delete' ? item.groupId : item.config.groupId
+              byGroup.delete(id)
+              byGroup.set(id, item)
+            }
+            const deduped = [...byGroup.values()]
+            if (deduped.length <= MAX_PENDING_CONFIG_MUTATIONS) {
+              pendingConfigMutations = deduped
+            } else {
+              const deletes = deduped.filter((item) => item.action === 'delete')
+              const sets = deduped.filter((item) => item.action === 'set')
+              const keptDeletes = deletes.slice(-MAX_PENDING_CONFIG_MUTATIONS)
+              const remainingSlots = Math.max(0, MAX_PENDING_CONFIG_MUTATIONS - keptDeletes.length)
+              pendingConfigMutations = [...keptDeletes, ...sets.slice(-remainingSlots)]
+            }
             recovered = true
           } else {
             pendingConfigMutations = rawMutations
@@ -758,6 +773,12 @@ export class GroupSessionService {
       const activeConfigs = Object.values(resolved.active).sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt))
       for (const synced of activeConfigs) {
         if (pendingGroupIds.has(synced.groupId)) continue
+        const incomingHeads = [...(resolved.heads[synced.groupId] ?? [])].sort()
+        const groupRecordIds = new Set(
+          resolved.records
+            .filter((rec) => rec.payload.groupId === synced.groupId)
+            .map((rec) => rec.operationId),
+        )
         const existing = state.groups.find((item) => item.id === synced.groupId)
         if (!existing) {
           if (state.groups.length >= GROUP_SESSION_LIMITS.maxGroupsPerWorkspace) continue
@@ -768,6 +789,7 @@ export class GroupSessionService {
             createdAt: synced.createdAt,
             updatedAt: synced.updatedAt,
             configUpdatedAt: synced.updatedAt,
+            ...(incomingHeads.length > 0 ? { syncedConfigHeadIds: incomingHeads } : {}),
             nextSeq: 1,
             participants: synced.participants.map((member) => ({
               handle: member.handle,
@@ -782,11 +804,24 @@ export class GroupSessionService {
           continue
         }
 
-        const syncedUpdatedMs = Date.parse(synced.updatedAt)
-        const existingConfigMs = Date.parse(existing.configUpdatedAt ?? existing.createdAt)
-        if (Number.isFinite(syncedUpdatedMs) && Number.isFinite(existingConfigMs) && syncedUpdatedMs < existingConfigMs) {
-          continue
+        if (groupRecordIds.size > 0) {
+          if (existing.syncedConfigHeadIds?.length) {
+            const missingAppliedHead = existing.syncedConfigHeadIds.some((headId) => !groupRecordIds.has(headId))
+            if (missingAppliedHead) {
+              continue
+            }
+          }
+        } else {
+          const syncedUpdatedMs = Date.parse(synced.updatedAt)
+          const existingConfigMs = Date.parse(existing.configUpdatedAt ?? existing.createdAt)
+          if (Number.isFinite(syncedUpdatedMs) && Number.isFinite(existingConfigMs) && syncedUpdatedMs < existingConfigMs) {
+            continue
+          }
         }
+
+        const prevHeads = existing.syncedConfigHeadIds ?? []
+        const headsChanged = incomingHeads.length > 0
+          && (prevHeads.length !== incomingHeads.length || prevHeads.some((id, idx) => id !== incomingHeads[idx]))
 
         if (!sameGroupConfig(existing, synced)) {
           const priorByTarget = new Map(existing.participants.map((p) => [groupParticipantKey(p.target), p]))
@@ -794,6 +829,9 @@ export class GroupSessionService {
           existing.taskId = synced.taskId
           existing.title = synced.title
           existing.configUpdatedAt = synced.updatedAt
+          if (incomingHeads.length > 0) {
+            existing.syncedConfigHeadIds = incomingHeads
+          }
           if (Date.parse(synced.updatedAt) > Date.parse(existing.updatedAt)) {
             existing.updatedAt = synced.updatedAt
           }
@@ -809,6 +847,10 @@ export class GroupSessionService {
           })
           changed = true
           needsWatcherCleanup = true
+        } else if (headsChanged) {
+          existing.syncedConfigHeadIds = incomingHeads
+          existing.configUpdatedAt = synced.updatedAt
+          changed = true
         }
       }
 
@@ -965,7 +1007,7 @@ export class GroupSessionService {
 
     const wasUncertain = initialDelivery.state === 'uncertain' || priorCollabStatus?.state === 'uncertain'
     let nativeCompletedTurn: Turn | undefined
-    let nativeConfirmedOnEarlierPage = false
+    let nativeUnloadedOlderTurn = false
     let nativeTurnActive = false
     let provenAbsentOnNative = false
     {
@@ -995,12 +1037,23 @@ export class GroupSessionService {
               }),
             ])
             chat = connection.view.chat
-            if (existsInHistory) {
-              nativeCompletedTurn = chat?.turns.find((turn) => turn.id === priorTurnId)
-              if (!nativeCompletedTurn) {
-                nativeConfirmedOnEarlierPage = true
+            nativeCompletedTurn = chat?.turns.find((turn) => turn.id === priorTurnId)
+            if (existsInHistory && !nativeCompletedTurn) {
+              for (let pageStep = 0; pageStep < 64 && !nativeCompletedTurn && connection.view.history?.hasMore; pageStep++) {
+                await Promise.race([
+                  connection.loadHistory(),
+                  new Promise<never>((_, reject) => {
+                    const pageTimer = setTimeout(() => reject(new Error('Earlier history page load timed out.')), 8_000)
+                    pageTimer.unref?.()
+                  }),
+                ])
+                chat = connection.view.chat
+                nativeCompletedTurn = chat?.turns.find((turn) => turn.id === priorTurnId)
               }
-            } else {
+              if (!nativeCompletedTurn) {
+                nativeUnloadedOlderTurn = true
+              }
+            } else if (!existsInHistory) {
               provenAbsentOnNative = true
             }
           } else if (!nativeCompletedTurn && !connection.view.history?.hasMore) {
@@ -1049,35 +1102,50 @@ export class GroupSessionService {
 
       const now = this.isoNow()
 
-      if (
-        (nativeCompletedTurn
-          && nativeCompletedTurn.state !== ('cancelled' as TurnState)
-          && nativeCompletedTurn.state !== ('error' as TurnState))
-        || nativeConfirmedOnEarlierPage
-      ) {
-        const replyText = (delivery.explicitPost || !nativeCompletedTurn)
-          ? ''
-          : extractMarkdownReply(nativeCompletedTurn.responseParts)
-        const silent = !delivery.explicitPost && (!replyText || isSilentGroupAck(replyText))
-        delivery.state = nativeConfirmedOnEarlierPage && !nativeCompletedTurn
-          ? 'replied'
-          : (silent ? 'listened' : 'replied')
-        delivery.turnId = priorTurnId
-        delivery.reason = undefined
-        delivery.updatedAt = now
-        participant.lastDeliveredSeq = Math.max(participant.lastDeliveredSeq, message.seq)
-        group.updatedAt = now
-        if (!delivery.explicitPost && !silent && replyText) {
-          pendingMirror = {
-            sourceTurnId: priorTurnId,
-            replyMessageId: deterministicUuid(`${group.id}:${priorMessageId}:auto-reply`),
-            replyText,
-            parentHop: message.hop,
+      if (nativeUnloadedOlderTurn) {
+        throw new CollaborationError(
+          'CONFLICT',
+          'The previous delivery exists in earlier session history, but its final status could not be loaded yet. Inspect the member session before retrying.',
+        )
+      }
+
+      if (nativeCompletedTurn) {
+        if (nativeCompletedTurn.state === ('cancelled' as TurnState) || nativeCompletedTurn.state === ('error' as TurnState)) {
+          if (initialDelivery.state === 'uncertain') {
+            delivery.state = 'failed'
+            delivery.turnId = priorTurnId
+            delivery.reason = nativeCompletedTurn.state === ('cancelled' as TurnState)
+              ? 'Turn was cancelled on the member session.'
+              : 'Member session turn ended with an error.'
+            delivery.updatedAt = now
+            group.updatedAt = now
+            await this.persistState(state)
+            this.notifyChanged(canonical)
+            return { groupSnapshot: structuredClone(group), dispatch: undefined }
           }
+        } else {
+          const replyText = delivery.explicitPost
+            ? ''
+            : extractMarkdownReply(nativeCompletedTurn.responseParts)
+          const silent = !delivery.explicitPost && (!replyText || isSilentGroupAck(replyText))
+          delivery.state = silent ? 'listened' : 'replied'
+          delivery.turnId = priorTurnId
+          delivery.reason = undefined
+          delivery.updatedAt = now
+          participant.lastDeliveredSeq = Math.max(participant.lastDeliveredSeq, message.seq)
+          group.updatedAt = now
+          if (!delivery.explicitPost && !silent && replyText) {
+            pendingMirror = {
+              sourceTurnId: priorTurnId,
+              replyMessageId: deterministicUuid(`${group.id}:${priorMessageId}:auto-reply`),
+              replyText,
+              parentHop: message.hop,
+            }
+          }
+          await this.persistState(state)
+          this.notifyChanged(canonical)
+          return { groupSnapshot: structuredClone(group), dispatch: undefined }
         }
-        await this.persistState(state)
-        this.notifyChanged(canonical)
-        return { groupSnapshot: structuredClone(group), dispatch: undefined }
       }
 
       if (nativeTurnActive || priorCollabStatus?.state === 'delivered') {

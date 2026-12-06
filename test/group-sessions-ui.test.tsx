@@ -633,6 +633,14 @@ describe('Group Sessions UI: right-click creation, visual distinction, and singl
     // Sent image renders inside the message bubble in the chat log
     const log = screen.getByRole('log', { name: 'Messages in Design Sync' })
     expect(await within(log).findByRole('button', { name: 'Preview ui-mockup.png' })).toBeInTheDocument()
+
+    // Non-icon local file picker remains accessible via Group chat details ("choose image files…") and hidden file input!
+    await user.click(screen.getByRole('button', { name: 'Group chat details' }))
+    expect(screen.getByRole('button', { name: 'choose image files…' })).toBeEnabled()
+    await user.click(screen.getByRole('button', { name: 'choose image files…' }))
+    const secondFile = new File([pngBytes], 'picked-via-dialog.png', { type: 'image/png' })
+    await user.upload(screen.getByLabelText('Image files'), secondFile)
+    expect(await screen.findByRole('button', { name: 'Preview picked-via-dialog.png' })).toBeInTheDocument()
   })
 
   it('automatically syncs room history on open when another desktop views a Group Session and refreshes on F5', async () => {
