@@ -8,7 +8,7 @@ const root = fileURLToPath(new URL('.', import.meta.url))
 export default defineConfig({
   main: {
     build: {
-      externalizeDeps: { exclude: ['unified', 'remark-parse', 'remark-gfm', 'remark-frontmatter', 'mdast-util-to-string', '@microsoft/agent-host-protocol'] },
+      externalizeDeps: { exclude: ['unified', 'remark-parse', 'remark-gfm', 'remark-frontmatter', 'mdast-util-to-string', '@microsoft/agent-host-protocol', 'yaml'] },
       lib: { entry: { index: resolve(root, 'src/main/index.ts') }, formats: ['cjs'], fileName: (_format, name) => `${name}.cjs` },
     },
   },
