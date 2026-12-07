@@ -567,6 +567,8 @@ a.chat-image-reference { color: var(--link); }
   --group-border: color-mix(in srgb, var(--group-accent) 36%, var(--border));
   --group-badge-bg: color-mix(in srgb, var(--group-accent) 16%, transparent);
   --group-badge-fg: #2dd4bf;
+  --group-agent-bubble-bg: #292929;
+  --group-agent-bubble-code-bg: #383838;
 }
 .workbench[data-theme="light"] {
   --group-accent: #0d9488;
@@ -574,21 +576,45 @@ a.chat-image-reference { color: var(--link); }
   --group-border: color-mix(in srgb, var(--group-accent) 32%, var(--border));
   --group-badge-bg: color-mix(in srgb, var(--group-accent) 13%, transparent);
   --group-badge-fg: #0f766e;
+  --group-agent-bubble-bg: #f5f5f5;
+  --group-agent-bubble-code-bg: #e6e6e6;
 }
 
 .session-context-item-label { display: inline-flex; align-items: center; gap: 7px; }
 .session-context-item.is-group-create-action .codicon { color: var(--muted); font-size: 13px; }
 .session-context-item.is-danger:hover { color: var(--error); }
 
-/* Group Chat Panel (aligned with personal AgentHostPanel UI) */
-.group-assistant-header { flex-wrap: wrap; }
+/* Group Chat Panel — Teams-style light agent message cards (group chat only) */
+.group-chat-panel .message.group-message-assistant { display: flex; align-items: flex-start; gap: 10px; padding: 10px 18px; }
+.group-chat-panel .group-assistant-avatar { width: 28px; height: 28px; margin-top: 2px; border-color: transparent; }
+.group-chat-panel .group-assistant-avatar > .codicon { font-size: 14px; }
+.group-chat-panel .group-message-assistant[data-agent-tint="0"] .group-assistant-avatar { background: #1e3148; color: #7cc0ff; }
+.group-chat-panel .group-message-assistant[data-agent-tint="1"] .group-assistant-avatar { background: #183635; color: #4fd1c5; }
+.group-chat-panel .group-message-assistant[data-agent-tint="2"] .group-assistant-avatar { background: #2c2242; color: #c09eff; }
+.group-chat-panel .group-message-assistant[data-agent-tint="3"] .group-assistant-avatar { background: #3b2b19; color: #f3b36b; }
+.group-chat-panel .group-message-assistant[data-agent-tint="4"] .group-assistant-avatar { background: #3d1f2b; color: #f497b2; }
+.group-chat-panel .group-message-assistant[data-agent-tint="5"] .group-assistant-avatar { background: #1f3524; color: #86d497; }
+.workbench[data-theme="light"] .group-chat-panel .group-message-assistant[data-agent-tint="0"] .group-assistant-avatar { background: #e8f1fb; color: #1f5ea8; }
+.workbench[data-theme="light"] .group-chat-panel .group-message-assistant[data-agent-tint="1"] .group-assistant-avatar { background: #e6f4f1; color: #0f766e; }
+.workbench[data-theme="light"] .group-chat-panel .group-message-assistant[data-agent-tint="2"] .group-assistant-avatar { background: #f0ebfa; color: #6541a5; }
+.workbench[data-theme="light"] .group-chat-panel .group-message-assistant[data-agent-tint="3"] .group-assistant-avatar { background: #fdf1e1; color: #9a5313; }
+.workbench[data-theme="light"] .group-chat-panel .group-message-assistant[data-agent-tint="4"] .group-assistant-avatar { background: #fbe9ee; color: #a12c50; }
+.workbench[data-theme="light"] .group-chat-panel .group-message-assistant[data-agent-tint="5"] .group-assistant-avatar { background: #eaf4ea; color: #2e6b3e; }
+
+.group-chat-panel .group-assistant-column { flex: 1; min-width: 0; display: flex; flex-direction: column; align-items: flex-start; }
+.group-chat-panel .message header.group-assistant-header { width: 100%; flex-wrap: wrap; gap: 6px; margin-bottom: 5px; }
 .group-assistant-handle-tag { padding: 0 6px; border-radius: 999px; background: var(--raised); border: 1px solid var(--border); color: var(--muted); font-size: 10.5px; font-weight: 500; line-height: 16px; }
+.group-assistant-time { color: var(--subtle); font-size: 11px; line-height: 16px; font-variant-numeric: tabular-nums; user-select: none; }
 .group-open-session-link { display: inline-flex; align-items: center; gap: 4px; margin-left: auto; padding: 1px 6px; border-radius: var(--radius-sm); color: var(--link); font-size: 11px; user-select: none; }
 .group-open-session-link:hover { background: var(--hover); text-decoration: underline; }
 .group-open-session-link > .codicon { font-size: 12px; }
 
+.group-chat-panel .group-assistant-bubble { width: fit-content; max-width: 100%; min-width: 0; padding: 10px 14px; border-radius: 8px; background: var(--group-agent-bubble-bg); overflow-wrap: anywhere; }
+.group-chat-panel .group-assistant-bubble:has(.markdown-block-anchor) { width: 100%; }
+.group-chat-panel .group-assistant-bubble .message-markdown :not(pre) > code { background: var(--group-agent-bubble-code-bg); }
+
 .group-turn-meta-user { flex-wrap: wrap; gap: 6px 10px; }
-.group-turn-meta-assistant { flex-wrap: wrap; gap: 6px 10px; }
+.group-chat-panel .group-turn-meta-assistant { flex-wrap: wrap; gap: 6px 10px; padding: 5px 2px 0; }
 .group-turn-deliveries { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 5px; }
 .group-delivery-pill { display: inline-flex; align-items: center; gap: 4px; min-height: 19px; padding: 0 6px; border: 1px solid color-mix(in srgb, var(--border) 72%, transparent); border-radius: 999px; background: color-mix(in srgb, var(--raised) 70%, transparent); font-size: 10px; line-height: 16px; color: var(--muted); }
 .group-delivery-pill > .codicon { font-size: 10.5px; }

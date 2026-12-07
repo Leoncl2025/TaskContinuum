@@ -745,4 +745,100 @@ describe('Group Sessions UI: right-click creation, visual distinction, and singl
     })
     expect(onSyncHistory).toHaveBeenCalledTimes(2)
   })
+
+  it('wraps agent session replies in Teams-style light bubbles only inside GroupSessionPanel, leaving 1-on-1 AgentHostPanel flat', async () => {
+    const { devBinding, testBinding } = createMockBindings()
+    const groupId: GroupSessionId = `room:${crypto.randomUUID()}`
+    const groupRecord: GroupSessionRecord = {
+      id: groupId,
+      taskId: 'T-0002',
+      title: '发版Session Group+Codex',
+      createdAt: '2026-12-07T05:50:00.000Z',
+      updatedAt: '2026-12-07T05:54:00.000Z',
+      nextSeq: 3,
+      participants: [
+        { handle: 'code-review', taskId: 'T-0002', target: devBinding.agentHost, labelSnapshot: 'code review', lastDeliveredSeq: 2 },
+        { handle: 'wiki', taskId: 'T-0002', target: testBinding.agentHost, labelSnapshot: 'Wiki', lastDeliveredSeq: 2 },
+      ],
+      messages: [
+        {
+          id: crypto.randomUUID(),
+          seq: 1,
+          createdAt: '2026-12-07T05:52:25.272Z',
+          sender: { kind: 'session', handle: 'code-review', label: 'code review', taskId: 'T-0002', target: devBinding.agentHost },
+          text: '**群聊分支目前停在 `e0d7e44`，已核对远端。**',
+          mentions: [],
+          hop: 1,
+          deliveries: [],
+        },
+        {
+          id: crypto.randomUUID(),
+          seq: 2,
+          createdAt: '2026-12-07T05:53:10.000Z',
+          sender: { kind: 'session', handle: 'wiki', label: 'Wiki', taskId: 'T-0002', target: testBinding.agentHost },
+          text: '**Wiki / 文档侧现状：** 安装指南已就绪。',
+          mentions: [],
+          hop: 1,
+          deliveries: [],
+        },
+      ],
+    }
+
+    const oneOnOneView: AgentHostView = {
+      target: devBinding.agentHost,
+      state: 'connected',
+      protocolVersion: '1.0.0',
+      canSend: true,
+      readOnly: false,
+      terminals: {},
+      chat: {
+        resource: devBinding.agentHost.chatId,
+        title: 'code review',
+        modifiedAt: '2026-12-07T05:54:00.000Z',
+        status: 1,
+        turns: [{
+          id: crypto.randomUUID(),
+          state: 'complete' as never,
+          startedAt: '2026-12-07T05:52:00.000Z',
+          message: { text: '现状', origin: { kind: MessageKind.User } },
+          responseParts: [{ id: 'ans-1', kind: 'markdown' as never, content: '1-on-1 flat reply.' }],
+          usage: undefined,
+        }],
+      },
+    }
+    installMinimalAgentHostBridge(new Map([[devBinding.agentHost.chatId, oneOnOneView]]))
+
+    const { unmount } = render(
+      <GroupSessionPanel
+        task={fixtureTasks[1]}
+        group={groupRecord}
+        onSendMessage={vi.fn(async () => groupRecord)}
+        onResumeDelivery={vi.fn(async () => groupRecord)}
+        onClose={() => {}}
+      />,
+    )
+
+    const groupPanel = screen.getByRole('complementary', { name: 'Group session 发版Session Group+Codex' })
+    const agentCards = groupPanel.querySelectorAll('.message.group-message-assistant')
+    expect(agentCards).toHaveLength(2)
+    for (const card of agentCards) {
+      expect(card.querySelector('.group-assistant-avatar')).not.toBeNull()
+      expect(card.querySelector('.group-assistant-header .group-assistant-time')).not.toBeNull()
+      expect(card.querySelector('.group-assistant-bubble .message-markdown')).not.toBeNull()
+    }
+    unmount()
+
+    render(
+      <AgentHostPanel
+        task={fixtureTasks[1]}
+        target={devBinding.agentHost}
+        onDetach={() => {}}
+        onClose={() => {}}
+      />,
+    )
+    expect(await screen.findByText('1-on-1 flat reply.')).toBeInTheDocument()
+    const singlePanel = screen.getByRole('complementary', { name: 'Agent Host task chat' })
+    expect(singlePanel.querySelector('.group-message-assistant')).toBeNull()
+    expect(singlePanel.querySelector('.group-assistant-bubble')).toBeNull()
+  })
 })

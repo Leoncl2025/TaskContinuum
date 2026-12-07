@@ -105,6 +105,16 @@ interface ActiveMentionCompletion {
   readonly endOffset: number
 }
 
+const AGENT_AVATAR_TINT_COUNT = 6
+
+function agentAvatarTintIndex(handle: string): number {
+  let hash = 0
+  for (let i = 0; i < handle.length; i += 1) {
+    hash = ((hash << 5) - hash + handle.charCodeAt(i)) | 0
+  }
+  return Math.abs(hash) % AGENT_AVATAR_TINT_COUNT
+}
+
 function detectMentionCompletion(text: string, caretOffset: number): ActiveMentionCompletion | null {
   const before = text.slice(0, caretOffset)
   const match = /(?:^|[\s([{"'，。！？、：；])@([a-zA-Z0-9_-]{0,32})$/.exec(before)
@@ -267,36 +277,47 @@ const GroupMessageItem = memo(function GroupMessageItem({
     <ChatLinkTargetContext.Provider value={sender.target}>
       <ChatLinkActiveContext.Provider value={active}>
         <div data-turn-id={message.id} data-group-seq={message.seq}>
-          <article className="message message-assistant">
-            <header className="turn-header turn-header-assistant group-assistant-header">
-              <span className="turn-actor-avatar is-assistant" aria-hidden="true">
-                <Icon name={harnessIcon} />
-              </span>
-              <strong className="turn-actor-name">{displayLabel}</strong>
-              <span className="turn-machine-badge is-assistant" title={`${harnessLabel} @ ${sender.target.owner.machineName}`}>
-                {`${harnessLabel} · ${ownerDisplay}`}
-              </span>
-              <span className="group-assistant-handle-tag">@{sender.handle}</span>
-              {senderSessionRef && onSelectLinkedSession && (
-                <button
-                  type="button"
-                  className="group-open-session-link"
-                  title={`Open ${displayLabel} 1-on-1 chat`}
-                  onClick={() => onSelectLinkedSession(senderSessionRef.taskId, senderSessionRef.binding)}
-                >
-                  <Icon name="go-to-file" />
-                  <span>Open session</span>
-                </button>
+          <article
+            className="message message-assistant group-message-assistant"
+            data-agent-tint={agentAvatarTintIndex(sender.handle)}
+          >
+            <span className="turn-actor-avatar is-assistant group-assistant-avatar" aria-hidden="true">
+              <Icon name={harnessIcon} />
+            </span>
+            <div className="group-assistant-column">
+              <header className="turn-header turn-header-assistant group-assistant-header">
+                <strong className="turn-actor-name">{displayLabel}</strong>
+                <span className="turn-machine-badge is-assistant" title={`${harnessLabel} @ ${sender.target.owner.machineName}`}>
+                  {`${harnessLabel} · ${ownerDisplay}`}
+                </span>
+                <span className="group-assistant-handle-tag">@{sender.handle}</span>
+                {timestamp && (
+                  <time className="group-assistant-time" dateTime={timestamp.iso} title={timestamp.tooltip}>
+                    {timestamp.short}
+                  </time>
+                )}
+                {senderSessionRef && onSelectLinkedSession && (
+                  <button
+                    type="button"
+                    className="group-open-session-link"
+                    title={`Open ${displayLabel} 1-on-1 chat`}
+                    onClick={() => onSelectLinkedSession(senderSessionRef.taskId, senderSessionRef.binding)}
+                  >
+                    <Icon name="go-to-file" />
+                    <span>Open session</span>
+                  </button>
+                )}
+              </header>
+              <div className="group-assistant-bubble">
+                <ChatMarkdown source={cleanedMarkdown} />
+              </div>
+              {deliveryNodes && (
+                <div className="message-turn-meta message-turn-meta-assistant group-turn-meta-assistant">
+                  {deliveryNodes}
+                </div>
               )}
-            </header>
-            <ChatMarkdown source={cleanedMarkdown} />
-          </article>
-          {(deliveryNodes || timestamp) && (
-            <div className="message-turn-meta message-turn-meta-assistant group-turn-meta-assistant">
-              {timestamp && <time dateTime={timestamp.iso} title={timestamp.tooltip}>{timestamp.short}</time>}
-              {deliveryNodes}
             </div>
-          )}
+          </article>
         </div>
       </ChatLinkActiveContext.Provider>
     </ChatLinkTargetContext.Provider>
