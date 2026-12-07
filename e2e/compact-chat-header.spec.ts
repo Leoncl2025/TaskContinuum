@@ -949,7 +949,7 @@ for (const scenario of [
       const alignment = await send.evaluate((element) => {
         const button = element.getBoundingClientRect()
         const icon = element.querySelector('.codicon')!.getBoundingClientRect()
-        const refresh = element.parentElement!.querySelector('[aria-label="Retry loading models"]')!.getBoundingClientRect()
+        const refresh = element.closest('.composer-toolbar')!.querySelector('[aria-label="Retry loading models"]')!.getBoundingClientRect()
         return {
           horizontalOffset: icon.x + icon.width / 2 - button.x - button.width / 2,
           verticalOffset: icon.y + icon.height / 2 - button.y - button.height / 2,

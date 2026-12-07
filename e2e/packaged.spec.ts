@@ -82,6 +82,7 @@ test('runs the packaged desktop and standalone task CLI without the source check
     expect(JSON.parse(created.stdout)).toMatchObject({ taskId: 'T-0001' })
     await page!.getByRole('button', { name: 'Refresh workspace', exact: true }).click()
     await page!.getByRole('button', { name: 'T-0001 Packaged smoke task', exact: true }).click()
+    await page!.getByRole('button', { name: 'Toggle task details', exact: true }).click()
     await expect(page!.getByRole('heading', { level: 1, name: 'Packaged smoke task' })).toBeVisible()
     await app!.close()
     app = undefined
