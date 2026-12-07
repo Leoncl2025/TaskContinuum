@@ -270,33 +270,42 @@ export class GroupSessionService {
             pendingConfigMutations = rawMutations
           }
           const timestamp = this.isoNow()
-          groups = parsed.groups.map((group) => ({
-            ...group,
-            messages: group.messages.map((msg) => ({
-              ...msg,
-              deliveries: msg.deliveries.map((delivery) => {
-                if (delivery.state === 'queued') {
-                  recovered = true
-                  return {
-                    ...delivery,
-                    state: 'blocked' as const,
-                    updatedAt: timestamp,
-                    reason: 'Paused on application restart; click Retry to deliver.',
+          groups = parsed.groups.map((group) => {
+            const hydratedGroup: GroupSessionRecord = {
+              ...group,
+              messages: group.messages.map((msg) => ({
+                ...msg,
+                deliveries: msg.deliveries.map((delivery) => {
+                  if (delivery.state === 'queued') {
+                    recovered = true
+                    return {
+                      ...delivery,
+                      state: 'blocked' as const,
+                      updatedAt: timestamp,
+                      reason: 'Paused on application restart; click Retry to deliver.',
+                    }
                   }
-                }
-                if (delivery.state === 'dispatching') {
-                  recovered = true
-                  return {
-                    ...delivery,
-                    state: 'uncertain' as const,
-                    updatedAt: timestamp,
-                    reason: 'Application stopped before delivery confirmation; inspect the member session before retrying.',
+                  if (delivery.state === 'dispatching') {
+                    recovered = true
+                    return {
+                      ...delivery,
+                      state: 'uncertain' as const,
+                      updatedAt: timestamp,
+                      reason: 'Application stopped before delivery confirmation; inspect the member session before retrying.',
+                    }
                   }
-                }
-                return delivery
-              }),
-            })),
-          }))
+                  return delivery
+                }),
+              })),
+            }
+            if (hydratedGroup.messages.length > 1) {
+              const healed = reconcileGroupHistorySnapshot(hydratedGroup, [], [], timestamp)
+              if (healed.changed) {
+                recovered = true
+              }
+            }
+            return hydratedGroup
+          })
         } catch (error) {
           if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
             throw new CollaborationError('UNAVAILABLE', 'Group session records could not be read.')

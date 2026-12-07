@@ -353,7 +353,10 @@ export function describeGroupSender(sender: GroupMessageSender): string {
 export interface GroupEnvelopeBuildInput {
   readonly group: Pick<GroupSessionRecord, 'id' | 'taskId' | 'title' | 'participants'>
   readonly recipient: Pick<GroupSessionParticipant, 'handle' | 'labelSnapshot'>
-  readonly unreadContext: readonly Pick<GroupSessionMessage, 'seq' | 'sender' | 'text' | 'images'>[]
+  readonly unreadContext: readonly (Pick<GroupSessionMessage, 'seq' | 'sender' | 'text' | 'images'> & {
+    readonly id?: string
+    readonly createdAt?: string
+  })[]
   readonly currentMessage: Pick<GroupSessionMessage, 'seq' | 'sender' | 'text'> & {
     readonly id?: string
     readonly images?: readonly ChatImageAttachment[]
@@ -439,8 +442,17 @@ export function formatGroupSingleTrackEnvelope(input: GroupEnvelopeBuildInput): 
       const item = selected[index]
       const imageNote = formatAttachmentNote(item.images)
       const rawText = item.text && imageNote ? `${item.text} ${imageNote}` : (item.text || imageNote)
-      const condensed = rawText.length > 1_200 ? `${rawText.slice(0, 1_199)}…` : rawText
-      const line = `- [#${item.seq} ${describeGroupSender(item.sender)}]: ${condensed}`
+      const singleLineText = rawText.replace(/\s*\r?\n\s*/g, ' ').trim()
+      const condensed = singleLineText.length > 1_200 ? `${singleLineText.slice(0, 1_199)}…` : singleLineText
+      const safeSender = sanitizeHeaderSegment(describeGroupSender(item.sender))
+      const validItemId = item.id && z.uuid().safeParse(item.id).success ? item.id.toLowerCase() : undefined
+      const validItemAt = item.createdAt && z.iso.datetime().safeParse(item.createdAt).success ? item.createdAt : undefined
+      const metaSegments = [
+        ...(validItemId ? [`id:${validItemId}`] : []),
+        ...(validItemAt ? [`at:${validItemAt}`] : []),
+      ]
+      const metaSuffix = metaSegments.length > 0 ? ` | ${metaSegments.join(' | ')}` : ''
+      const line = `- [#${item.seq} ${safeSender}${metaSuffix}]: ${condensed}`
       const candidateLines = [line, ...lines]
       const candidateBlock = `\nUnread group context (${candidateLines.length} message${candidateLines.length === 1 ? '' : 's'}):\n${candidateLines.join('\n')}\n`
       if (candidateBlock.length > remainingForContext) break

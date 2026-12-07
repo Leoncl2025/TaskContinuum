@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { AgentHostConnection } from '../src/main/agentHostConnection'
 import { connectLocalAgentHost } from '../src/main/agentHostTransport'
 import { newSshKeyPair, openSessionSshBridge, startSessionSshHost } from '../src/main/devTunnel/sessionSsh'
+import { deterministicGroupUuid, reconcileGroupHistorySnapshot } from '../src/main/groupSessionHistorySync'
 import { GroupSessionService } from '../src/main/groupSessionService'
 import { canonicalPolicyRoot } from '../src/main/linkedSessionPolicy'
 import { createGroupSessionConfigRecord, resolveGroupSessionConfigs } from '../src/main/remoteConfig/groupSessionRecords'
@@ -1995,5 +1996,393 @@ describe('Single-Track Envelope Group Sessions service', () => {
     ) as Record<string, unknown>
     expect('nextAfterMessageId' in legacyResp).toBe(false)
     expect(Buffer.byteLength(JSON.stringify(legacyResp), 'utf8')).toBeLessThan(4 * 1024 * 1024)
+  })
+
+  it('prevents multi-line Unread group context phantom duplicates & seq drift, orders concurrent/skewed messages causally & chronologically, deduplicates explicit posts, and self-heals polluted histories on startup', async () => {
+    const f = await createMultiSessionGroupFixture()
+    const service = f.createService()
+    const room = await service.create(f.workspaceRoot, {
+      taskId: 'T-0002',
+      title: '迭代',
+      participants: [
+        { handle: 'dev', taskId: 'T-0002', target: f.devTarget, label: 'Local Perf Agents' },
+        { handle: 'test', taskId: 'T-0003', target: f.testTarget, label: 'QA Runner' },
+        { handle: 'build', taskId: 'T-0002', target: f.buildTarget, label: 'Build Worker' },
+      ],
+    })
+
+    // ── 1. Multi-turn 1-on-1 with @dev producing 30-line replies, followed by delayed wakeup of @test & @build (plus legacy multi-line context envelope) ──
+    const q1 = await service.sendMessage(f.workspaceRoot, {
+      groupId: room.id,
+      messageId: randomUUID(),
+      text: '@dev 你清楚这个项目的背景和目标吗？',
+      senderDisplayName: 'Liang Chen',
+    })
+    const devTurn1 = q1.messages[0].deliveries[0].turnId!
+    const multiLineReply1 = [
+      '清楚。我核对了本会话记录、任务目录以及关联的线上/线下分析会话，当前项目的背景如下：',
+      '',
+      ...Array.from({ length: 28 }, (_, i) => `- 详细分析条目 ${i + 1}：Ruby SSR 导航性能优化与门禁指标说明（避免上下文膨胀）。`),
+    ].join('\n')
+    f.hostDev.action({
+      type: 'chat/responsePart',
+      turnId: devTurn1,
+      part: { id: 'ml-1', kind: 'markdown', content: multiLineReply1 },
+    })
+    f.hostDev.action({ type: 'chat/turnComplete', turnId: devTurn1, duration: 30 })
+
+    await vi.waitFor(async () => {
+      expect((await service.get(f.workspaceRoot, room.id))?.messages).toHaveLength(2)
+    })
+
+    const q2 = await service.sendMessage(f.workspaceRoot, {
+      groupId: room.id,
+      messageId: randomUUID(),
+      text: '@dev 你把项目背景告诉大家，你清楚各个组每个成员的角色吗？',
+      senderDisplayName: 'Liang Chen',
+    })
+    const devTurn2 = q2.messages[2].deliveries[0].turnId!
+    const multiLineReply2 = [
+      '清楚！下面先把项目背景同步给全体成员，@test @build 请准备预检：',
+      '',
+      '### 一、全员同步项目目标',
+      '- 目标仓库与 SSR 首屏指标基线',
+      '- 严禁并发跑多套构建与测试',
+    ].join('\n')
+    f.hostDev.action({
+      type: 'chat/responsePart',
+      turnId: devTurn2,
+      part: { id: 'ml-2', kind: 'markdown', content: multiLineReply2 },
+    })
+    f.hostDev.action({ type: 'chat/turnComplete', turnId: devTurn2, duration: 30 })
+
+    await vi.waitFor(async () => {
+      expect((await service.get(f.workspaceRoot, room.id))?.messages).toHaveLength(4)
+      expect(f.hostTest.dispatches).toHaveLength(1)
+      expect(f.hostBuild.dispatches).toHaveLength(1)
+    })
+
+    // Also inject a legacy-formatted envelope (without `id:`/`at:` metadata and with raw multi-line Unread group context) on @build
+    const legacyWakeupTurn = randomUUID()
+    const legacyWakeupEnv = [
+      `[TaskContinuum Group Session · 迭代 | ${room.id} | task:T-0002 | seq:4 | id:${q2.messages[2].id} | to:@build]`,
+      'Participants: @dev (Local Perf Agents), @test (QA Runner), @build (Build Worker — You)',
+      'Unread group context (3 messages):',
+      `- [#1 Liang Chen (User)]: @dev 你清楚这个项目的背景和目标吗？`,
+      `- [#2 @dev (Local Perf Agents)]: ${multiLineReply1.slice(0, 800)}`,
+      `- [#3 Liang Chen (User)]: @dev 你把项目背景告诉大家，你清楚各个组每个成员的角色吗？`,
+      `Current message (#4 from @dev (Local Perf Agents)):`,
+      multiLineReply2,
+      '',
+      '---',
+      `Reply instructions (Group Session ${room.id}): Reply normally.`,
+    ].join('\n')
+    f.hostBuild.action({
+      type: 'chat/turnStarted',
+      turnId: legacyWakeupTurn,
+      startedAt: '2026-12-07T11:06:17.365Z',
+      message: { text: legacyWakeupEnv, origin: { kind: 'user' as never } },
+    })
+    f.hostBuild.action({
+      type: 'chat/responsePart',
+      turnId: legacyWakeupTurn,
+      part: { id: 'b-silent', kind: 'markdown', content: '[NO_REPLY]' },
+    })
+    f.hostBuild.action({ type: 'chat/turnComplete', turnId: legacyWakeupTurn, duration: 10 })
+
+    // Run syncHistory 3 consecutive times -> zero phantom duplicates, zero seq drift, machine badge preserved!
+    const sync1 = (await service.syncHistory(f.workspaceRoot, room.id))!
+    const sync2 = (await service.syncHistory(f.workspaceRoot, room.id))!
+    const sync3 = (await service.syncHistory(f.workspaceRoot, room.id))!
+    expect(sync1.messages).toHaveLength(4)
+    expect(sync2.messages).toHaveLength(4)
+    expect(sync3.messages).toHaveLength(4)
+    expect(sync3.nextSeq).toBe(5)
+    expect(sync3.messages.map((m) => m.seq)).toEqual([1, 2, 3, 4])
+    expect(sync3.messages[2].sender).toMatchObject({ kind: 'user', displayName: 'Liang Chen', machineName: 'Studio-Local' })
+
+    // ── 2. Startup self-healing (`loadState`) of an already-polluted room JSON with drifted `context:*` phantoms above real 18:43 messages ──
+    const pollutedRoomId = `room:${randomUUID()}` as const
+    const realReply1Id = randomUUID()
+    const realPrompt2Id = randomUUID()
+    const realReply2Id = randomUUID()
+    const phantomUserKey = `seq:8:user:liang chen:@dev 你把项目背景告诉大家，你清楚各个组每个成员的角色吗？`
+    const phantomAgentKey = `seq:7:session:dev:清楚。我核对了本会话记录、任务目录以及关联的线上/线下分析会话，当前项目的背景如下：`
+    const pollutedDir = join(f.workspaceRoot, '..', 'polluted-self-heal')
+    const wsHash = (await import('node:crypto')).createHash('sha256').update(f.canonicalWorkspace).digest('hex')
+    await mkdir(join(pollutedDir, 'group-sessions'), { recursive: true })
+    await writeFile(join(pollutedDir, 'group-sessions', `${wsHash}.json`), JSON.stringify({
+      schemaVersion: 1,
+      groups: [{
+        id: pollutedRoomId,
+        taskId: 'T-0002',
+        title: '迭代-Polluted',
+        createdAt: '2026-12-07T08:38:00.000Z',
+        updatedAt: '2026-12-07T11:06:17.365Z',
+        nextSeq: 13,
+        participants: [
+          { handle: 'dev', taskId: 'T-0002', target: f.devTarget, labelSnapshot: 'Local Perf Agents', lastDeliveredSeq: 11 },
+          { handle: 'test', taskId: 'T-0003', target: f.testTarget, labelSnapshot: 'QA Runner', lastDeliveredSeq: 0 },
+        ],
+        messages: [
+          {
+            id: realReply1Id,
+            seq: 7,
+            createdAt: '2026-12-07T10:42:38.459Z',
+            sender: { kind: 'session', handle: 'dev', label: 'Local Perf Agents', taskId: 'T-0002', target: f.devTarget, sourceTurnId: randomUUID() },
+            text: multiLineReply1,
+            mentions: [],
+            hop: 1,
+            deliveries: [],
+          },
+          // Drifted phantom user message stamped 19:01:57 placed ABOVE real 18:43:33 prompt!
+          {
+            id: deterministicGroupUuid(`${pollutedRoomId}:context:${phantomUserKey}`),
+            seq: 8,
+            createdAt: '2026-12-07T11:01:57.635Z',
+            sender: { kind: 'user', displayName: 'Liang Chen' },
+            text: '@dev 你把项目背景告诉大家，你清楚各个组每个成员的角色吗？',
+            mentions: ['dev'],
+            hop: 0,
+            deliveries: [],
+          },
+          // Drifted phantom single-line excerpt of #7 stamped 19:01:57 (whose seq shifted from 7 to 9!)
+          {
+            id: deterministicGroupUuid(`${pollutedRoomId}:context:${phantomAgentKey}`),
+            seq: 9,
+            createdAt: '2026-12-07T11:01:57.635Z',
+            sender: { kind: 'session', handle: 'dev', label: 'Local Perf Agents', taskId: 'T-0002', target: f.devTarget },
+            text: '清楚。我核对了本会话记录、任务目录以及关联的线上/线下分析会话，当前项目的背景如下：',
+            mentions: [],
+            hop: 1,
+            deliveries: [],
+          },
+          {
+            id: realPrompt2Id,
+            seq: 10,
+            createdAt: '2026-12-07T10:43:33.293Z',
+            sender: { kind: 'user', displayName: 'Liang Chen', machineName: 'lianc-studio', clientId: randomUUID() },
+            text: '@dev 你把项目背景告诉大家，你清楚各个组每个成员的角色吗？',
+            mentions: ['dev'],
+            hop: 0,
+            deliveries: [{
+              handle: 'dev',
+              taskId: 'T-0002',
+              target: f.devTarget,
+              messageId: randomUUID(),
+              turnId: randomUUID(),
+              state: 'replied',
+              updatedAt: '2026-12-07T10:46:29.859Z',
+            }],
+          },
+          {
+            id: realReply2Id,
+            seq: 11,
+            createdAt: '2026-12-07T10:46:29.859Z',
+            sender: { kind: 'session', handle: 'dev', label: 'Local Perf Agents', taskId: 'T-0002', target: f.devTarget, sourceTurnId: randomUUID() },
+            text: multiLineReply2,
+            mentions: [],
+            hop: 1,
+            deliveries: [],
+          },
+        ],
+      }],
+    }, null, 2))
+
+    const healedSvc = new GroupSessionService({
+      directory: pollutedDir,
+      collaboration: service['deps'].collaboration,
+      agentHosts: f.agentHosts,
+      identity: async () => f.owner,
+    })
+    cleanups.push(() => healedSvc.close())
+
+    const healed = (await healedSvc.get(f.workspaceRoot, pollutedRoomId))!
+    expect(healed.messages.map((m) => ({ id: m.id, seq: m.seq, createdAt: m.createdAt }))).toEqual([
+      { id: realReply1Id, seq: 1, createdAt: '2026-12-07T10:42:38.459Z' },
+      { id: realPrompt2Id, seq: 2, createdAt: '2026-12-07T10:43:33.293Z' },
+      { id: realReply2Id, seq: 3, createdAt: '2026-12-07T10:46:29.859Z' },
+    ])
+    expect(healed.nextSeq).toBe(4)
+    expect(healed.participants.find((p) => p.handle === 'dev')?.lastDeliveredSeq).toBe(3)
+    expect(healed.participants.find((p) => p.handle === 'test')?.lastDeliveredSeq).toBe(0)
+
+    // ── 3. Cross-device concurrent seq=8 collision + 3s client-host clock skew + verified context recovery + explicitPost dedup ──
+    const orderRoomId = `room:${randomUUID()}` as const
+    const promptA8Id = randomUUID()
+    const replyA9TurnId = randomUUID()
+    const replyA9Id = randomUUID()
+    const promptA10Id = randomUUID()
+    const promptB8Id = randomUUID()
+    const skewedPromptId = randomUUID()
+    const skewedTurnId = randomUUID()
+    const skewedReplyId = randomUUID()
+    const offlineVerifiedId = randomUUID()
+    const explicitPostTurnId = randomUUID()
+    const explicitPostedMsgId = randomUUID()
+
+    const orderRecord = {
+      id: orderRoomId,
+      taskId: 'T-0002',
+      title: 'Chrono + Causal Room',
+      createdAt: '2026-12-07T10:00:00.000Z',
+      updatedAt: '2026-12-07T10:00:00.000Z',
+      nextSeq: 11,
+      participants: [
+        { handle: 'dev', taskId: 'T-0002', target: f.devTarget, labelSnapshot: 'Dev', lastDeliveredSeq: 0 },
+        { handle: 'test', taskId: 'T-0003', target: f.testTarget, labelSnapshot: 'Test', lastDeliveredSeq: 0 },
+      ],
+      messages: [
+        // Skewed prompt (18:43:35) vs skewed host reply (18:43:32) -> prompt MUST stay before its causal reply!
+        {
+          id: skewedReplyId,
+          seq: 2,
+          createdAt: '2026-12-07T10:43:32.000Z',
+          sender: { kind: 'session' as const, handle: 'dev', label: 'Dev', taskId: 'T-0002', target: f.devTarget, sourceTurnId: skewedTurnId },
+          text: 'Answer from 3s slower host clock',
+          mentions: [],
+          hop: 1,
+          deliveries: [],
+        },
+        {
+          id: skewedPromptId,
+          seq: 1,
+          createdAt: '2026-12-07T10:43:35.000Z',
+          sender: { kind: 'user' as const, displayName: 'Liang Chen' },
+          text: 'Question from faster client clock',
+          mentions: ['dev'],
+          hop: 0,
+          deliveries: [{ handle: 'dev', taskId: 'T-0002', target: f.devTarget, messageId: skewedTurnId, turnId: skewedTurnId, state: 'replied' as const, updatedAt: '2026-12-07T10:43:35.000Z' }],
+        },
+        {
+          id: promptA8Id,
+          seq: 8,
+          createdAt: '2026-12-07T10:45:00.000Z',
+          sender: { kind: 'user' as const, displayName: 'Liang Chen', machineName: 'Device-A' },
+          text: '@dev A8 at 18:45',
+          mentions: ['dev'],
+          hop: 0,
+          deliveries: [{ handle: 'dev', taskId: 'T-0002', target: f.devTarget, messageId: replyA9TurnId, turnId: replyA9TurnId, state: 'replied' as const, updatedAt: '2026-12-07T10:46:00.000Z' }],
+        },
+        {
+          id: replyA9Id,
+          seq: 9,
+          createdAt: '2026-12-07T10:46:00.000Z',
+          sender: { kind: 'session' as const, handle: 'dev', label: 'Dev', taskId: 'T-0002', target: f.devTarget, sourceTurnId: replyA9TurnId },
+          text: 'Reply A9 at 18:46',
+          mentions: [],
+          hop: 1,
+          deliveries: [],
+        },
+        {
+          id: promptA10Id,
+          seq: 10,
+          createdAt: '2026-12-07T10:49:00.000Z',
+          sender: { kind: 'user' as const, displayName: 'Liang Chen', machineName: 'Device-A' },
+          text: '@dev A10 at 18:49',
+          mentions: ['dev'],
+          hop: 0,
+          deliveries: [],
+        },
+        // Explicit post already recorded from `taskcontinuum_group_post` (even without sourceTurnId yet)
+        {
+          id: explicitPostedMsgId,
+          seq: 11,
+          createdAt: '2026-12-07T11:05:10.000Z',
+          sender: { kind: 'session' as const, handle: 'test', label: 'Test', taskId: 'T-0003', target: f.testTarget },
+          text: 'Clean conclusion posted via taskcontinuum_group_post.',
+          mentions: [],
+          hop: 1,
+          deliveries: [],
+        },
+      ],
+    }
+
+    // Peer Device-B concurrently minted `seq: 8` at 19:01 (later than A9 18:46 and A10 18:49!)
+    const peerBatchB: GroupSessionMessage[] = [{
+      id: promptB8Id,
+      seq: 8,
+      createdAt: '2026-12-07T11:01:00.000Z',
+      sender: { kind: 'user', displayName: 'Liang Chen', machineName: 'Device-B' },
+      text: '@test B8 at 19:01',
+      mentions: ['test'],
+      hop: 0,
+      deliveries: [{ handle: 'test', taskId: 'T-0003', target: f.testTarget, messageId: explicitPostTurnId, turnId: explicitPostTurnId, state: 'replied', updatedAt: '2026-12-07T11:05:15.000Z' }],
+    }]
+
+    // Member @test has a turn carrying:
+    //  (a) a verified `Unread group context` item (`id` + `at` at 10:40:00Z, before everything!) from an offline session, AND
+    //  (b) a completed `taskcontinuum_group_post` tool call + verbose intermediate markdown that MUST NOT duplicate `explicitPostedMsgId`!
+    const envWithVerifiedCtx = formatGroupSingleTrackEnvelope({
+      group: orderRecord,
+      recipient: orderRecord.participants[1],
+      unreadContext: [{
+        id: offlineVerifiedId,
+        seq: 1,
+        createdAt: '2026-12-07T10:40:00.000Z',
+        sender: { kind: 'user', displayName: 'Liang Chen' },
+        text: 'Offline prompt recovered with original timestamp\nand second line',
+      }],
+      currentMessage: {
+        id: promptB8Id,
+        seq: 8,
+        sender: { kind: 'user', displayName: 'Liang Chen' },
+        text: '@test B8 at 19:01',
+      },
+    })
+
+    reconcileGroupHistorySnapshot(
+      orderRecord,
+      [peerBatchB],
+      [{
+        participant: orderRecord.participants[1],
+        turns: [{
+          id: explicitPostTurnId,
+          state: 'complete' as never,
+          startedAt: '2026-12-07T11:01:01.000Z',
+          duration: 15_000,
+          message: { text: envWithVerifiedCtx, origin: { kind: 'user' as never } },
+          responseParts: [
+            { id: 'pre', kind: 'markdown' as never, content: 'Let me run a bunch of tools first...' },
+            {
+              id: 'tc',
+              kind: 'toolCall' as never,
+              toolCall: {
+                toolCallId: 'call-1',
+                toolName: 'taskcontinuum_group_post',
+                displayName: 'Post message to group session',
+                status: 'completed',
+                content: [{
+                  type: 'text',
+                  text: JSON.stringify({
+                    result: {
+                      groupId: orderRoomId,
+                      messageId: explicitPostedMsgId,
+                      seq: 11,
+                      notifiedHandles: [],
+                    },
+                  }),
+                }],
+              } as never,
+            },
+          ],
+          usage: undefined,
+        }],
+      }],
+      '2026-12-07T11:10:00.000Z',
+    )
+
+    expect(orderRecord.messages.map((m) => m.id)).toEqual([
+      offlineVerifiedId,   // 10:40:00Z (preserved original timestamp, NOT 11:01:01Z!)
+      skewedPromptId,      // 10:43:35Z (causal parent before 10:43:32Z skewed reply!)
+      skewedReplyId,       // 10:43:32Z
+      promptA8Id,          // 10:45:00Z
+      replyA9Id,           // 10:46:00Z
+      promptA10Id,         // 10:49:00Z
+      promptB8Id,          // 11:01:00Z (placed AFTER A9 & A10 despite colliding seq=8!)
+      explicitPostedMsgId, // 11:05:10Z (single explicit post, NO duplicate auto-reply!)
+    ])
+    expect(orderRecord.messages[0].createdAt).toBe('2026-12-07T10:40:00.000Z')
+    expect(orderRecord.messages.at(-1)?.sender).toMatchObject({ kind: 'session', handle: 'test', sourceTurnId: explicitPostTurnId })
   })
 })

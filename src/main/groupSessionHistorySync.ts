@@ -5,6 +5,7 @@ import { agentHostKey } from '../shared/agentHost'
 import type { AgentHostTarget } from '../shared/agentHost'
 import { chatImageContentSchema, MAX_CHAT_TEXT_LENGTH } from '../shared/chatAttachments'
 import type { ChatImageAttachment } from '../shared/chatAttachments'
+import { groupSessionToolMatches } from '../shared/taskContinuumTools'
 import {
   extractGroupMentions,
   GROUP_SESSION_LIMITS,
@@ -65,7 +66,94 @@ export interface GroupHistoryReconcileResult {
 const IMAGE_PLACEHOLDER_ONLY_REGEX = /^\[Attached(?:\s+\d+)?\s+images?(?::\s*[^\]]*)?\]$/i
 const SESSION_SENDER_LABEL_REGEX = /^@([a-z0-9][a-z0-9_-]{0,31})\s+\((.+)\)$/i
 const USER_SENDER_LABEL_REGEX = /^(.+?)\s+\(User\)$/i
-const UNREAD_CONTEXT_LINE_REGEX = /^-\s*\[#(\d+)\s+([^\]]+)\]:\s*(.+)$/gm
+const UNREAD_CONTEXT_ENTRY_HEADER_REGEX = /^-\s*\[#(\d+)\s+([^\]]+)\]:[ \t]*/gm
+
+interface ParsedUnreadContextItem {
+  seq: number
+  senderLabel: string
+  explicitId?: string
+  explicitCreatedAt?: string
+  text: string
+}
+
+function parseUnreadContextEntries(block: string): ParsedUnreadContextItem[] {
+  const headers: Array<{ index: number; bodyStart: number; seq: number; bracketRest: string }> = []
+  for (const match of block.matchAll(UNREAD_CONTEXT_ENTRY_HEADER_REGEX)) {
+    if (match.index === undefined) continue
+    const seq = Number.parseInt(match[1], 10)
+    if (!Number.isSafeInteger(seq) || seq <= 0) continue
+    headers.push({
+      index: match.index,
+      bodyStart: match.index + match[0].length,
+      seq,
+      bracketRest: match[2].trim(),
+    })
+  }
+  const items: ParsedUnreadContextItem[] = []
+  for (let index = 0; index < headers.length; index++) {
+    const current = headers[index]
+    const bodyEnd = index + 1 < headers.length ? headers[index + 1].index : block.length
+    const text = block.slice(current.bodyStart, bodyEnd).trim()
+    if (!text) continue
+
+    const segments = current.bracketRest.split('|').map((seg) => seg.trim()).filter(Boolean)
+    const senderLabel = segments[0] ?? ''
+    if (!senderLabel) continue
+    let explicitId: string | undefined
+    let explicitCreatedAt: string | undefined
+    for (let s = 1; s < segments.length; s++) {
+      const seg = segments[s]
+      if (seg.startsWith('id:')) {
+        const rawId = seg.slice(3).trim().toLowerCase()
+        if (z.uuid().safeParse(rawId).success) explicitId = rawId
+      } else if (seg.startsWith('at:')) {
+        const rawAt = seg.slice(3).trim()
+        if (z.iso.datetime().safeParse(rawAt).success) explicitCreatedAt = rawAt
+      }
+    }
+    items.push({
+      seq: current.seq,
+      senderLabel,
+      ...(explicitId ? { explicitId } : {}),
+      ...(explicitCreatedAt ? { explicitCreatedAt } : {}),
+      text,
+    })
+  }
+  return items
+}
+
+function extractTurnExplicitGroupPostInfo(
+  groupId: GroupSessionId,
+  parts: readonly ResponsePart[],
+): { hasExplicitPost: boolean; postedMessageIds: string[] } {
+  let hasExplicitPost = false
+  const postedMessageIds: string[] = []
+  for (const part of parts) {
+    if (part.kind !== 'toolCall') continue
+    if (!groupSessionToolMatches(part.toolCall.toolName, 'postToGroup')) continue
+    if (part.toolCall.status !== 'completed') continue
+    if (('success' in part.toolCall && part.toolCall.success === false) || ('error' in part.toolCall && Boolean(part.toolCall.error))) {
+      continue
+    }
+    if (!('content' in part.toolCall) || !part.toolCall.content?.length) continue
+    const firstText = part.toolCall.content.find((item): item is Extract<typeof item, { type: 'text' }> => item.type === 'text')?.text
+    if (!firstText || firstText.length > 65_536) continue
+    try {
+      const parsed = JSON.parse(firstText) as Record<string, unknown>
+      const result = parsed?.result && typeof parsed.result === 'object' && !Array.isArray(parsed.result)
+        ? parsed.result as Record<string, unknown>
+        : undefined
+      if (!result || result.groupId !== groupId) continue
+      hasExplicitPost = true
+      if (typeof result.messageId === 'string' && z.uuid().safeParse(result.messageId).success) {
+        postedMessageIds.push(result.messageId)
+      }
+    } catch {
+      // Ignore non-JSON tool output
+    }
+  }
+  return { hasExplicitPost, postedMessageIds }
+}
 
 function deliveryRank(state: GroupDeliveryState): number {
   switch (state) {
@@ -123,6 +211,10 @@ function normalizeComparableText(text: string): string {
   return text.replace(/\r\n/g, '\n').trim()
 }
 
+function collapseSingleLine(text: string): string {
+  return text.replace(/\s*\r?\n\s*/g, ' ').trim()
+}
+
 function textsMatchOrTruncated(existingText: string, candidateText: string): boolean {
   const a = normalizeComparableText(existingText)
   const b = normalizeComparableText(candidateText)
@@ -130,6 +222,22 @@ function textsMatchOrTruncated(existingText: string, candidateText: string): boo
   if (a === b) return true
   if (a.endsWith('…') && a.length >= 32 && b.startsWith(a.slice(0, -1))) return true
   if (b.endsWith('…') && b.length >= 32 && a.startsWith(b.slice(0, -1))) return true
+  const flatA = collapseSingleLine(a)
+  const flatB = collapseSingleLine(b)
+  if (flatA === flatB) return true
+  if (flatA.endsWith('…') && flatA.length >= 32 && flatB.startsWith(flatA.slice(0, -1))) return true
+  if (flatB.endsWith('…') && flatB.length >= 32 && flatA.startsWith(flatB.slice(0, -1))) return true
+  return false
+}
+
+function textsMatchOrContextExcerpt(realText: string, excerptText: string): boolean {
+  if (textsMatchOrTruncated(realText, excerptText)) return true
+  const normReal = normalizeComparableText(realText)
+  const normExcerpt = normalizeComparableText(excerptText)
+  if (!normReal || !normExcerpt) return false
+  const firstLineReal = normReal.split('\n')[0]?.trim() ?? ''
+  if (firstLineReal && firstLineReal === normExcerpt) return true
+  if (normReal.startsWith(normExcerpt)) return true
   return false
 }
 
@@ -272,6 +380,26 @@ function deliveriesOverlap(
   return false
 }
 
+function isLegacySyntheticContextMessage(groupId: GroupSessionId, msg: GroupSessionMessage): boolean {
+  if (msg.deliveries.length > 0 || msg.images?.length) return false
+  if (msg.sender.kind === 'session' && msg.sender.sourceTurnId) return false
+  if (msg.sender.kind === 'user' && (msg.sender.clientId || msg.sender.machineName)) return false
+  const actorKey = senderIdentityKey(msg.sender)
+  const normText = normalizeComparableText(msg.text)
+  if (msg.id === deterministicGroupUuid(`${groupId}:context:${actorKey}:${normText}`)) {
+    return true
+  }
+  for (let s = 1; s <= GROUP_SESSION_LIMITS.maxMessagesPerGroup; s++) {
+    if (
+      msg.id === deterministicGroupUuid(`${groupId}:context:seq:${s}:${actorKey}:${normText}`)
+      || msg.id === deterministicGroupUuid(`${groupId}:context-seq:${s}:${actorKey}`)
+    ) {
+      return true
+    }
+  }
+  return false
+}
+
 function isSyntheticRehydratedId(groupId: GroupSessionId, msg: GroupSessionMessage): boolean {
   const actorKey = senderIdentityKey(msg.sender)
   const legacyKey = `${actorKey}:${normalizeComparableText(msg.text)}:${(msg.images ?? []).map((i) => i.id).join(',')}`
@@ -279,9 +407,116 @@ function isSyntheticRehydratedId(groupId: GroupSessionId, msg: GroupSessionMessa
   return msg.id === deterministicGroupUuid(`${groupId}:rehydrated-seq:${msg.seq}:${actorKey}`)
     || msg.id === deterministicGroupUuid(`${groupId}:legacy-env:${legacyKey}`)
     || msg.id === deterministicGroupUuid(`${groupId}:legacy-env:${seqLegacyKey}`)
-    || msg.id === deterministicGroupUuid(`${groupId}:context-seq:${msg.seq}:${actorKey}`)
-    || msg.id === deterministicGroupUuid(`${groupId}:context:${actorKey}:${normalizeComparableText(msg.text)}`)
-    || msg.id === deterministicGroupUuid(`${groupId}:context:seq:${msg.seq}:${actorKey}:${normalizeComparableText(msg.text)}`)
+    || isLegacySyntheticContextMessage(groupId, msg)
+}
+
+function compareChronologicalTieBreak(a: GroupSessionMessage, b: GroupSessionMessage): number {
+  const timeDiff = Date.parse(a.createdAt) - Date.parse(b.createdAt)
+  if (timeDiff !== 0) return timeDiff
+  if (a.seq !== b.seq) return a.seq - b.seq
+  if (a.sender.kind !== b.sender.kind) return a.sender.kind === 'user' ? -1 : 1
+  return a.id.localeCompare(b.id)
+}
+
+function orderGroupMessagesCausallyAndChronologically(
+  messages: readonly GroupSessionMessage[],
+  extraEdges: ReadonlyArray<readonly [string, string]>,
+): GroupSessionMessage[] {
+  const n = messages.length
+  if (n <= 1) return [...messages]
+
+  const indexById = new Map<string, number>()
+  for (let i = 0; i < n; i++) {
+    indexById.set(messages[i].id, i)
+  }
+
+  const adj = Array.from({ length: n }, () => new Set<number>())
+  const inDegree = new Array<number>(n).fill(0)
+
+  const canReach = (start: number, goal: number): boolean => {
+    if (start === goal) return true
+    const stack = [start]
+    const visited = new Set<number>([start])
+    while (stack.length > 0) {
+      const cur = stack.pop()!
+      for (const nxt of adj[cur]) {
+        if (nxt === goal) return true
+        if (!visited.has(nxt)) {
+          visited.add(nxt)
+          stack.push(nxt)
+        }
+      }
+    }
+    return false
+  }
+
+  const addCausalEdge = (fromIdx: number, toIdx: number): void => {
+    if (fromIdx === toIdx || adj[fromIdx].has(toIdx)) return
+    if (canReach(toIdx, fromIdx)) return
+    adj[fromIdx].add(toIdx)
+    inDegree[toIdx]++
+  }
+
+  // Every agent reply with sourceTurnId must appear after the prompt message that dispatched that turn.
+  for (let replyIdx = 0; replyIdx < n; replyIdx++) {
+    const msg = messages[replyIdx]
+    const sourceTurnId = msg.sender.kind === 'session' ? msg.sender.sourceTurnId : undefined
+    if (!sourceTurnId) continue
+    for (let promptIdx = 0; promptIdx < n; promptIdx++) {
+      if (promptIdx === replyIdx) continue
+      const candidatePrompt = messages[promptIdx]
+      if (candidatePrompt.deliveries.some((d) => d.turnId === sourceTurnId || d.messageId === sourceTurnId)) {
+        addCausalEdge(promptIdx, replyIdx)
+      }
+    }
+  }
+
+  for (const [beforeId, afterId] of extraEdges) {
+    const fromIdx = indexById.get(beforeId)
+    const toIdx = indexById.get(afterId)
+    if (fromIdx !== undefined && toIdx !== undefined) {
+      addCausalEdge(fromIdx, toIdx)
+    }
+  }
+
+  const ready: number[] = []
+  for (let i = 0; i < n; i++) {
+    if (inDegree[i] === 0) ready.push(i)
+  }
+
+  const ordered: GroupSessionMessage[] = []
+  const emitted = new Set<number>()
+  while (ready.length > 0) {
+    let bestPos = 0
+    for (let i = 1; i < ready.length; i++) {
+      if (compareChronologicalTieBreak(messages[ready[i]], messages[ready[bestPos]]) < 0) {
+        bestPos = i
+      }
+    }
+    const chosen = ready[bestPos]
+    ready.splice(bestPos, 1)
+    if (emitted.has(chosen)) continue
+    emitted.add(chosen)
+    ordered.push(messages[chosen])
+    for (const nxt of adj[chosen]) {
+      inDegree[nxt]--
+      if (inDegree[nxt] === 0) {
+        ready.push(nxt)
+      }
+    }
+  }
+
+  if (ordered.length < n) {
+    const remaining = messages
+      .map((_, idx) => idx)
+      .filter((idx) => !emitted.has(idx))
+      .sort((a, b) => compareChronologicalTieBreak(messages[a], messages[b]))
+    for (const idx of remaining) {
+      ordered.push(messages[idx])
+    }
+  }
+
+  return ordered
 }
 
 interface RehydratedEnvelopeEntry {
@@ -295,10 +530,10 @@ interface RehydratedEnvelopeEntry {
   deliveries: GroupMessageDelivery[]
 }
 
-interface ContextLineEntry {
-  id: string
+interface VerifiedContextEntry {
+  explicitId: string
   seq: number
-  createdAt: string
+  explicitCreatedAt: string
   sender: GroupMessageSender
   text: string
 }
@@ -308,9 +543,12 @@ interface AgentReplyCandidate {
   parentSeq: number
   participant: GroupSessionParticipant
   turnId: string
+  turnStartedAt: string
   replyMessageId: string
   text: string
   createdAt: string
+  hasExplicitPost: boolean
+  explicitPostMessageIds: string[]
 }
 
 export function reconcileGroupHistorySnapshot(
@@ -319,6 +557,7 @@ export function reconcileGroupHistorySnapshot(
   memberSnapshots: readonly MemberChatHistorySnapshot[],
   nowIso: string,
 ): GroupHistoryReconcileResult {
+  const beforeMessageCount = group.messages.length
   const beforeSerialized = JSON.stringify({
     nextSeq: group.nextSeq,
     participants: group.participants.map((p) => ({ handle: p.handle, lastDeliveredSeq: p.lastDeliveredSeq })),
@@ -326,12 +565,12 @@ export function reconcileGroupHistorySnapshot(
   })
 
   const envelopeById = new Map<string, RehydratedEnvelopeEntry>()
-  const contextByKey = new Map<string, ContextLineEntry>()
+  const verifiedContextById = new Map<string, VerifiedContextEntry>()
   const replyCandidates: AgentReplyCandidate[] = []
   const seenReplyKeys = new Set<string>()
   const activeTargetsByKey = new Map<string, AgentHostTarget>()
 
-  // ── 1. Extract envelopes, context lines, and agent replies from member AHP turns ──
+  // ── 1. Extract envelopes, verified context entries, and agent replies from member AHP turns ──
   for (const snapshot of memberSnapshots) {
     const { participant } = snapshot
     const allTurns: Array<
@@ -352,21 +591,22 @@ export function reconcileGroupHistorySnapshot(
       const turnStartedAt = toValidIso(turn.startedAt, group.createdAt)
 
       if (parsed.unreadContextBlock) {
-        for (const match of parsed.unreadContextBlock.matchAll(UNREAD_CONTEXT_LINE_REGEX)) {
-          const ctxSeq = Number.parseInt(match[1], 10)
-          if (!Number.isSafeInteger(ctxSeq) || ctxSeq <= 0 || ctxSeq >= parsed.seq) continue
-          const ctxSender = resolveSenderFromLabel(match[2], group.participants, participant, group.taskId)
-          const ctxText = match[3].trim()
-          if (!ctxText) continue
-          const ctxKey = `seq:${ctxSeq}:${senderIdentityKey(ctxSender)}:${normalizeComparableText(ctxText)}`
-          if (contextByKey.has(ctxKey)) continue
-          contextByKey.set(ctxKey, {
-            id: deterministicGroupUuid(`${group.id}:context:${ctxKey}`),
-            seq: ctxSeq,
-            createdAt: turnStartedAt,
-            sender: ctxSender,
-            text: ctxText,
-          })
+        for (const ctxItem of parseUnreadContextEntries(parsed.unreadContextBlock)) {
+          if (ctxItem.seq >= parsed.seq) continue
+          // Only rehydrate context references that carry BOTH a stable message UUID and original timestamp.
+          // Legacy unverified context excerpts without identity/timestamp must never synthesize standalone messages.
+          if (!ctxItem.explicitId || !ctxItem.explicitCreatedAt) continue
+          const ctxSender = resolveSenderFromLabel(ctxItem.senderLabel, group.participants, participant, group.taskId)
+          const existingCtx = verifiedContextById.get(ctxItem.explicitId)
+          if (!existingCtx || ctxItem.text.length > existingCtx.text.length) {
+            verifiedContextById.set(ctxItem.explicitId, {
+              explicitId: ctxItem.explicitId,
+              seq: ctxItem.seq,
+              explicitCreatedAt: ctxItem.explicitCreatedAt,
+              sender: ctxSender,
+              text: ctxItem.text,
+            })
+          }
         }
       }
 
@@ -391,6 +631,7 @@ export function reconcileGroupHistorySnapshot(
       let deliveryState: GroupDeliveryState
       let reason: string | undefined
       let updatedAt = turnStartedAt
+      let hasExplicitPost = false
 
       if (entry.active) {
         deliveryState = 'delivered'
@@ -402,8 +643,10 @@ export function reconcileGroupHistorySnapshot(
         deliveryState = 'failed'
         reason = 'Member session turn ended with an error.'
       } else {
+        const explicitPostInfo = extractTurnExplicitGroupPostInfo(group.id, entry.turn.responseParts)
+        hasExplicitPost = explicitPostInfo.hasExplicitPost
         const replyText = extractGroupTurnMarkdownReply(entry.turn.responseParts)
-        const silent = !replyText || isSilentGroupAck(replyText)
+        const silent = !hasExplicitPost && (!replyText || isSilentGroupAck(replyText))
         deliveryState = silent ? 'listened' : 'replied'
         updatedAt = addDurationToIso(turnStartedAt, entry.turn.duration)
         if (!silent && replyText) {
@@ -415,9 +658,12 @@ export function reconcileGroupHistorySnapshot(
               parentSeq: parsed.seq,
               participant: structuredClone(participant),
               turnId: turn.id,
+              turnStartedAt,
               replyMessageId: deterministicGroupUuid(`${group.id}:${turn.id}:auto-reply`),
               text: replyText,
               createdAt: updatedAt,
+              hasExplicitPost,
+              explicitPostMessageIds: explicitPostInfo.postedMessageIds,
             })
           }
         }
@@ -431,6 +677,7 @@ export function reconcileGroupHistorySnapshot(
         state: deliveryState,
         ...(validTurnUuid ? { turnId: validTurnUuid } : {}),
         ...(reason ? { reason } : {}),
+        ...(hasExplicitPost ? { explicitPost: true } : {}),
         updatedAt,
       }
 
@@ -623,22 +870,57 @@ export function reconcileGroupHistorySnapshot(
     }
   }
 
-  // ── 4. Fill missing earlier messages from Unread group context blocks ──
+  // ── 3b. Self-heal any legacy synthetic context:* phantom duplicates already persisted in local/peer storage ──
+  let prunedLegacyContextCount = 0
+  if (merged.length > 1) {
+    const legacyFlags = merged.map((msg) => isLegacySyntheticContextMessage(group.id, msg))
+    if (legacyFlags.some(Boolean)) {
+      const cleaned: GroupSessionMessage[] = []
+      for (let i = 0; i < merged.length; i++) {
+        const candidate = merged[i]
+        if (legacyFlags[i]) {
+          const shadowedByReal = merged.some((other, j) =>
+            j !== i
+            && !legacyFlags[j]
+            && sameActor(other.sender, candidate.sender)
+            && textsMatchOrContextExcerpt(other.text, candidate.text),
+          )
+          if (shadowedByReal) {
+            prunedLegacyContextCount++
+            continue
+          }
+        }
+        cleaned.push(candidate)
+      }
+      merged.splice(0, merged.length, ...cleaned)
+    }
+  }
+
+  // ── 4. Fill genuinely missing messages ONLY from verified Unread group context entries carrying stable ID + original timestamp ──
   const claimedReplyTurnIds = new Set<string>()
-  const sortedContext = [...contextByKey.values()].sort((a, b) => a.seq - b.seq)
+  const sortedContext = [...verifiedContextById.values()].sort((a, b) =>
+    (Date.parse(a.explicitCreatedAt) - Date.parse(b.explicitCreatedAt)) || (a.seq - b.seq) || a.explicitId.localeCompare(b.explicitId),
+  )
   for (const ctx of sortedContext) {
-    const alreadyPresent = merged.some((item) =>
-      item.id === ctx.id
-      || (item.seq === ctx.seq && sameActor(item.sender, ctx.sender) && textsMatchOrTruncated(ctx.text, item.text)),
-    )
-    if (alreadyPresent) continue
+    const existingById = merged.find((item) => item.id === ctx.explicitId)
+    if (existingById) {
+      if (ctx.text.length > existingById.text.length && textsMatchOrTruncated(existingById.text, ctx.text)) {
+        existingById.text = ctx.text.slice(0, MAX_CHAT_TEXT_LENGTH)
+      }
+      continue
+    }
 
     const matchingReply = ctx.sender.kind === 'session'
       ? replyCandidates.find((cand) =>
           !claimedReplyTurnIds.has(cand.turnId)
-          && cand.participant.handle === (ctx.sender as Extract<GroupMessageSender, { kind: 'session' }>).handle
-          && cand.parentSeq < ctx.seq
-          && textsMatchOrTruncated(ctx.text, cand.text),
+          && (
+            cand.explicitPostMessageIds.includes(ctx.explicitId)
+            || (
+              cand.participant.handle === (ctx.sender as Extract<GroupMessageSender, { kind: 'session' }>).handle
+              && cand.parentSeq < ctx.seq
+              && textsMatchOrContextExcerpt(cand.text, ctx.text)
+            )
+          ),
         )
       : undefined
     if (matchingReply) {
@@ -646,9 +928,6 @@ export function reconcileGroupHistorySnapshot(
     }
 
     const effectiveText = matchingReply ? matchingReply.text : ctx.text
-    const effectiveId = matchingReply ? matchingReply.replyMessageId : ctx.id
-    if (merged.some((item) => item.id === effectiveId)) continue
-
     const effectiveSender: GroupMessageSender = matchingReply
       ? {
           kind: 'session',
@@ -665,9 +944,9 @@ export function reconcileGroupHistorySnapshot(
     }).handles
 
     const candidateMessage = groupSessionMessageSchema.safeParse({
-      id: effectiveId,
+      id: ctx.explicitId,
       seq: ctx.seq,
-      createdAt: matchingReply ? matchingReply.createdAt : ctx.createdAt,
+      createdAt: ctx.explicitCreatedAt,
       sender: effectiveSender,
       text: effectiveText.slice(0, MAX_CHAT_TEXT_LENGTH),
       mentions,
@@ -680,10 +959,45 @@ export function reconcileGroupHistorySnapshot(
   }
 
   // ── 5. Merge remaining non-silent agent replies from member AHP turns ──
+  const extraCausalEdges: Array<readonly [string, string]> = []
+  const envelopeSeqSet = new Set(sortedEnvelopes.map((e) => e.seq))
   const sortedReplies = [...replyCandidates].sort((a, b) =>
     (a.parentSeq - b.parentSeq) || (Date.parse(a.createdAt) - Date.parse(b.createdAt)),
   )
   for (const reply of sortedReplies) {
+    if (claimedReplyTurnIds.has(reply.turnId)) continue
+
+    // Link sourceTurnId onto any explicit post message produced by taskcontinuum_group_post during this turn.
+    let foundExplicitPostInMerged = false
+    for (const explicitMsgId of reply.explicitPostMessageIds) {
+      const explicitMsg = merged.find((item) => item.id === explicitMsgId)
+      if (explicitMsg) {
+        foundExplicitPostInMerged = true
+        if (explicitMsg.sender.kind === 'session' && !explicitMsg.sender.sourceTurnId) {
+          explicitMsg.sender = {
+            ...explicitMsg.sender,
+            sourceTurnId: reply.turnId,
+          }
+        }
+      }
+    }
+    if (foundExplicitPostInMerged) continue
+
+    const parentMsg = merged.find((m) => m.id === reply.parentMessageId)
+      ?? merged.find((m) => m.deliveries.some((d) => d.turnId === reply.turnId || d.messageId === reply.turnId))
+      ?? merged.find((m) => m.seq === reply.parentSeq)
+
+    const parentDelivery = parentMsg?.deliveries.find(
+      (d) => d.handle === reply.participant.handle && (d.turnId === reply.turnId || d.messageId === reply.turnId),
+    )
+    if ((reply.hasExplicitPost || parentDelivery?.explicitPost) && merged.some((item) =>
+      item.sender.kind === 'session'
+      && item.sender.handle === reply.participant.handle
+      && (item.sender.sourceTurnId === reply.turnId || (!item.sender.sourceTurnId && Date.parse(item.createdAt) >= Date.parse(reply.turnStartedAt))),
+    )) {
+      continue
+    }
+
     const existingReply = merged.find((item) =>
       item.id === reply.replyMessageId
       || (item.sender.kind === 'session' && item.sender.sourceTurnId === reply.turnId)
@@ -708,9 +1022,6 @@ export function reconcileGroupHistorySnapshot(
       continue
     }
 
-    const parentMsg = merged.find((m) => m.id === reply.parentMessageId)
-      ?? merged.find((m) => m.deliveries.some((d) => d.turnId === reply.turnId || d.messageId === reply.turnId))
-      ?? merged.find((m) => m.seq === reply.parentSeq)
     const baseSeq = parentMsg?.seq ?? reply.parentSeq
 
     const occupiedSeqs = new Set(merged.map((m) => m.seq))
@@ -723,6 +1034,21 @@ export function reconcileGroupHistorySnapshot(
       assignedSeq++
     }
 
+    // If a subsequent envelope at seq > assignedSeq was minted in the same sequence gap (no envelope at assignedSeq),
+    // that subsequent envelope was dispatched after this reply was already assigned `assignedSeq`; clamp synthetic duration accordingly.
+    let effectiveCreatedAt = reply.createdAt
+    if (!envelopeSeqSet.has(assignedSeq)) {
+      const successorEnvelope = sortedEnvelopes.find(
+        (env) => env.seq > assignedSeq && Date.parse(env.createdAt) >= Date.parse(reply.turnStartedAt),
+      )
+      if (successorEnvelope) {
+        if (Date.parse(effectiveCreatedAt) > Date.parse(successorEnvelope.createdAt)) {
+          effectiveCreatedAt = successorEnvelope.createdAt
+        }
+        extraCausalEdges.push([reply.replyMessageId, successorEnvelope.id])
+      }
+    }
+
     const mentions = extractGroupMentions(reply.text, group.participants, {
       allowImplicitAll: false,
       excludeHandle: reply.participant.handle,
@@ -731,7 +1057,7 @@ export function reconcileGroupHistorySnapshot(
     const candidateMessage = groupSessionMessageSchema.safeParse({
       id: reply.replyMessageId,
       seq: assignedSeq,
-      createdAt: reply.createdAt,
+      createdAt: effectiveCreatedAt,
       sender: {
         kind: 'session',
         handle: reply.participant.handle,
@@ -750,34 +1076,47 @@ export function reconcileGroupHistorySnapshot(
     }
   }
 
-  // ── 6. Chronological & strictly monotonic seq ordering ──
-  merged.sort((a, b) => {
-    if (a.seq !== b.seq) return a.seq - b.seq
-    const timeDiff = Date.parse(a.createdAt) - Date.parse(b.createdAt)
-    if (timeDiff !== 0) return timeDiff
-    if (a.sender.kind !== b.sender.kind) return a.sender.kind === 'user' ? -1 : 1
-    return a.id.localeCompare(b.id)
-  })
+  // ── 6. Causal + chronological ordering & monotonic seq assignment ──
+  const ordered = orderGroupMessagesCausallyAndChronologically(merged, extraCausalEdges)
+  const oldSeqById = new Map<string, number>(ordered.map((m) => [m.id, m.seq]))
 
-  let prevSeq = 0
-  for (const item of merged) {
-    if (item.seq <= prevSeq) {
-      item.seq = prevSeq + 1
+  if (prunedLegacyContextCount > 0) {
+    for (let i = 0; i < ordered.length; i++) {
+      ordered[i].seq = i + 1
     }
-    prevSeq = item.seq
+  } else {
+    let prevSeq = 0
+    for (const item of ordered) {
+      if (item.seq <= prevSeq) {
+        item.seq = prevSeq + 1
+      }
+      prevSeq = item.seq
+    }
   }
 
-  if (merged.length > GROUP_SESSION_LIMITS.maxMessagesPerGroup) {
-    merged.splice(0, merged.length - GROUP_SESSION_LIMITS.maxMessagesPerGroup)
+  if (ordered.length > GROUP_SESSION_LIMITS.maxMessagesPerGroup) {
+    ordered.splice(0, ordered.length - GROUP_SESSION_LIMITS.maxMessagesPerGroup)
   }
 
-  group.messages = merged
-  const highestSeq = merged.at(-1)?.seq ?? 0
-  group.nextSeq = Math.max(group.nextSeq, highestSeq + 1)
+  group.messages = ordered
+  const highestSeq = ordered.at(-1)?.seq ?? 0
+  group.nextSeq = prunedLegacyContextCount > 0
+    ? highestSeq + 1
+    : Math.max(group.nextSeq, highestSeq + 1)
 
   for (const member of group.participants) {
-    let maxMemberSeq = member.lastDeliveredSeq
-    for (const msg of merged) {
+    let maxMemberSeq = prunedLegacyContextCount > 0
+      ? 0
+      : member.lastDeliveredSeq
+    if (prunedLegacyContextCount > 0 && member.lastDeliveredSeq > 0) {
+      for (const msg of ordered) {
+        const priorSeq = oldSeqById.get(msg.id) ?? msg.seq
+        if (priorSeq <= member.lastDeliveredSeq) {
+          maxMemberSeq = Math.max(maxMemberSeq, msg.seq)
+        }
+      }
+    }
+    for (const msg of ordered) {
       if (msg.sender.kind === 'session' && msg.sender.handle === member.handle) {
         maxMemberSeq = Math.max(maxMemberSeq, msg.seq)
       }
@@ -795,10 +1134,10 @@ export function reconcileGroupHistorySnapshot(
     member.lastDeliveredSeq = maxMemberSeq
   }
 
-  const latestMessageTime = merged.at(-1)?.createdAt
+  const latestMessageTime = ordered.at(-1)?.createdAt
   if (latestMessageTime && Date.parse(latestMessageTime) > Date.parse(group.updatedAt)) {
     group.updatedAt = latestMessageTime
-  } else if (merged.length !== group.messages.length) {
+  } else if (ordered.length !== beforeMessageCount) {
     group.updatedAt = nowIso
   }
 
