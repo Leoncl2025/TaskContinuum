@@ -107,7 +107,7 @@ export class ManagedDevTunnels {
       const recovering = !!this.host
       const previousCloud = this.cloudHost
       this.cloudHost = undefined
-      await previousCloud?.close()
+      await previousCloud?.close().catch(() => undefined)
       const ssh = this.host ?? await startSessionSshHost(key, saved?.sshPort)
       this.host = ssh
       try {
@@ -189,8 +189,7 @@ export class ManagedDevTunnels {
     const ssh = this.host
     this.cloudHost = undefined
     this.host = undefined
-    await ssh?.close()
-    await cloud?.close()
+    await Promise.allSettled([ssh?.close(), cloud?.close()])
   }
 
   async cancel(): Promise<void> {

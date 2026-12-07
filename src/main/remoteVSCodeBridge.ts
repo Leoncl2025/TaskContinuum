@@ -179,17 +179,27 @@ export function registerRemoteVSCodeBridge(requireWindow: (event: IpcMainInvokeE
   return { agentHosts, gitSync, filesReady, chatLinks, nativeTools, groupSessions,
     hasActiveWork: () => agentHosts.hasActiveWork || host.hasActiveWork || files.hasActiveWork || fileSource.hasActiveWork || collaboration.hasActiveWork || groupSessions.hasActiveWork,
     close: () => closing ??= (async () => {
-    try { await (await collaborationReady)?.close() } catch { console.error('The local session collaboration MCP bridge could not close.') }
-    await groupSessions.close()
-    await collaboration.close()
-    try { await (await filesReady).close() } catch { console.error('Closing after file transfer MCP bridge failure.') }
-    await files.close()
-    await fileSource.close()
-    try { await recovery } catch (error) { console.error('Closing after workspace recovery failure:', error instanceof Error ? error.message : 'Invalid saved state') }
-    await gitSync.close()
-    devices.close()
-    await tunnels.close()
-    await host.close()
-    await agentHosts.close()
-  })() }
+      const safeClose = async (label: string, step: () => Promise<unknown> | void): Promise<void> => {
+        try {
+          await step()
+        } catch (error) {
+          console.error(`Shutdown warning while closing ${label}:`, error instanceof Error ? error.message : error)
+        }
+      }
+      await safeClose('collaboration MCP bridge', async () => { await (await collaborationReady)?.close() })
+      await safeClose('group sessions', () => groupSessions.close())
+      await safeClose('session collaboration', () => collaboration.close())
+      await safeClose('file transfer MCP bridge', async () => { await (await filesReady).close() })
+      await safeClose('file transfer service', () => files.close())
+      await safeClose('file transfer source', () => fileSource.close())
+      await safeClose('workspace recovery', async () => { await recovery })
+      await safeClose('git sync', () => gitSync.close())
+      await safeClose('device client', () => { devices.close() })
+      await safeClose('dev tunnels', () => tunnels.close())
+      await safeClose('device host', () => host.close())
+      await safeClose('agent hosts', () => agentHosts.close())
+    })().catch((error: unknown) => {
+      closing = undefined
+      throw error
+    }) }
 }

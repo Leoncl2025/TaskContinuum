@@ -270,7 +270,9 @@ async function createWindow(): Promise<void> {
   const closeConnections = () => {
     updateRestart?.abort()
     agentHost?.close()
-    void remoteVSCode?.close().catch((error: unknown) => console.error('Remote device shutdown failed:', error))
+    if (!quitting && !cleanupComplete) {
+      void remoteVSCode?.close().catch((error: unknown) => console.error('Remote device shutdown failed:', error))
+    }
   }
   window.webContents.on('render-process-gone', closeConnections)
   window.webContents.on('destroyed', closeConnections)

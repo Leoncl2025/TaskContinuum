@@ -44,6 +44,17 @@ function privateTunnel(tunnel: Tunnel | null, id: string, requireAccessControl =
   return tunnel
 }
 
+function boundedDispose(work: () => Promise<unknown>, timeoutMs = 2_500): Promise<void> {
+  return new Promise<void>((resolve) => {
+    const timer = setTimeout(resolve, timeoutMs)
+    timer.unref?.()
+    void Promise.resolve().then(work).catch(() => undefined).finally(() => {
+      clearTimeout(timer)
+      resolve()
+    })
+  })
+}
+
 export class SdkTunnelCloud implements TunnelCloud {
   constructor(private readonly cli: DevTunnelCli) {}
   async host(id: string, port: number, signal: AbortSignal): Promise<CloudConnection> {
@@ -52,7 +63,11 @@ export class SdkTunnelCloud implements TunnelCloud {
     management.enableEventsReporting = false
     const host = new TunnelRelayTunnelHost(management, () => {})
     let closing: Promise<void> | undefined
-    const close = () => closing ??= (async () => { signal.removeEventListener('abort', abort); await host.dispose(); await management.dispose() })()
+    const close = () => closing ??= (async () => {
+      signal.removeEventListener('abort', abort)
+      await boundedDispose(() => host.dispose())
+      await boundedDispose(() => management.dispose())
+    })()
     const abort = () => { void close().catch(() => undefined) }
     signal.addEventListener('abort', abort, { once: true })
     const token = cancellation(signal)
@@ -94,7 +109,11 @@ export class SdkTunnelCloud implements TunnelCloud {
     client.acceptLocalConnectionsForForwardedPorts = false
     client.portForwarding((event) => { if (event.portNumber !== port) event.cancel = true })
     let closing: Promise<void> | undefined
-    const close = () => closing ??= (async () => { signal.removeEventListener('abort', abort); await client.dispose(); await management.dispose() })()
+    const close = () => closing ??= (async () => {
+      signal.removeEventListener('abort', abort)
+      await boundedDispose(() => client.dispose())
+      await boundedDispose(() => management.dispose())
+    })()
     const abort = () => { void close().catch(() => undefined) }
     signal.addEventListener('abort', abort, { once: true })
     const token = cancellation(signal)

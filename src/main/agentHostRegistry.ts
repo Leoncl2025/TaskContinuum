@@ -723,6 +723,6 @@ export class AgentHostRegistry {
     this.closed = true
     const active = [...this.connections.values()]
     this.connections.clear()
-    await Promise.all([...active.map((connection) => connection.close()), ...this.closing.values(), this.codexHost?.close()])
+    await Promise.allSettled([...active.map((connection) => connection.close()), ...this.closing.values(), this.codexHost?.close()])
   }
 }

@@ -1461,23 +1461,26 @@ export class WorkspaceSyncService {
     this.closed = true
     this.lifetime.abort(new Error('Workspace synchronization is closed.'))
     await Promise.allSettled([...this.starting.values()])
-    for (const runtime of this.runtimes.values()) {
+    await Promise.allSettled([...this.runtimes.values()].map(async (runtime) => {
       runtime.closed = true
       clearTimeout(runtime.refreshTimer)
       for (const watcher of runtime.recordWatchers) watcher.close()
       runtime.connectionAbort.abort()
-      await Promise.allSettled([...runtime.recoveredOwners].map((id) => this.options.devices.disconnectOwner(runtime.root, id)))
-      runtime.recoveredOwners.clear()
-      await runtime.scheduler.stop()
-      await runtime.peers.close()
-      await runtime.control.close()
-      await Promise.allSettled([...runtime.network])
-      await runtime.settings.close()
-      await runtime.refreshWork?.catch(() => undefined)
-      await runtime.store.close()
-      await runtime.replica?.close()
-      runtime.disposeBackend()
-    }
+      try {
+        await Promise.allSettled([...runtime.recoveredOwners].map((id) => this.options.devices.disconnectOwner(runtime.root, id)))
+        runtime.recoveredOwners.clear()
+        await runtime.scheduler.stop().catch(() => undefined)
+        await runtime.peers.close().catch(() => undefined)
+        await runtime.control.close().catch(() => undefined)
+        await Promise.allSettled([...runtime.network])
+        await runtime.settings.close().catch(() => undefined)
+        await runtime.refreshWork?.catch(() => undefined)
+        await runtime.store.close().catch(() => undefined)
+        await runtime.replica?.close().catch(() => undefined)
+      } finally {
+        runtime.disposeBackend()
+      }
+    }))
     this.runtimes.clear()
     for (const dispose of this.blockedBackends.values()) dispose()
     this.blockedBackends.clear()

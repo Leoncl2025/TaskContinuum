@@ -423,10 +423,12 @@ export class FileTransferService {
     this.shutdown.abort()
     clearInterval(this.cleanupTimer)
     for (const active of this.active.values()) active.abort.abort()
-    await this.admission
-    await this.expiring
-    await Promise.all([...this.active.values()].map((active) => active.done))
-    await Promise.allSettled(this.readers)
-    await Promise.all(this.writes.values())
+    await Promise.allSettled([
+      this.admission,
+      this.expiring,
+      ...[...this.active.values()].map((active) => active.done),
+      ...this.readers,
+      ...this.writes.values(),
+    ])
   }
 }

@@ -541,7 +541,7 @@ export class FileTransferSource {
       this.closed = true
       clearInterval(this.expiryTimer)
       this.shutdown.abort()
-      this.closing = Promise.all([...this.operations, ...(this.sweep ? [this.sweep] : [])]).then(() => {})
+      this.closing = Promise.allSettled([...this.operations, ...(this.sweep ? [this.sweep] : [])]).then(() => {})
     }
     return this.closing
   }

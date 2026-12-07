@@ -9,9 +9,13 @@ import { join } from 'node:path'
 import { AhpClient } from '@microsoft/agent-host-protocol/client'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { AgentHostConnection } from '../src/main/agentHostConnection'
+import { AgentHostRegistry } from '../src/main/agentHostRegistry'
 import { AGENT_HOST_TRACE_HEADER } from '../src/main/agentHostDiagnostics'
 import { attachAgentHostGateway } from '../src/main/agentHostGateway'
 import { connectAgentHostWebSocket, connectLocalAgentHost } from '../src/main/agentHostTransport'
+import { FileTransferSource } from '../src/main/fileTransferSource'
+import { ManagedDevTunnels } from '../src/main/devTunnel/manager'
+import { DeviceSshKeys } from '../src/main/devTunnel/identity'
 import { startAgentHostFixture } from './agent-host-fixture'
 import { AGENT_HOST_LIMITS, AgentHostSizeLimitError } from '../src/main/agentHostLimits'
 import {
@@ -362,4 +366,85 @@ describe('Agent Host diagnostic logs', () => {
       await rm(remoteDir, { recursive: true, force: true })
     }
   }, 15000)
+
+  it('closes AgentHostRegistry, FileTransferSource, and ManagedDevTunnels cleanly during active work or oversized caches without throwing shutdown errors', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'continuum-shutdown-clean-'))
+    const discoveryDir = join(directory, 'discovery')
+    const sourceRoot = join(directory, 'workspace')
+    await mkdir(discoveryDir, { recursive: true })
+    await mkdir(sourceRoot, { recursive: true })
+    const sampleFile = join(sourceRoot, 'notes.txt')
+    await writeFile(sampleFile, 'hello shutdown test', 'utf8')
+
+    const host = await startAgentHostFixture(undefined, '1.0.0')
+    await writeFile(join(discoveryDir, 'host.json'), JSON.stringify(host.endpoint))
+    const owner = { clientId: randomUUID(), machineName: 'Shutdown-Host' }
+    const target = { sessionId: host.sessionId, chatId: host.chatId, owner }
+    const registry = new AgentHostRegistry(join(directory, 'profile'), [discoveryDir], async () => owner)
+
+    const fileSource = new FileTransferSource(join(directory, 'files'), '0.2.6')
+    const keys = new DeviceSshKeys(join(directory, 'keys'), {
+      available: () => true,
+      encrypt: (v) => Buffer.from(v, 'utf8'),
+      decrypt: (b) => b.toString('utf8'),
+    })
+    let releaseCloudThrow = false
+    const tunnels = new ManagedDevTunnels(
+      join(directory, 'tunnels'),
+      keys,
+      {
+        status: async () => ({ installed: true, account: 'user@example.com', accountId: 'acct-1' }),
+        create: async () => 'tun-shutdown.usw2',
+        inspect: async () => ({ tunnelId: 'tun-shutdown.usw2', ports: [] }),
+        token: async () => 'tok',
+      } as never,
+      {
+        host: async () => ({
+          connected: () => true,
+          close: async () => {
+            releaseCloudThrow = true
+            throw new Error('Relay WebSocket already closing.')
+          },
+        }),
+        connect: async () => { throw new Error('unused') },
+      },
+    )
+
+    try {
+      // 1. Oversized cache error or connection close error inside AgentHostRegistry does not fail registry.close()
+      const conn = await registry.connection(target)
+      await conn.open()
+      const origClose = conn.close.bind(conn)
+      vi.spyOn(conn, 'close').mockImplementationOnce(async () => {
+        await origClose()
+        throw new AgentHostSizeLimitError('cache', AGENT_HOST_LIMITS.cacheBytes, AGENT_HOST_LIMITS.cacheBytes + 1)
+      })
+      await expect(registry.close()).resolves.toBeUndefined()
+
+      // 2. Aborting an in-flight FileTransferSource.prepare during close() resolves cleanly
+      let unblockAuth!: () => void
+      const authGate = new Promise<void>((resolve) => { unblockAuth = resolve })
+      const inFlightPrepare = fileSource.prepare(
+        `local:${sourceRoot}`,
+        { transferId: randomUUID(), selection: { kind: 'files', paths: [sampleFile] } },
+        () => authGate,
+        new AbortController().signal,
+      )
+      const closePromise = fileSource.close()
+      unblockAuth()
+      await expect(inFlightPrepare).rejects.toThrow()
+      await expect(closePromise).resolves.toBeUndefined()
+
+      // 3. ManagedDevTunnels.close() swallows relay disposal rejections cleanly
+      await tunnels.publish()
+      await expect(tunnels.close()).resolves.toBeUndefined()
+      expect(releaseCloudThrow).toBe(true)
+    } finally {
+      await fileSource.close().catch(() => undefined)
+      await tunnels.close().catch(() => undefined)
+      await registry.close().catch(() => undefined)
+      await host.close()
+      await rm(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
+    }
+  }, 20000)
 })

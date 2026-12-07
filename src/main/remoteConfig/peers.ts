@@ -164,8 +164,8 @@ export class PeerLinks {
   async pause(): Promise<void> {
     this.enabled = false
     this.generation++
-    for (const id of this.connections.keys()) await this.drop(id)
-    await Promise.all([...this.running.values()])
+    for (const id of this.connections.keys()) await this.drop(id).catch(() => undefined)
+    await Promise.allSettled([...this.running.values()])
     await Promise.allSettled([...this.deliveries.values()])
   }
 

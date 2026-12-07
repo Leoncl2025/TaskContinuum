@@ -463,8 +463,8 @@ export class AgentHostCreationService {
   async close(): Promise<void> {
     this.closed = true
     this.abort.abort()
-    await Promise.all([...this.running.values()])
+    await Promise.allSettled([...this.running.values()])
     await Promise.allSettled(this.actions.values())
-    await this.writing
+    await this.writing.catch(() => undefined)
   }
 }

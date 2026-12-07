@@ -183,12 +183,10 @@ export class AgentHostManager {
   async close(): Promise<void> {
     this.closed = true
     this.access.close()
-    await this.localCreations.close()
-    await this.creations.close()
+    await Promise.allSettled([this.localCreations.close(), this.creations.close()])
     const active = [...this.remote.values()]
     this.remote.clear()
-    await Promise.all([...active.map((connection) => connection.close()), ...this.closing.values()])
-    await this.local.close()
-    await this.consentWrite
+    await Promise.allSettled([...active.map((connection) => connection.close()), ...this.closing.values()])
+    await Promise.allSettled([this.local.close(), this.consentWrite])
   }
 }
