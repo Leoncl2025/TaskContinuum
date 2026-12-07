@@ -431,12 +431,14 @@ export function LinkedSessionTree({
     const dropHint = position === 'group' ? 'Create group' : position === 'into' ? 'Add to group' : undefined
     const isPoppedOut = Boolean(popoutKeys?.has(key))
     const canDragRow = !renaming && (canArrange || Boolean(onSplit))
+    const leadingIcon = (
+      <span className="session-drag-grip session-leading-icon" data-draggable={canDragRow || undefined} aria-hidden="true">
+        <Icon name={harnessIcon} />
+      </span>
+    )
     const metadataRow = (
       <span className="session-machine" title={`${harnessLabel} · ${binding.owner.machineName}`}>
-        <span className="session-harness">
-          <Icon name={harnessIcon} />
-          <span>{harnessLabel}</span>
-        </span>
+        <span className="session-harness">{harnessLabel}</span>
         <span className="session-meta-sep" aria-hidden="true">·</span>
         <span className="session-machine-name" title={binding.owner.machineName}>{ownerText}</span>
       </span>
@@ -456,30 +458,35 @@ export function LinkedSessionTree({
           openRowMenu(key, binding, event.clientX, event.clientY)
         } : undefined}>
         {transfer && <progress className="session-transfer-mask" aria-label={`History transfer for ${label}`} max={100} value={transfer.value} aria-valuetext={transfer.description} />}
-        {canArrange && <span className="session-drag-grip" aria-hidden="true"><Icon name="gripper" /></span>}
         {renaming ? <div className="session-row session-row-editing">
-          <InlineNameEditor
-            title={label}
-            label="Session name"
-            maxLength={MAX_SESSION_TITLE_LENGTH}
-            className="session-name-input"
-            onFinish={(value, restoreFocus) => {
-              setEditing(undefined)
-              if (value !== undefined) {
-                const next = value.trim()
-                if (next !== label) onRenameSession?.(binding, next ? next : null)
-              }
-              if (restoreFocus) requestAnimationFrame(() => focus(key))
-            }}
-          />
-          {metadataRow}
+          {leadingIcon}
+          <div className="session-row-body">
+            <InlineNameEditor
+              title={label}
+              label="Session name"
+              maxLength={MAX_SESSION_TITLE_LENGTH}
+              className="session-name-input"
+              onFinish={(value, restoreFocus) => {
+                setEditing(undefined)
+                if (value !== undefined) {
+                  const next = value.trim()
+                  if (next !== label) onRenameSession?.(binding, next ? next : null)
+                }
+                if (restoreFocus) requestAnimationFrame(() => focus(key))
+              }}
+            />
+            {metadataRow}
+          </div>
         </div> : <button type="button" tabIndex={-1} className="session-row" draggable={canDragRow || undefined} aria-label={`Open ${label}`} title={label}
           onClick={() => { if (suppressClick.current) return; focus(key); onSelect?.(binding) }}>
-          <strong title={cached && !discovered ? 'Last known title saved on this device' : undefined}>{label}</strong>
-          {dropHint ? <span className="session-drop-hint"><Icon name="add" />{dropHint}</span>
-            : transfer ? <span className="session-transfer-status" title={transfer.description}>
-              <Icon name="loading" className="codicon-modifier-spin" /><span>{transfer.label}</span><strong>{transfer.percent}%</strong>
-            </span> : metadataRow}
+          {leadingIcon}
+          <span className="session-row-body">
+            <strong title={cached && !discovered ? 'Last known title saved on this device' : undefined}>{label}</strong>
+            {dropHint ? <span className="session-drop-hint"><Icon name="add" />{dropHint}</span>
+              : transfer ? <span className="session-transfer-status" title={transfer.description}>
+                <Icon name="loading" className="codicon-modifier-spin" /><span>{transfer.label}</span><strong>{transfer.percent}%</strong>
+              </span> : metadataRow}
+          </span>
         </button>}
       </div>
       {open && <div id={detailsId} className="session-details" role="group" aria-label={`Details for ${label}`}>
@@ -523,12 +530,14 @@ export function LinkedSessionTree({
     )
     const participantSummary = groupSession.participants.map((p) => `@${p.handle}`).join(', ')
     const countLabel = `${groupSession.participants.length} ${groupSession.participants.length === 1 ? 'session' : 'sessions'}`
+    const leadingIcon = (
+      <span className="session-drag-grip session-leading-icon" data-draggable={canDragRow || undefined} aria-hidden="true">
+        <Icon name="organization" />
+      </span>
+    )
     const metadataRow = (
       <span className="session-machine" title={`Group · ${participantSummary}`}>
-        <span className="session-harness">
-          <Icon name="organization" />
-          <span>Group</span>
-        </span>
+        <span className="session-harness">Group</span>
         <span className="session-meta-sep" aria-hidden="true">·</span>
         <span className="session-machine-name" title={participantSummary}>
           {activeDeliveries > 0 ? `${activeDeliveries} responding` : countLabel}
@@ -549,27 +558,32 @@ export function LinkedSessionTree({
           focus(key)
           openRoomRowMenu(key, groupSession, event.clientX, event.clientY)
         } : undefined}>
-        {canArrange && <span className="session-drag-grip" aria-hidden="true"><Icon name="gripper" /></span>}
         {renaming ? <div className="session-row session-row-editing">
-          <InlineNameEditor
-            title={label}
-            label="Group session name"
-            maxLength={GROUP_SESSION_LIMITS.maxTitleLength}
-            className="session-name-input"
-            onFinish={(value, restoreFocus) => {
-              setEditing(undefined)
-              if (value !== undefined) {
-                const next = value.trim()
-                if (next && next !== label) void onRenameGroupSession?.(groupSession.id, next)
-              }
-              if (restoreFocus) requestAnimationFrame(() => focus(key))
-            }}
-          />
-          {metadataRow}
+          {leadingIcon}
+          <div className="session-row-body">
+            <InlineNameEditor
+              title={label}
+              label="Group session name"
+              maxLength={GROUP_SESSION_LIMITS.maxTitleLength}
+              className="session-name-input"
+              onFinish={(value, restoreFocus) => {
+                setEditing(undefined)
+                if (value !== undefined) {
+                  const next = value.trim()
+                  if (next && next !== label) void onRenameGroupSession?.(groupSession.id, next)
+                }
+                if (restoreFocus) requestAnimationFrame(() => focus(key))
+              }}
+            />
+            {metadataRow}
+          </div>
         </div> : <button type="button" tabIndex={-1} className="session-row" draggable={canDragRow || undefined} aria-label={`Open ${label}`} title={label}
           onClick={() => { if (suppressClick.current) return; focus(key); onSelectGroupSession?.(groupSession) }}>
-          <strong>{label}</strong>
-          {dropHint ? <span className="session-drop-hint"><Icon name="add" />{dropHint}</span> : metadataRow}
+          {leadingIcon}
+          <span className="session-row-body">
+            <strong>{label}</strong>
+            {dropHint ? <span className="session-drop-hint"><Icon name="add" />{dropHint}</span> : metadataRow}
+          </span>
         </button>}
       </div>
       {open && <div id={detailsId} className="session-details" role="group" aria-label={`Details for ${label}`}>
@@ -619,9 +633,10 @@ export function LinkedSessionTree({
       onKeyDown={(event) => navigate(event, byKey.get(key)!)}>
       <div className="session-group-row" data-current={selected || undefined} data-dragging={dragged === key || undefined}
         draggable={showGrip && !renaming || undefined} onDragStart={(event) => startDrag(event, node)} onDragEnd={clearDrag}>
-        {showGrip && <span className="session-drag-grip" aria-hidden="true"><Icon name="gripper" /></span>}
         {renaming ? <div className="session-group-edit">
-          <Icon name={open ? 'chevron-down' : 'chevron-right'} />
+          <span className="session-drag-grip session-leading-icon" aria-hidden="true">
+            <Icon name={open ? 'chevron-down' : 'chevron-right'} />
+          </span>
           <InlineNameEditor title={group.title} label="Group name" maxLength={MAX_SESSION_GROUP_NAME} className="session-group-name-input" onFinish={(value, restoreFocus) => {
             setEditing(undefined)
             const title = value?.trim()
@@ -632,7 +647,10 @@ export function LinkedSessionTree({
           aria-label={`${open ? 'Collapse' : 'Expand'} ${group.title}`} aria-expanded={open} title={group.title}
           onClick={() => { if (!suppressClick.current) toggleGroup(group) }}
           onDoubleClick={onLayoutChange ? () => setEditing(key) : undefined}>
-          <Icon name={open ? 'chevron-down' : 'chevron-right'} /><span>{group.title}</span>
+          <span className="session-drag-grip session-leading-icon" data-draggable={showGrip || undefined} aria-hidden="true">
+            <Icon name={open ? 'chevron-down' : 'chevron-right'} />
+          </span>
+          <span>{group.title}</span>
         </button>}
         {drop === 'into' ? <span className="session-drop-hint"><Icon name="add" />Add here</span> : <>
           {onLayoutChange && !renaming && <div className="session-group-actions">

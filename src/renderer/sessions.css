@@ -42,10 +42,10 @@
 .session-tree-item[data-drop="before"]::before { top: -3px; }
 .session-tree-item[data-drop="after"]::after { bottom: -3px; }
 .session-group-item { margin-block: 3px; }
-.session-group-row { display: flex; align-items: center; gap: 4px; min-height: 32px; padding-inline: 5px 10px; border-radius: var(--radius-sm); }
+.session-group-row { display: flex; align-items: center; gap: 4px; min-height: 32px; padding-inline: 10px; border-radius: var(--radius-sm); }
 .session-group-row:hover, .session-group-row[data-current="true"] { background: var(--raised); }
-.session-group-toggle, .session-group-edit { flex: 1; display: flex; align-items: center; gap: 6px; min-width: 0; min-height: 32px; padding: 0; font-size: 12px; font-weight: 600; text-align: left; }
-:is(.session-group-toggle, .session-group-edit) > .codicon { color: var(--muted); font-size: 13px; }
+.session-group-toggle, .session-group-edit { flex: 1; display: flex; align-items: center; gap: 8px; min-width: 0; min-height: 32px; padding: 0; font-size: 12px; font-weight: 600; text-align: left; }
+:is(.session-group-toggle, .session-group-edit) .session-leading-icon > .codicon { color: var(--muted); font-size: 13px; }
 .session-group-toggle > span:last-child { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .session-group-count { flex-shrink: 0; min-width: 18px; padding: 0 5px; border-radius: 6px; background: var(--raised); color: var(--muted); font-size: 10px; line-height: 18px; text-align: center; font-variant-numeric: tabular-nums; }
 .session-group-row:is(:hover, [data-current="true"]) .session-group-count { background: var(--selected); }
@@ -60,12 +60,12 @@
 .session-group-actions .codicon { font-size: 13px; }
 .session-sidebar .session-group-name-input { flex: 1; width: 100%; min-width: 0; height: 26px; padding: 2px 6px; font-size: 12px; font-weight: 600; }
 .session-group-name-input:focus-visible { outline: 1px solid var(--link); outline-offset: -1px; }
-.session-row.session-row-editing { cursor: default; gap: 3px; }
+.session-row.session-row-editing { cursor: default; }
 .session-sidebar .session-name-input { width: 100%; min-width: 0; height: 24px; padding: 1px 6px; border: 1px solid var(--link); border-radius: var(--radius-sm); background: var(--bg); color: var(--text); font-size: 12px; font-weight: 600; line-height: 18px; }
 .session-sidebar .session-name-input:focus-visible { outline: 2px solid color-mix(in srgb, var(--link) 28%, transparent); outline-offset: 0; }
 .ahp-chat-title-input { flex: 0 1 260px; min-width: 120px; height: 22px; padding: 0 7px; border: 1px solid var(--link); border-radius: var(--radius-sm); background: var(--bg); color: var(--text); font-size: 12px; font-weight: 600; line-height: 20px; -webkit-app-region: no-drag; }
 .ahp-chat-title-input:focus-visible { outline: 2px solid color-mix(in srgb, var(--link) 28%, transparent); outline-offset: 0; }
-.session-group-members { margin: 2px 0 0 11px; padding-inline-start: 5px; border-inline-start: 1px solid var(--border); list-style: none; }
+.session-group-members { margin: 2px 0 0 18px; padding-inline-start: 6px; border-inline-start: 1px solid var(--border); list-style: none; }
 .session-tree-item[data-drop="group"] > .session-tree-row,
 .session-tree-item[data-drop="into"] > :is(.session-tree-row, .session-group-row) { background: color-mix(in srgb, var(--link) 9%, var(--panel)); outline: 1px solid color-mix(in srgb, var(--link) 70%, var(--border)); outline-offset: -1px; }
 .session-drop-hint { display: flex; align-items: center; gap: 4px; min-width: 0; color: var(--link); font-size: 11px; font-weight: 500; line-height: 18px; white-space: nowrap; }
@@ -73,21 +73,28 @@
 @media (hover: none) { .session-group-actions { opacity: 1; pointer-events: auto; } }
 .codicon-codex { display: inline-flex; align-items: center; justify-content: center; width: 1em; height: 1em; line-height: 1; vertical-align: middle; }
 .codicon-codex > svg { display: block; width: 1em; height: 1em; }
-.session-tree .session-row { display: grid; gap: 2px; min-width: 0; padding: 0 4px 0 2px; text-align: left; }
+.session-tree .session-row { display: flex; align-items: center; gap: 8px; min-width: 0; padding: 0 4px 0 2px; text-align: left; }
+.session-row-body { flex: 1; display: grid; gap: 2px; min-width: 0; }
+.session-row.session-row-editing > .session-row-body { gap: 3px; }
 .session-tree .session-row strong { display: block; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-size: 12px; font-weight: 500; line-height: 18px; }
 .session-machine { display: flex; align-items: center; gap: 5px; min-width: 0; color: var(--muted); font-size: 11px; line-height: 18px; }
 .session-harness { display: inline-flex; align-items: center; gap: 4px; flex-shrink: 0; color: var(--muted); }
 .session-harness > .codicon { font-size: 11.5px; color: var(--subtle); }
 .session-meta-sep { flex-shrink: 0; color: var(--subtle); opacity: .75; }
 .session-machine-name { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
-.session-tree-row { position: relative; display: flex; align-items: center; gap: 4px; min-width: 0; padding: 6px 8px 6px 6px; border-radius: var(--radius-md); }
+.session-tree-row { position: relative; display: flex; align-items: center; gap: 4px; min-width: 0; padding: 6px 8px; border-radius: var(--radius-md); }
 .session-tree-row:hover { background: var(--hover); }
 .session-tree-row.is-selected { background: var(--selected); }
 :is(.session-tree-row, .session-group-row)[data-dragging="true"] { opacity: .55; }
 .session-drag-grip { position: relative; z-index: 1; display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0; width: 12px; color: var(--subtle); opacity: .5; cursor: grab; }
 .session-drag-grip > .codicon { font-size: 13px; }
+.session-drag-grip.session-leading-icon { width: 18px; height: 18px; color: var(--muted); opacity: .88; cursor: inherit; }
+.session-drag-grip.session-leading-icon[data-draggable="true"] { cursor: grab; }
+.session-drag-grip.session-leading-icon > .codicon { font-size: 15px; }
 :is(.session-tree-row, .session-group-row):is(:hover, [data-dragging="true"]) .session-drag-grip,
 .session-tree-item:focus-visible > div > .session-drag-grip { color: var(--muted); opacity: .95; }
+.session-tree-row:is(:hover, .is-selected, [data-dragging="true"]) .session-drag-grip.session-leading-icon,
+.session-tree-item:focus-visible > .session-tree-row .session-drag-grip.session-leading-icon { color: var(--text); opacity: 1; }
 :is(.session-tree-row, .session-group-row)[data-dragging="true"] .session-drag-grip { cursor: grabbing; }
 .session-group-row:not([draggable="true"]) > .session-drag-grip { visibility: hidden; }
 .session-tree-row .session-row { flex: 1; min-width: 0; border: 0; background: none; }
