@@ -274,4 +274,92 @@ describe('Agent Host diagnostic logs', () => {
       await rm(directory, { recursive: true, force: true })
     }
   }, 10000)
+
+  it('exposes sanitized Copilot session mode & autoApprove over Gateway, syncs updates live, and blocks read-only peers', async () => {
+    const ownerDir = await mkdtemp(join(tmpdir(), 'continuum-ahp-cfg-owner-'))
+    const remoteDir = await mkdtemp(join(tmpdir(), 'continuum-ahp-cfg-remote-'))
+    const host = await startAgentHostFixture()
+    host.setSessionConfig({
+      schema: {
+        type: 'object',
+        properties: {
+          isolation: { type: 'string', title: 'Isolation', enum: ['folder', 'worktree'], sessionMutable: false },
+          mode: { type: 'string', title: 'Agent Mode', enum: ['interactive', 'plan', 'autopilot'], default: 'interactive', sessionMutable: true },
+          autoApprove: { type: 'string', title: 'Approvals', enum: ['default', 'assisted', 'autoApprove'], default: 'default', sessionMutable: true },
+          availableApprovalModes: { type: 'array', title: 'Available Permissions', readOnly: true, items: { type: 'string', title: 'Mode' } },
+          sensitiveEditLocations: { type: 'array', title: 'Sensitive', readOnly: true },
+        },
+      },
+      values: {
+        isolation: 'folder',
+        mode: 'interactive',
+        autoApprove: 'default',
+        availableApprovalModes: ['default', 'assisted', 'autoApprove'],
+        sensitiveEditLocations: [{ path: 'C:/private/secret-folder', isDirectory: true }],
+      },
+    })
+    const target = { sessionId: host.sessionId, chatId: host.chatId, owner: { clientId: randomUUID(), machineName: 'Owner-Host' } }
+    const ownerConn = new AgentHostConnection(target, ownerDir, (signal) => connectLocalAgentHost(host.endpoint, signal))
+    const server = createServer()
+    let port = 0
+    let allowSend = true
+    const actor = { clientId: randomUUID(), machineName: 'Remote-Client' }
+    const gateway = attachAgentHostGateway(server, {
+      port: () => port,
+      authorize: async (token, _target, requireSend) => {
+        if (token !== 'test-token') throw new Error('Denied.')
+        if (requireSend && !allowSend) throw new Error('Read-only peer.')
+        return { canSend: allowSend, actor }
+      },
+      connection: async () => ownerConn,
+    })
+    let remoteConn: AgentHostConnection | undefined
+    try {
+      await ownerConn.open()
+      expect(ownerConn.view.sessionConfig?.mode?.currentValue).toBe('interactive')
+      expect(ownerConn.view.sessionConfig?.autoApprove?.currentValue).toBe('default')
+
+      // Gateway snapshot strips sensitiveEditLocations and isolation while keeping mode + autoApprove
+      const sanitizedSessionSnapshot = JSON.stringify(ownerConn.snapshot(target.sessionId))
+      expect(sanitizedSessionSnapshot).not.toContain('C:/private/secret-folder')
+      expect(sanitizedSessionSnapshot).not.toContain('sensitiveEditLocations')
+
+      server.listen(0, '127.0.0.1')
+      await once(server, 'listening')
+      port = (server.address() as AddressInfo).port
+      const encoded = Buffer.from(JSON.stringify(target)).toString('base64url')
+      remoteConn = new AgentHostConnection(
+        target,
+        remoteDir,
+        (signal) => connectAgentHostWebSocket(`ws://127.0.0.1:${port}/device/agent-host?target=${encoded}`, {
+          headers: { Host: `127.0.0.1:${port}`, Authorization: 'Bearer test-token' },
+        }, signal),
+        false,
+      )
+      await remoteConn.open()
+      expect(remoteConn.view.sessionConfig?.mode?.currentValue).toBe('interactive')
+      expect(remoteConn.view.sessionConfig?.autoApprove?.options.map((o) => o.label)).toEqual(['Manual', 'Assisted', 'Allow all'])
+
+      // Remote peer switches Copilot to Autopilot + Allow all; both owner and remote views update live!
+      await remoteConn.setSessionConfig({ mode: 'autopilot', autoApprove: 'autoApprove' }, async () => {})
+      await vi.waitFor(() => {
+        expect(ownerConn.view.sessionConfig?.mode?.currentValue).toBe('autopilot')
+        expect(ownerConn.view.sessionConfig?.autoApprove?.currentValue).toBe('autoApprove')
+        expect(remoteConn!.view.sessionConfig?.mode?.currentValue).toBe('autopilot')
+        expect(remoteConn!.view.sessionConfig?.autoApprove?.currentValue).toBe('autoApprove')
+      })
+
+      // Revoking write access blocks remote config mutations
+      allowSend = false
+      await expect(remoteConn.setSessionConfig({ mode: 'interactive' }, async () => {})).rejects.toThrow()
+    } finally {
+      await remoteConn?.close()
+      gateway.close()
+      if (server.listening) await new Promise<void>((resolve) => server.close(() => resolve()))
+      await ownerConn.close()
+      await host.close()
+      await rm(ownerDir, { recursive: true, force: true })
+      await rm(remoteDir, { recursive: true, force: true })
+    }
+  }, 15000)
 })

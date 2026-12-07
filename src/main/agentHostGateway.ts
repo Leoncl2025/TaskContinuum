@@ -9,11 +9,11 @@ import { chatSubmissionSchema, MAX_CHAT_TEXT_LENGTH } from '../shared/chatAttach
 import type { ChatImageAttachment } from '../shared/chatAttachments'
 import { COLLABORATION_LIMITS, CollaborationError, RELAYED_COLLABORATION_SOURCE_KEY, taskContinuumCollaborationMetaSchema, taskContinuumCollaborationSendMetaSchema } from '../shared/sessionCollaboration'
 import type { RelayedCollaborationSource, TaskContinuumCollaborationMeta } from '../shared/sessionCollaboration'
-import { AgentHostProtocolError, agentHostAdvertisedVersionSchema, agentHostInputSubmissionSchema, agentHostModelSelectionSchema, agentHostTargetSchema, agentHostTerminalIdSchema, agentHostToolConfirmationSchema, requireAgentHostProtocolVersion } from './agentHostProtocol'
+import { AgentHostProtocolError, agentHostAdvertisedVersionSchema, agentHostInputSubmissionSchema, agentHostModelSelectionSchema, agentHostSessionConfigPatchSchema, agentHostTargetSchema, agentHostTerminalIdSchema, agentHostToolConfirmationSchema, requireAgentHostProtocolVersion } from './agentHostProtocol'
 import { AGENT_HOST_TRACE_HEADER, agentHostDiagnosticChannel, agentHostDiagnosticMethod, logAgentHostDiagnostic, withAgentHostDiagnosticTrace } from './agentHostDiagnostics'
 import type { AgentHostDiagnosticDetails } from './agentHostDiagnostics'
 import type { AgentHostConnection } from './agentHostConnection'
-import { isAgentHostTurnBoundary } from './agentHostConnection'
+import { isAgentHostTurnBoundary, sanitizeGatewaySessionConfigPatch } from './agentHostConnection'
 import { AgentHostGatewayScheduler, GATEWAY_LIMITS } from './agentHostGatewayScheduler'
 import { abortable } from './shared/abortable'
 import { AGENT_HOST_LIMIT_HEADER, AGENT_HOST_LIMIT_RPC_CODE, AGENT_HOST_LIMITS, AgentHostSizeLimitError, agentHostSizeLimit } from './agentHostLimits'
@@ -314,19 +314,33 @@ export function attachAgentHostGateway(server: Server, options: AgentHostGateway
     }
     const unlisten = connection.listen((event) => {
       if (event.type === 'state') { if (connection.state !== 'connected') fail('owner-offline', connection.sizeLimitError); return }
-      if (event.type !== 'action' || event.envelope.channel === target.sessionId) return
-      const resource = event.envelope.channel
-      if (pagedSubscriptions.has(resource) && event.envelope.action.type === 'chat/turnsLoaded') return
+      if (event.type !== 'action') return
+      let forwardedEnvelope = event.envelope
+      if (forwardedEnvelope.channel === target.sessionId) {
+        if (forwardedEnvelope.action.type !== 'session/configChanged') return
+        const rawConfig = (forwardedEnvelope.action as { config?: unknown }).config
+        const sanitized = sanitizeGatewaySessionConfigPatch(rawConfig)
+        if (!sanitized) return
+        forwardedEnvelope = {
+          ...forwardedEnvelope,
+          action: {
+            type: forwardedEnvelope.action.type,
+            config: sanitized,
+          },
+        }
+      }
+      const resource = forwardedEnvelope.channel
+      if (pagedSubscriptions.has(resource) && forwardedEnvelope.action.type === 'chat/turnsLoaded') return
       const pending = pendingSubscriptions.get(resource)
       if (!pending && !subscribed.has(resource)) return
-      const bytes = Buffer.byteLength(JSON.stringify(event.envelope))
+      const bytes = Buffer.byteLength(JSON.stringify(forwardedEnvelope))
       if (queuedEvents >= 1024 || queueBytes + bytes > 16 * 1024 * 1024 || bufferedEventBytes + bytes > 32 * 1024 * 1024) { fail('backpressure'); return }
       queuedEvents++
       queueBytes += bytes
       bufferedEventBytes += bytes
-      if (pending) pending.events.push(event.envelope)
+      if (pending) pending.events.push(forwardedEnvelope)
       else {
-        queue.push(event.envelope)
+        queue.push(forwardedEnvelope)
         urgent ||= isAgentHostTurnBoundary(event)
         if (urgent && !flushing) void flush()
         else if (!flushTimer && !flushing) flushTimer = setTimeout(() => { void flush() }, 25)
@@ -603,7 +617,7 @@ export function attachAgentHostGateway(server: Server, options: AgentHostGateway
                 }
                 if (acknowledgeInteraction && (
                   id === undefined
-                  || !['chat/toolCallConfirmed', 'chat/toolCallResultConfirmed', 'chat/inputCompleted', 'chat/pendingMessageSet', 'chat/turnCancelled'].includes(String(params.action.type))
+                  || !['chat/toolCallConfirmed', 'chat/toolCallResultConfirmed', 'chat/inputCompleted', 'chat/pendingMessageSet', 'chat/turnCancelled', 'session/configChanged', 'chat/configChanged'].includes(String(params.action.type))
                 )) {
                   throw new Error('Interactive action submission requires a request ID and a supported interactive action.')
                 }
@@ -611,6 +625,14 @@ export function attachAgentHostGateway(server: Server, options: AgentHostGateway
                   const action = z.object({ type: z.literal('session/titleChanged'), title: z.string().trim().min(1).max(200) }).strict().parse(params.action)
                   step = 'native'
                   await connection.rename(action.title, async () => { await requestAuthorization(true) })
+                } else if (params.channel === target.sessionId && params.action.type === 'session/configChanged') {
+                  const action = z.object({
+                    type: z.literal('session/configChanged'),
+                    config: agentHostSessionConfigPatchSchema,
+                    replace: z.boolean().optional(),
+                  }).strict().parse(params.action)
+                  step = 'native'
+                  await connection.setSessionConfig(action.config, async () => { await requestAuthorization(true) })
                 } else {
                   if (params.channel !== target.chatId) throw new Error('Only the selected chat can receive input.')
                   if (params.action.type === 'chat/turnStarted') {
@@ -781,6 +803,14 @@ export function attachAgentHostGateway(server: Server, options: AgentHostGateway
                     const expectedTurnId = parsedSteerMeta.success ? parsedSteerMeta.data.taskcontinuumExpectedTurnId : undefined
                     step = 'native'
                     await connection.steer(command.id, command.text, command.images, async () => { await requestAuthorization(true) }, access.actor, expectedTurnId)
+                  } else if (params.action.type === 'chat/configChanged') {
+                    const action = z.object({
+                      type: z.literal('chat/configChanged'),
+                      config: agentHostSessionConfigPatchSchema,
+                      replace: z.boolean().optional(),
+                    }).strict().parse(params.action)
+                    step = 'native'
+                    await connection.setSessionConfig(action.config, async () => { await requestAuthorization(true) }, 'chat')
                   } else throw new Error('This action is not available through the session gateway.')
                 }
                 result ??= acknowledgeInteraction ? { status: 'confirmed' } : {}

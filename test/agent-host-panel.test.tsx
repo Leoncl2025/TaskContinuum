@@ -1476,21 +1476,21 @@ describe('Agent Host chat UI', () => {
     const user = userEvent.setup()
     const rendered = render(<AgentHostPanel task={demoTasks[1]} target={setup.target} onDetach={vi.fn()} onClose={vi.fn()} />)
     await user.selectOptions(screen.getByRole('combobox', { name: 'Agent Host model' }), await screen.findByRole('option', { name: 'GPT-6' }))
-    expect(screen.queryByRole('combobox', { name: 'Thinking Level' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('radiogroup', { name: 'Thinking Level' })).not.toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'Model options' })).toHaveTextContent('Medium · 272K')
     await user.click(screen.getByRole('button', { name: 'Model options' }))
-    await user.selectOptions(screen.getByRole('combobox', { name: 'Thinking Level' }), screen.getByRole('option', { name: 'Max' }))
-    await user.selectOptions(screen.getByRole('combobox', { name: 'Context Size' }), screen.getByRole('option', { name: '872K' }))
+    await user.click(within(screen.getByRole('radiogroup', { name: 'Thinking Level' })).getByRole('radio', { name: 'Max' }))
+    await user.click(within(screen.getByRole('radiogroup', { name: 'Context Size' })).getByRole('radio', { name: '872K' }))
     rendered.unmount()
     const target = { ...setup.target, sessionId: 'ahp-session:/another', chatId: 'ahp-chat:/another/main' }
     setup.view.target = target
     setup.view.chat!.resource = target.chatId
     render(<AgentHostPanel task={demoTasks[2]} target={target} onDetach={vi.fn()} onClose={vi.fn()} />)
     await user.click(await screen.findByRole('button', { name: 'Model options' }))
-    await screen.findByRole('combobox', { name: 'Thinking Level' })
+    await screen.findByRole('radiogroup', { name: 'Thinking Level' })
     expect(screen.getByRole('combobox', { name: 'Agent Host model' })).toHaveValue('gpt-6')
-    expect(screen.getByRole('combobox', { name: 'Thinking Level' })).toHaveDisplayValue('Max')
-    expect(screen.getByRole('combobox', { name: 'Context Size' })).toHaveDisplayValue('872K')
+    expect(within(screen.getByRole('radiogroup', { name: 'Thinking Level' })).getByRole('radio', { name: 'Max' })).toHaveAttribute('aria-checked', 'true')
+    expect(within(screen.getByRole('radiogroup', { name: 'Context Size' })).getByRole('radio', { name: '872K' })).toHaveAttribute('aria-checked', 'true')
     expect(screen.queryByText('Choose a model below to enable sending.')).not.toBeInTheDocument()
     expect(setup.bridge.send).not.toHaveBeenCalled()
     expect(setup.bridge.create).not.toHaveBeenCalled()
@@ -1547,7 +1547,7 @@ describe('Agent Host chat UI', () => {
     rendered.unmount()
     render(<AgentHostPanel task={demoTasks[1]} target={setup.target} onDetach={vi.fn()} onClose={vi.fn()} />)
     await user.click(await screen.findByRole('button', { name: 'Model options' }))
-    expect(await screen.findByRole('combobox', { name: 'Thinking Level' })).toHaveValue('')
+    expect(within(await screen.findByRole('radiogroup', { name: 'Thinking Level' })).getByRole('radio', { name: 'low' })).toHaveAttribute('aria-checked', 'true')
     expect(screen.queryByRole('alert')).not.toBeInTheDocument()
     expect(screen.getByRole('combobox', { name: 'Agent Host model' })).toHaveValue('gpt-6')
     expect(setup.bridge.send).not.toHaveBeenCalled()
@@ -1610,14 +1610,14 @@ describe('Agent Host chat UI', () => {
     await screen.findByRole('option', { name: 'GPT-6' })
     await user.selectOptions(screen.getByRole('combobox', { name: 'Agent Host model' }), 'gpt-6')
     await user.click(screen.getByRole('button', { name: 'Model options' }))
-    expect(screen.getByRole('combobox', { name: 'Thinking Level' })).toHaveDisplayValue('Default (Medium)')
-    expect(screen.getByRole('combobox', { name: 'Context Size' })).toHaveDisplayValue('Default (272K)')
-    await user.selectOptions(screen.getByRole('combobox', { name: 'Thinking Level' }), screen.getByRole('option', { name: 'Max' }))
-    await user.selectOptions(screen.getByRole('combobox', { name: 'Context Size' }), screen.getByRole('option', { name: '872K' }))
+    expect(within(screen.getByRole('radiogroup', { name: 'Thinking Level' })).getByRole('radio', { name: 'Medium' })).toHaveAttribute('aria-checked', 'true')
+    expect(within(screen.getByRole('radiogroup', { name: 'Context Size' })).getByRole('radio', { name: '272K' })).toHaveAttribute('aria-checked', 'true')
+    await user.click(within(screen.getByRole('radiogroup', { name: 'Thinking Level' })).getByRole('radio', { name: 'Max' }))
+    await user.click(within(screen.getByRole('radiogroup', { name: 'Context Size' })).getByRole('radio', { name: '872K' }))
     await user.click(screen.getByRole('button', { name: 'Reconnect Agent Host' }))
     await user.click(await screen.findByRole('button', { name: 'Model options' }))
-    await screen.findByRole('combobox', { name: 'Thinking Level' })
-    expect(screen.getByRole('combobox', { name: 'Thinking Level' })).toHaveDisplayValue('Max')
+    await screen.findByRole('radiogroup', { name: 'Thinking Level' })
+    expect(within(screen.getByRole('radiogroup', { name: 'Thinking Level' })).getByRole('radio', { name: 'Max' })).toHaveAttribute('aria-checked', 'true')
     await user.type(screen.getByRole('textbox'), 'Use model config')
     await user.click(screen.getByRole('button', { name: 'Send to Agent Host' }))
     expect(setup.bridge.send).toHaveBeenCalledExactlyOnceWith(setup.target, expect.any(String), 'Use model config', undefined, { id: 'gpt-6', config: { thinkingLevel: 'max', contextSize: 872000 } })
@@ -1632,13 +1632,13 @@ describe('Agent Host chat UI', () => {
     const picker = screen.getByRole('combobox', { name: 'Agent Host model' })
     await user.selectOptions(picker, 'gpt-6')
     await user.click(screen.getByRole('button', { name: 'Model options' }))
-    await user.selectOptions(screen.getByRole('combobox', { name: 'Thinking Level' }), screen.getByRole('option', { name: 'Max' }))
+    await user.click(within(screen.getByRole('radiogroup', { name: 'Thinking Level' })).getByRole('radio', { name: 'Max' }))
     await user.selectOptions(picker, 'other')
-    expect(screen.queryByRole('combobox', { name: 'Thinking Level' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('radiogroup', { name: 'Thinking Level' })).not.toBeInTheDocument()
     await user.selectOptions(picker, 'gpt-6')
     await user.click(screen.getByRole('button', { name: 'Model options' }))
-    expect(screen.getByRole('combobox', { name: 'Thinking Level' })).toHaveDisplayValue('Default (Medium)')
-    await user.selectOptions(screen.getByRole('combobox', { name: 'Context Size' }), screen.getByRole('option', { name: '872K' }))
+    expect(within(screen.getByRole('radiogroup', { name: 'Thinking Level' })).getByRole('radio', { name: 'Medium' })).toHaveAttribute('aria-checked', 'true')
+    await user.click(within(screen.getByRole('radiogroup', { name: 'Context Size' })).getByRole('radio', { name: '872K' }))
     await user.click(screen.getByRole('button', { name: 'Reset model options to defaults' }))
     await user.type(screen.getByRole('textbox'), 'Use defaults')
     await user.click(screen.getByRole('button', { name: 'Send to Agent Host' }))
@@ -1653,7 +1653,7 @@ describe('Agent Host chat UI', () => {
     await screen.findByRole('option', { name: 'GPT-6' })
     await user.selectOptions(screen.getByRole('combobox', { name: 'Agent Host model' }), 'gpt-6')
     await user.click(screen.getByRole('button', { name: 'Model options' }))
-    await user.selectOptions(screen.getByRole('combobox', { name: 'Thinking Level' }), screen.getByRole('option', { name: 'Max' }))
+    await user.click(within(screen.getByRole('radiogroup', { name: 'Thinking Level' })).getByRole('radio', { name: 'Max' }))
     vi.mocked(setup.bridge.models).mockResolvedValue([{ id: 'gpt-6', name: 'GPT-6', provider: 'copilotcli', configSchema: { type: 'object', properties: { thinkingLevel: { type: 'string', title: 'Thinking Level', enum: ['low'], default: 'low' } } } }])
     await user.click(screen.getByRole('button', { name: 'Retry loading models' }))
     expect(await screen.findByRole('alert')).toHaveTextContent('unsupported value')
@@ -1663,6 +1663,61 @@ describe('Agent Host chat UI', () => {
     await user.click(screen.getByRole('button', { name: 'Reset model options to defaults' }))
     expect(screen.getByRole('button', { name: 'Send to Agent Host' })).toBeEnabled()
     expect(setup.bridge.send).not.toHaveBeenCalled()
+  })
+
+  it('switches Copilot Agent mode (Autopilot) and Permissions (Allow all) via segmented tracks in AgentHostPanel', async () => {
+    const setup = fixture()
+    const setSessionConfig = vi.fn(async (_target, patch: { mode?: string; autoApprove?: string | boolean }) => {
+      if (patch.mode && setup.view.sessionConfig?.mode) {
+        setup.view.sessionConfig = {
+          ...setup.view.sessionConfig,
+          mode: { ...setup.view.sessionConfig.mode, currentValue: patch.mode },
+        }
+      }
+      if (patch.autoApprove !== undefined && setup.view.sessionConfig?.autoApprove) {
+        setup.view.sessionConfig = {
+          ...setup.view.sessionConfig,
+          autoApprove: { ...setup.view.sessionConfig.autoApprove, currentValue: patch.autoApprove },
+        }
+      }
+      setup.emit()
+    })
+    setup.bridge.setSessionConfig = setSessionConfig
+    setup.view.sessionConfig = {
+      mode: {
+        key: 'mode',
+        title: 'Agent mode',
+        channel: 'session',
+        currentValue: 'interactive',
+        options: [
+          { value: 'interactive', label: 'Interactive', description: 'Step-by-step collaboration', icon: 'comment-discussion' },
+          { value: 'plan', label: 'Plan', description: 'Plan first, execute when ready', icon: 'tasklist' },
+          { value: 'autopilot', label: 'Autopilot', description: 'Works autonomously within permissions', icon: 'rocket' },
+        ],
+      },
+      autoApprove: {
+        key: 'autoApprove',
+        title: 'Permissions',
+        channel: 'session',
+        currentValue: 'default',
+        options: [
+          { value: 'default', label: 'Manual', description: 'Asks when approval settings don’t apply', icon: 'key' },
+          { value: 'assisted', label: 'Assisted', description: 'Evaluates risk before running tools', icon: 'sparkle' },
+          { value: 'autoApprove', label: 'Allow all', description: 'Runs tool calls without asking', icon: 'warning' },
+        ],
+      },
+    }
+    const user = userEvent.setup()
+    render(<AgentHostPanel task={demoTasks[1]} target={setup.target} onDetach={vi.fn()} onClose={vi.fn()} />)
+    const trigger = await screen.findByRole('button', { name: 'Agent mode and permissions' })
+    expect(trigger).toHaveTextContent('Interactive · Manual')
+    await user.click(trigger)
+    await user.click(within(screen.getByRole('radiogroup', { name: 'Agent mode' })).getByRole('radio', { name: 'Autopilot' }))
+    expect(setSessionConfig).toHaveBeenLastCalledWith(setup.target, { mode: 'autopilot' })
+    expect(trigger).toHaveTextContent('Autopilot · Manual')
+    await user.click(within(screen.getByRole('radiogroup', { name: 'Permissions' })).getByRole('radio', { name: 'Allow all' }))
+    expect(setSessionConfig).toHaveBeenLastCalledWith(setup.target, { autoApprove: 'autoApprove' })
+    expect(trigger).toHaveTextContent('Autopilot · Allow all')
   })
 
   it('requires an explicit model and keeps it across native updates and reconnects', async () => {

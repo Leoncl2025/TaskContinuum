@@ -124,6 +124,7 @@ const agentHost: AgentHostBridge = {
   resolveDelivery: (target, turnId, action, acknowledged) => ipcRenderer.invoke('agent-host:resolve-delivery', target, turnId, action, acknowledged),
   cancel: (target, turnId) => ipcRenderer.invoke('agent-host:cancel', target, turnId),
   rename: (target, title) => ipcRenderer.invoke('agent-host:rename', target, title),
+  setSessionConfig: (target, patch) => ipcRenderer.invoke('agent-host:set-session-config', target, patch),
   onView: (listener) => {
     const receive = (_event: Electron.IpcRendererEvent, value: { id: string; view: AgentHostView }) => listener(value)
     ipcRenderer.on('agent-host:view', receive)

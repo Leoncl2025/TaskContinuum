@@ -44,6 +44,14 @@ export const agentHostInputSubmissionSchema = z.object({
   answers: z.record(z.string().min(1).max(256), chatInputAnswerSchema).refine((answers) => Object.keys(answers).length <= 64, 'Too many input answers.').optional(),
 }).strict()
 
+export const agentHostSessionConfigPatchSchema = z.object({
+  mode: z.enum(['interactive', 'plan', 'autopilot', 'default']).optional(),
+  autoApprove: z.union([z.enum(['default', 'assisted', 'autoApprove', 'none']), z.boolean()]).optional(),
+}).strict().refine(
+  (patch) => patch.mode !== undefined || patch.autoApprove !== undefined,
+  'At least one session configuration property is required.',
+)
+
 export const agentHostAdvertisedVersionSchema = z.string().max(32).regex(/^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/)
 const negotiatedVersionSchema = z.enum(agentHostProtocolVersions)
 

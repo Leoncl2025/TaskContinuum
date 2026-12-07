@@ -225,17 +225,30 @@
 .ahp-model-controls select { field-sizing: content; min-width: 0; max-width: 100%; height: 26px; padding: 3px 2px; background: transparent; border: 0; border-radius: var(--radius-sm); text-overflow: ellipsis; font-size: 11px; cursor: pointer; }
 .ahp-model-controls select:hover, .ahp-options-trigger:hover { background: var(--hover); }
 .ahp-model-controls option { background: var(--input); color: var(--text); }
-.ahp-model-options { min-width: 0; max-width: min(180px, 42%); }
-.ahp-options-trigger { display: flex; align-items: center; gap: 3px; max-width: 100%; height: 26px; padding: 3px 5px; border-radius: var(--radius-sm); color: var(--muted); font-size: 11px; }
-.ahp-options-trigger > span:first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ahp-model-options { min-width: 0; max-width: min(190px, 44%); }
+.ahp-options-trigger { display: flex; align-items: center; gap: 4px; max-width: 100%; height: 26px; padding: 3px 6px; border-radius: var(--radius-sm); color: var(--muted); font-size: 11px; }
+.ahp-options-trigger > .codicon:first-child { font-size: 12.5px; flex-shrink: 0; }
+.ahp-options-trigger > .codicon:last-child { font-size: 11px; flex-shrink: 0; }
+.ahp-options-trigger > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ahp-options-trigger[aria-expanded="true"] { background: var(--selected); color: var(--text); }
-.ahp-options-popup { position: absolute; z-index: 10; bottom: calc(100% + 6px); left: 0; width: min(320px, 100%); max-height: min(380px, 50dvh); overflow: auto; padding: 8px; border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--panel); color: var(--text); box-shadow: 0 6px 24px var(--shadow); }
-.ahp-options-popup > header { display: flex; align-items: center; justify-content: space-between; padding-left: 4px; font-size: 12px; }
+.ahp-session-config-trigger[data-elevated="true"] { background: color-mix(in srgb, var(--link) 12%, var(--raised)); color: var(--text); }
+.ahp-options-popup { position: absolute; z-index: 10; bottom: calc(100% + 6px); left: 0; width: min(368px, 100%); max-height: min(400px, 54dvh); overflow: auto; padding: 10px; border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--panel); color: var(--text); box-shadow: 0 6px 24px var(--shadow); }
+.ahp-options-popup > header { display: flex; align-items: center; justify-content: space-between; padding: 0 2px 6px 4px; font-size: 12px; }
 .ahp-options-popup .ahp-model-config { display: grid; max-height: none; margin: 0; padding: 4px; border: 0; gap: 12px; }
 .ahp-options-popup .ahp-model-config legend { display: none; }
-.ahp-model-config { display: flex; flex-wrap: wrap; gap: 8px; min-width: 0; max-height: 160px; overflow: auto; margin: 0 0 8px; padding: 6px; border: 1px solid var(--border); border-radius: var(--radius-md); font-size: 11px; }
+.ahp-model-config { display: flex; flex-wrap: wrap; gap: 8px; min-width: 0; max-height: 220px; overflow: auto; margin: 0 0 8px; padding: 6px; border: 1px solid var(--border); border-radius: var(--radius-md); font-size: 11px; }
 .ahp-model-config legend { color: var(--muted); padding-inline: 4px; }
-.ahp-model-option { flex: 1 1 130px; min-width: 0; }
+.ahp-model-option { flex: 1 1 100%; display: grid; gap: 5px; min-width: 0; }
+.ahp-model-option-heading { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 11.5px; font-weight: 600; color: var(--text); }
+.ahp-segmented-stale { font-size: 10.5px; font-weight: 500; color: var(--error); }
+.ahp-segmented-track { display: flex; flex-wrap: wrap; align-items: stretch; gap: 2px; width: 100%; min-width: 0; padding: 3px; border: 1px solid var(--border); border-radius: 8px; background: var(--bg); }
+.ahp-segment-btn { flex: 1 1 auto; display: inline-flex; align-items: center; justify-content: center; gap: 4px; min-width: 0; min-height: 27px; padding: 3px 8px; border-radius: 6px; color: var(--muted); font-size: 11px; font-weight: 500; line-height: 1.25; white-space: nowrap; transition: background 90ms ease, color 90ms ease; }
+.ahp-segment-btn > .codicon { font-size: 12px; flex-shrink: 0; }
+.ahp-segment-btn > span { overflow: hidden; text-overflow: ellipsis; }
+.ahp-segment-btn:hover:not(:disabled):not(.is-active) { background: var(--hover); color: var(--text); }
+.ahp-segment-btn.is-active { background: var(--selected); color: var(--text); font-weight: 600; box-shadow: 0 1px 2px #00000014; }
+:root:not([data-theme="light"]) .workbench:not([data-theme="light"]) .ahp-segment-btn.is-active { background: #383838; color: #ffffff; }
+.ahp-segment-caption { display: block; color: var(--muted); font-size: 10.5px; line-height: 1.35; padding-inline: 2px; }
 .ahp-model-option > label { display: flex; flex-direction: column; gap: 4px; }
 .ahp-model-option select, .ahp-model-option input:not([type="checkbox"]) { width: 100%; min-width: 0; padding: 4px; background: var(--input); border: 1px solid var(--border); border-radius: var(--radius-sm); }
 .ahp-model-option > .ahp-model-default { flex-direction: row; align-items: center; margin-top: 4px; }

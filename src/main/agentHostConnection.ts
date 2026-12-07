@@ -4,8 +4,8 @@ import { z } from 'zod'
 import { AhpClient, RpcError } from '@microsoft/agent-host-protocol/client'
 import type { AhpTransport, ServerRequestHandler, Subscription } from '@microsoft/agent-host-protocol/client'
 import { MessageKind, sessionReducer, terminalReducer } from '@microsoft/agent-host-protocol'
-import type { ActionEnvelope, ChatAction, ChatInputCompletedAction, ChatPendingMessageRemovedAction, ChatPendingMessageSetAction, ChatToolCallCompleteAction, ChatToolCallConfirmedAction, ChatToolCallResultConfirmedAction, ChatTurnStartedAction, ChatTurnCancelledAction, InitializeResult, MessageEmbeddedResourceAttachment, ModelSelection, PendingMessageKind, SessionActiveClientRemovedAction, SessionActiveClientSetAction, SessionModelInfo, SessionState, SessionTitleChangedAction, Snapshot, TerminalState } from '@microsoft/agent-host-protocol'
-import type { AgentHostHistoryTransfer, AgentHostInputSubmission, AgentHostProtocolVersion, AgentHostTarget, AgentHostToolConfirmation, AgentHostView } from '../shared/agentHost'
+import type { ActionEnvelope, ChatAction, ChatConfigChangedAction, ChatInputCompletedAction, ChatPendingMessageRemovedAction, ChatPendingMessageSetAction, ChatState, ChatToolCallCompleteAction, ChatToolCallConfirmedAction, ChatToolCallResultConfirmedAction, ChatTurnStartedAction, ChatTurnCancelledAction, InitializeResult, MessageEmbeddedResourceAttachment, ModelSelection, PendingMessageKind, SessionActiveClientRemovedAction, SessionActiveClientSetAction, SessionConfigChangedAction, SessionConfigPropertySchema, SessionConfigState, SessionModelInfo, SessionState, SessionTitleChangedAction, Snapshot, TerminalState } from '@microsoft/agent-host-protocol'
+import type { AgentHostHistoryTransfer, AgentHostInputSubmission, AgentHostProtocolVersion, AgentHostSessionConfigOption, AgentHostSessionConfigPatch, AgentHostSessionConfigProperty, AgentHostSessionConfigView, AgentHostTarget, AgentHostToolConfirmation, AgentHostView } from '../shared/agentHost'
 import { agentHostProtocolVersions, MAX_QUEUED_CHAT_MESSAGES, MAX_SESSION_TITLE_LENGTH } from '../shared/agentHost'
 import { chatSubmissionSchema } from '../shared/chatAttachments'
 import type { ChatImageAttachment } from '../shared/chatAttachments'
@@ -15,7 +15,7 @@ import { modelConfigErrors, sanitizeInheritedModelSelection } from '../shared/ag
 import { AgentHostChatState, AgentHostHistoryCursorError } from './agentHostState'
 import { agentHostDiagnosticChannel, logAgentHostDiagnostic } from './agentHostDiagnostics'
 import type { AgentHostDiagnosticDetails, AgentHostDiagnosticEvent } from './agentHostDiagnostics'
-import { agentHostInputSubmissionSchema, agentHostKey, agentHostModelInfoSchema, agentHostModelSelectionSchema, agentHostTargetSchema, agentHostTerminalIdSchema, agentHostToolConfirmationSchema, requireAgentHostProtocolVersion } from './agentHostProtocol'
+import { agentHostInputSubmissionSchema, agentHostKey, agentHostModelInfoSchema, agentHostModelSelectionSchema, agentHostSessionConfigPatchSchema, agentHostTargetSchema, agentHostTerminalIdSchema, agentHostToolConfirmationSchema, requireAgentHostProtocolVersion } from './agentHostProtocol'
 import { JsonFileSizeError, readJsonBounded, writeJsonAtomic, writeTextAtomic } from './shared/storage'
 import { abortable } from './shared/abortable'
 import { AGENT_HOST_LIMITS, AgentHostSizeLimitError, agentHostSizeLimit } from './agentHostLimits'
@@ -102,6 +102,154 @@ const cacheSchema = z.discriminatedUnion('schemaVersion', [
 type Command = z.infer<typeof commandSchema>
 type ModelCatalog = Pick<SessionModelInfo, 'id' | 'name' | 'provider' | 'configSchema'>[]
 const TURN_CONFIRMATION_TIMEOUT_MS = 15_000
+const SAFE_SESSION_CONFIG_PROPERTY_KEYS = ['mode', 'autoApprove'] as const
+const SAFE_SESSION_CONFIG_VALUE_KEYS = ['mode', 'autoApprove', 'availableApprovalModes', 'effectiveApprovalMode'] as const
+
+function isSafePrimitiveConfigValue(value: unknown): value is string | boolean {
+  return (typeof value === 'string' && value.length <= 64) || typeof value === 'boolean'
+}
+
+export function sanitizeGatewaySessionConfigPatch(raw: unknown): Record<string, unknown> | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined
+  const source = raw as Record<string, unknown>
+  const out: Record<string, unknown> = {}
+  for (const key of SAFE_SESSION_CONFIG_VALUE_KEYS) {
+    if (!Object.hasOwn(source, key)) continue
+    const val = source[key]
+    if ((key === 'mode' || key === 'autoApprove') && isSafePrimitiveConfigValue(val)) {
+      out[key] = val
+    } else if (key === 'effectiveApprovalMode' && typeof val === 'string' && val.length <= 64) {
+      out[key] = val
+    } else if (key === 'availableApprovalModes' && Array.isArray(val) && val.length <= 16 && val.every((item) => typeof item === 'string' && item.length > 0 && item.length <= 64)) {
+      out[key] = [...val]
+    }
+  }
+  return Object.keys(out).length > 0 ? out : undefined
+}
+
+function sanitizeGatewaySessionConfig(config: SessionConfigState | undefined): SessionConfigState | undefined {
+  if (!config?.schema?.properties || typeof config.schema.properties !== 'object') return undefined
+  const safeProperties: Record<string, SessionConfigPropertySchema> = {}
+  for (const key of SAFE_SESSION_CONFIG_PROPERTY_KEYS) {
+    const prop = config.schema.properties[key]
+    if (!prop || typeof prop !== 'object') continue
+    if (prop.type !== 'string' && prop.type !== 'boolean') continue
+    safeProperties[key] = {
+      type: prop.type,
+      title: typeof prop.title === 'string' ? prop.title.slice(0, 120) : key,
+      ...(typeof prop.description === 'string' ? { description: prop.description.slice(0, 500) } : {}),
+      ...(Array.isArray(prop.enum) ? { enum: prop.enum.filter(isSafePrimitiveConfigValue).slice(0, 16) } : {}),
+      ...(Array.isArray(prop.enumLabels) ? { enumLabels: prop.enumLabels.filter((s): s is string => typeof s === 'string').map((s) => s.slice(0, 80)).slice(0, 16) } : {}),
+      ...(Array.isArray(prop.enumDescriptions) ? { enumDescriptions: prop.enumDescriptions.filter((s): s is string => typeof s === 'string').map((s) => s.slice(0, 300)).slice(0, 16) } : {}),
+      ...(isSafePrimitiveConfigValue(prop.default) ? { default: prop.default } : {}),
+      ...(typeof prop.readOnly === 'boolean' ? { readOnly: prop.readOnly } : {}),
+      ...(typeof prop.sessionMutable === 'boolean' ? { sessionMutable: prop.sessionMutable } : {}),
+      ...(typeof prop.chatMutable === 'boolean' ? { chatMutable: prop.chatMutable } : {}),
+    }
+  }
+  if (Object.keys(safeProperties).length === 0) return undefined
+  return {
+    schema: { type: 'object', properties: safeProperties },
+    values: sanitizeGatewaySessionConfigPatch(config.values) ?? {},
+  }
+}
+
+function describeModeOption(value: string | boolean, hostLabel?: string, hostDesc?: string): AgentHostSessionConfigOption {
+  if (value === 'interactive' || value === 'default') {
+    return { value, label: hostLabel ?? 'Interactive', description: hostDesc ?? 'Step-by-step collaboration', icon: 'comment-discussion' }
+  }
+  if (value === 'plan') {
+    return { value, label: hostLabel ?? 'Plan', description: hostDesc ?? 'Plan first, execute when ready', icon: 'tasklist' }
+  }
+  if (value === 'autopilot') {
+    return { value, label: hostLabel ?? 'Autopilot', description: hostDesc ?? 'Works autonomously within permissions', icon: 'rocket' }
+  }
+  return { value, label: hostLabel ?? String(value), ...(hostDesc ? { description: hostDesc } : {}) }
+}
+
+function describeAutoApproveOption(value: string | boolean, hostLabel?: string, hostDesc?: string): AgentHostSessionConfigOption {
+  if (value === 'default' || value === 'none' || value === false) {
+    return { value, label: hostLabel ?? 'Manual', description: hostDesc ?? 'Asks when approval settings don’t apply', icon: 'key' }
+  }
+  if (value === 'assisted') {
+    return { value, label: hostLabel ?? 'Assisted', description: hostDesc ?? 'Evaluates risk before running tools', icon: 'sparkle' }
+  }
+  if (value === 'autoApprove' || value === true) {
+    return { value, label: hostLabel ?? 'Allow all', description: hostDesc ?? 'Runs tool calls without asking', icon: 'warning' }
+  }
+  return { value, label: hostLabel ?? String(value), ...(hostDesc ? { description: hostDesc } : {}) }
+}
+
+function extractSessionConfigView(sessionState: SessionState | undefined, chatState: ChatState | undefined): AgentHostSessionConfigView | undefined {
+  const chatConfig = chatState?.config as { schema?: { properties?: Record<string, SessionConfigPropertySchema> }; values?: Record<string, unknown> } | undefined
+  const sessionConfig = sessionState?.config
+  const chatProps = chatConfig?.schema?.properties
+  const sessionProps = sessionConfig?.schema?.properties
+  if (!chatProps && !sessionProps) return undefined
+
+  const chatValues = chatConfig?.values
+  const sessionValues = sessionConfig?.values
+  const availableApprovalModes = Array.isArray(chatValues?.availableApprovalModes)
+    ? chatValues.availableApprovalModes
+    : Array.isArray(sessionValues?.availableApprovalModes)
+      ? sessionValues.availableApprovalModes
+      : undefined
+  const effectiveApprovalMode = typeof chatValues?.effectiveApprovalMode === 'string'
+    ? chatValues.effectiveApprovalMode
+    : typeof sessionValues?.effectiveApprovalMode === 'string'
+      ? sessionValues.effectiveApprovalMode
+      : undefined
+
+  function buildProperty(key: 'mode' | 'autoApprove'): AgentHostSessionConfigProperty | undefined {
+    const prop = chatProps?.[key] ?? sessionProps?.[key]
+    if (!prop || prop.readOnly === true || (prop.sessionMutable !== true && prop.chatMutable !== true)) return undefined
+    const rawChoices = Array.isArray(prop.enum)
+      ? prop.enum.filter(isSafePrimitiveConfigValue)
+      : prop.type === 'boolean'
+        ? [false, true]
+        : []
+    if (rawChoices.length === 0) return undefined
+
+    const rawCurrent = chatValues && Object.hasOwn(chatValues, key)
+      ? chatValues[key]
+      : sessionValues && Object.hasOwn(sessionValues, key)
+        ? sessionValues[key]
+        : prop.default
+    const currentValue = isSafePrimitiveConfigValue(rawCurrent) ? rawCurrent : rawChoices[0]
+
+    const allowedSet = key === 'autoApprove' && availableApprovalModes && availableApprovalModes.length > 0
+      ? new Set<unknown>([...availableApprovalModes, currentValue])
+      : undefined
+    const options: AgentHostSessionConfigOption[] = []
+    rawChoices.forEach((choice, idx) => {
+      if (allowedSet && typeof choice === 'string' && !allowedSet.has(choice)) return
+      const hostLabel = prop.enumLabels?.[idx]
+      const hostDesc = prop.enumDescriptions?.[idx]
+      options.push(key === 'mode' ? describeModeOption(choice, hostLabel, hostDesc) : describeAutoApproveOption(choice, hostLabel, hostDesc))
+    })
+    if (options.length < 2) return undefined
+
+    const channel: 'session' | 'chat' = prop.chatMutable === true && prop.sessionMutable !== true ? 'chat' : 'session'
+    return {
+      key,
+      title: key === 'mode' ? 'Agent mode' : 'Permissions',
+      ...(typeof prop.description === 'string' ? { description: prop.description } : {}),
+      options,
+      currentValue,
+      ...(isSafePrimitiveConfigValue(prop.default) ? { defaultValue: prop.default } : {}),
+      channel,
+    }
+  }
+
+  const mode = buildProperty('mode')
+  const autoApprove = buildProperty('autoApprove')
+  if (!mode && !autoApprove) return undefined
+  return {
+    ...(mode ? { mode } : {}),
+    ...(autoApprove ? { autoApprove } : {}),
+    ...(effectiveApprovalMode ? { effectiveApprovalMode } : {}),
+  }
+}
 type ActiveConnection = {
   client: AhpClient; clientId: string; abort: AbortController; traceId: string; toolCalls?: Set<string>
   remoteTurn?: { id: string; relay?: RelayToolToCaller }
@@ -329,8 +477,10 @@ export class AgentHostConnection {
     const pending = this.unresolvedCommand
     const readOnly = this.readOnly
     const draftBlocksSend = provider !== 'codex' && Boolean(chat?.draft?.text || chat?.draft?.attachments?.length)
+    const sessionConfig = provider === 'codex' ? undefined : extractSessionConfigView(sessionState, chat)
     return { target: this.target, state: this.state, ...(provider ? { provider } : {}), protocolVersion: this.initialized?.protocolVersion,
       ...(sessionState?.title ? { sessionTitle: sessionState.title } : {}),
+      ...(sessionConfig ? { sessionConfig } : {}),
       chat,
       ...(this.historyTransfer ? { historyTransfer: { ...this.historyTransfer } } : {}),
       ...(this.historyPage || this.chat.nativeHistoryCursor ? { history: {
@@ -525,8 +675,10 @@ export class AgentHostConnection {
     if (!this.connected || !snapshot) throw new Error('This Agent Host channel is unavailable.')
     if (resource === this.target.sessionId) {
       const state = snapshot.state as SessionState
+      const sanitizedConfig = sanitizeGatewaySessionConfig(state.config)
       return { ...snapshot, state: { provider: state.provider, title: state.title, lifecycle: state.lifecycle, status: state.status,
         activeClients: [], chats: structuredClone(state.chats.filter((chat) => chat.resource === this.target.chatId)), defaultChat: this.target.chatId,
+        ...(sanitizedConfig ? { config: sanitizedConfig } : {}),
         ...(state.workingDirectories ? { workingDirectories: structuredClone(state.workingDirectories) } : {}) } }
     }
     return structuredClone(snapshot)
@@ -2148,6 +2300,76 @@ export class AgentHostConnection {
       type: 'session/titleChanged' as SessionTitleChangedAction['type'],
       title: trimmed,
     })
+  }
+
+  async setSessionConfig(
+    patchInput: AgentHostSessionConfigPatch,
+    authorize: () => Promise<void>,
+    preferredChannel?: 'session' | 'chat',
+  ): Promise<void> {
+    const patch = agentHostSessionConfigPatchSchema.parse(patchInput)
+    await this.open()
+    await authorize()
+    const active = this.current
+    if (!active || !this.connected || this.readOnly) {
+      throw new Error('The original Agent Host is offline or read-only.')
+    }
+    const sessionState = this.snapshots.get(this.target.sessionId)?.state as SessionState | undefined
+    const configView = extractSessionConfigView(sessionState, this.chat.value)
+    if (!configView) {
+      throw new Error('The Host does not advertise mutable mode or permission settings for this session.')
+    }
+
+    const sessionUpdates: Record<string, unknown> = {}
+    const chatUpdates: Record<string, unknown> = {}
+
+    if (patch.mode !== undefined) {
+      const prop = configView.mode
+      if (!prop || !prop.options.some((opt) => opt.value === patch.mode)) {
+        throw new Error('The selected Agent mode is not advertised by this Host.')
+      }
+      const channel = preferredChannel ?? prop.channel
+      if (channel === 'chat') chatUpdates.mode = patch.mode
+      else sessionUpdates.mode = patch.mode
+    }
+
+    if (patch.autoApprove !== undefined) {
+      const prop = configView.autoApprove
+      if (!prop || !prop.options.some((opt) => opt.value === patch.autoApprove)) {
+        throw new Error('The selected permission mode is not available on this Host.')
+      }
+      const channel = preferredChannel ?? prop.channel
+      if (channel === 'chat') chatUpdates.autoApprove = patch.autoApprove
+      else sessionUpdates.autoApprove = patch.autoApprove
+    }
+
+    const submitAction = async (channel: string, action: Record<string, unknown>): Promise<void> => {
+      if (this.isGateway) {
+        const rawReceipt = await abortable(
+          this.requestExtension(active, SUBMIT_INTERACTION_METHOD, { channel, action }),
+          AbortSignal.timeout(TURN_CONFIRMATION_TIMEOUT_MS),
+        )
+        const receipt = interactionReceiptSchema.parse(rawReceipt)
+        if (receipt.status === 'rejected') {
+          throw new Error(interactionRejectionMessage(receipt.reason))
+        }
+        return
+      }
+      active.client.dispatch(channel, action as unknown as SessionConfigChangedAction)
+    }
+
+    if (Object.keys(sessionUpdates).length > 0) {
+      await submitAction(this.target.sessionId, {
+        type: 'session/configChanged' as SessionConfigChangedAction['type'],
+        config: sessionUpdates,
+      })
+    }
+    if (Object.keys(chatUpdates).length > 0) {
+      await submitAction(this.target.chatId, {
+        type: 'chat/configChanged' as ChatConfigChangedAction['type'],
+        config: chatUpdates,
+      })
+    }
   }
 
   private offline(active: NonNullable<typeof this.current>, reason: NonNullable<AgentHostDiagnosticDetails['reason']>, error?: unknown): void {

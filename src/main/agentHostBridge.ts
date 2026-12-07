@@ -5,7 +5,7 @@ import { z } from 'zod'
 import type { AgentHostTarget } from '../shared/agentHost'
 import { agentHostKey } from '../shared/agentHost'
 import { chatSubmissionSchema } from '../shared/chatAttachments'
-import { agentHostInputSubmissionSchema, agentHostModelSelectionSchema, agentHostTargetSchema, agentHostTerminalIdSchema, agentHostToolConfirmationSchema } from './agentHostProtocol'
+import { agentHostInputSubmissionSchema, agentHostModelSelectionSchema, agentHostSessionConfigPatchSchema, agentHostTargetSchema, agentHostTerminalIdSchema, agentHostToolConfirmationSchema } from './agentHostProtocol'
 import { logAgentHostDiagnostic } from './agentHostDiagnostics'
 import type { AgentHostManager } from './agentHostManager'
 import type { AgentHostConnection } from './agentHostConnection'
@@ -429,6 +429,16 @@ export function registerAgentHostBridge(
     const { connection, release } = await acquire(event, window, root, target)
     try {
       await connection.rename(title, () => current(event, window, root, target))
+    } finally { release() }
+  })
+  handleDesktopOperation(ipcMain, 'agent-host:set-session-config', async (event, value: unknown, patchValue: unknown) => {
+    const window = requireWindow(event)
+    const root = await currentRoot()
+    const target = agentHostTargetSchema.parse(value)
+    const patch = agentHostSessionConfigPatchSchema.parse(patchValue)
+    const { connection, release } = await acquire(event, window, root, target)
+    try {
+      await connection.setSessionConfig(patch, () => current(event, window, root, target))
     } finally { release() }
   })
   return {

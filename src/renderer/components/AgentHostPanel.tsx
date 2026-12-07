@@ -4,7 +4,7 @@ import { createPortal } from 'react-dom'
 import stripAnsi from 'strip-ansi'
 import type { PendingMessage, ResponsePart, TerminalState, ToolResultContent, Turn } from '@microsoft/agent-host-protocol'
 import { agentHostKey, agentProviderIcon, agentProviderLabel, inferAgentHostProvider, MAX_QUEUED_CHAT_MESSAGES, MAX_SESSION_TITLE_LENGTH } from '../../shared/agentHost'
-import type { AgentHostBridge, AgentHostHistoryTransfer, AgentHostTarget, AgentHostView } from '../../shared/agentHost'
+import type { AgentHostBridge, AgentHostHistoryTransfer, AgentHostSessionConfigPatch, AgentHostTarget, AgentHostView } from '../../shared/agentHost'
 import type { GroupSessionId } from '../../shared/groupSessions'
 import type { TaskRecord } from '../../shared/tasks'
 import type { WorkspaceSnapshot } from '../../shared/workspace'
@@ -21,7 +21,7 @@ import { formatTurnTimestamps } from '../chat/turnTime'
 import { useChatImageInput } from '../chat/useChatImageInput'
 import { readModelPreference, saveModelPreference } from '../chat/modelPreferences'
 import { Dialog, Icon, IconButton } from './Primitives'
-import { AgentHostModelOptions } from './AgentHostModelConfig'
+import { AgentHostModelOptions, AgentHostSessionConfigOptions } from './AgentHostModelConfig'
 import { modelConfigErrors } from '../../shared/agentHostModelConfig'
 import type { ModelConfig } from '../../shared/agentHostModelConfig'
 import { sessionTitle } from '../chat/useSessionTitles'
@@ -1674,6 +1674,22 @@ export const AgentHostPanel = memo(function AgentHostPanel({ task, workspace, ta
     try { await bridge.cancel(target, activeTurn.id) } catch (failure) { setError(failure instanceof Error ? failure.message : 'The original turn could not be cancelled.') }
     finally { operating.current = false; setBusy(false) }
   }
+  async function updateSessionConfig(patch: AgentHostSessionConfigPatch): Promise<void> {
+    if (!bridge?.setSessionConfig || view?.readOnly || view?.state !== 'connected' || operating.current) return
+    operating.current = true
+    setBusy(true)
+    setError(undefined)
+    try {
+      await bridge.setSessionConfig(target, patch)
+    } catch (failure) {
+      if (mounted.current) {
+        setError(failure instanceof Error ? failure.message : 'Session mode or permissions could not be updated.')
+      }
+    } finally {
+      operating.current = false
+      if (mounted.current) setBusy(false)
+    }
+  }
   async function reviewDelivery(action: 'check' | 'abandon'): Promise<void> {
     const id = view?.pendingTurn?.id
     if (!bridge || !id || view?.state !== 'connected' || operating.current
@@ -1910,6 +1926,13 @@ export const AgentHostPanel = memo(function AgentHostPanel({ task, workspace, ta
             <label title={selectedModel?.name ?? 'Your model and options are remembered on this device for this Agent Host provider.'}><Icon name={providerIcon} /><select aria-label="Agent Host model" value={modelId} disabled={busy || pending || view?.readOnly || !models.length} onChange={(event) => chooseModel(event.target.value)}><option value="">{!currentCatalog ? 'Loading models...' : !models.length ? 'Models unavailable' : 'Choose a model'}</option>{modelId && !modelReady && <option value={modelId} disabled>{modelId} (unavailable)</option>}{models.map((model) => <option key={model.id} value={model.id}>{model.name}</option>)}</select></label>
           </div>
           {selectedModel && <AgentHostModelOptions key={`${key}:${selectedModel.provider}:${modelId}`} schema={selectedModel.configSchema} config={config} disabled={busy || pending || Boolean(view?.readOnly)} onChange={(config) => chooseModel(modelId, config)} />}
+          {view?.sessionConfig && bridge?.setSessionConfig && (
+            <AgentHostSessionConfigOptions
+              sessionConfig={view.sessionConfig}
+              disabled={busy || Boolean(view.readOnly) || view.state !== 'connected'}
+              onChange={(patch) => { void updateSessionConfig(patch) }}
+            />
+          )}
           <IconButton icon="refresh" label="Retry loading models" title="Retry loading models (F5)" aria-keyshortcuts="F5" disabled={!bridge || busy || !currentCatalog} onClick={() => { void reconnect() }} />
           <div className="composer-submit-actions">
             {activeTurn && canSteer && (draft.trim().length > 0 || images.length > 0) && (

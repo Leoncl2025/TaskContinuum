@@ -102,12 +102,41 @@ export interface AgentHostInputSubmission {
   answers?: Record<string, AgentHostInputAnswer>
 }
 
+export interface AgentHostSessionConfigOption {
+  value: string | boolean
+  label: string
+  description?: string
+  icon?: string
+}
+
+export interface AgentHostSessionConfigProperty {
+  key: 'mode' | 'autoApprove'
+  title: string
+  description?: string
+  options: AgentHostSessionConfigOption[]
+  currentValue: string | boolean
+  defaultValue?: string | boolean
+  channel: 'session' | 'chat'
+}
+
+export interface AgentHostSessionConfigView {
+  mode?: AgentHostSessionConfigProperty
+  autoApprove?: AgentHostSessionConfigProperty
+  effectiveApprovalMode?: string
+}
+
+export interface AgentHostSessionConfigPatch {
+  mode?: string
+  autoApprove?: string | boolean
+}
+
 export interface AgentHostView {
   target: AgentHostTarget
   state: 'connecting' | 'connected' | 'offline'
   provider?: string
   protocolVersion?: AgentHostProtocolVersion
   sessionTitle?: string
+  sessionConfig?: AgentHostSessionConfigView
   chat?: ChatState
   historyTransfer?: AgentHostHistoryTransfer
   history?: AgentHostHistory
@@ -149,6 +178,7 @@ export interface AgentHostBridge {
   resolveDelivery(target: AgentHostTarget, turnId: string, action: 'check' | 'abandon', acknowledged?: boolean): Promise<'confirmed' | 'not-found' | 'abandoned'>
   cancel(target: AgentHostTarget, turnId: string): Promise<void>
   rename?(target: AgentHostTarget, title: string): Promise<void>
+  setSessionConfig?(target: AgentHostTarget, patch: AgentHostSessionConfigPatch): Promise<void>
   onView(listener: (event: { id: string; view: AgentHostView }) => void): () => void
   onHistoryTransfer(listener: (event: AgentHostHistoryTransferEvent) => void): () => void
 }

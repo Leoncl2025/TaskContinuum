@@ -224,7 +224,7 @@ export async function startAgentHostFixture(initializeMeta?: Record<string, unkn
           return
         }
         const dispatchOrigin = { clientId: identities.get(socket)!, clientSeq }
-        if (channel === sessionId && (dispatched.type === 'session/activeClientSet' || dispatched.type === 'session/activeClientRemoved')) {
+        if (channel === sessionId && (dispatched.type === 'session/activeClientSet' || dispatched.type === 'session/activeClientRemoved' || dispatched.type === 'session/configChanged' || dispatched.type === 'session/titleChanged')) {
           sessionAction(dispatched, dispatchOrigin)
         } else if (dispatched.type === 'chat/toolCallComplete') {
           if (channel === chatId) action(dispatched, dispatchOrigin)
@@ -290,6 +290,8 @@ export async function startAgentHostFixture(initializeMeta?: Record<string, unkn
       stampDifferentOriginOnNextDispatch = enabled
     },
     setWorkingDirectories: (directories: string[]) => { session.workingDirectories = [...directories] },
+    setSessionConfig: (config: SessionState['config']) => { session = { ...session, config } },
+    getSessionState: () => structuredClone(session),
     historyBytes: (bytes: number, responseId = 3, metadataPadding = false) => {
       const metadata = { largeHistory: '' }
       chat = { ...chat, _meta: metadataPadding ? metadata : undefined, turns: Array.from({ length: 32 }, (_, index) => ({

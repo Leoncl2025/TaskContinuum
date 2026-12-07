@@ -1,16 +1,17 @@
 import { useState } from 'react'
-import { render, screen } from '@testing-library/react'
+import { render, screen, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { describe, expect, it, vi } from 'vitest'
 import type { ConfigSchema } from '@microsoft/agent-host-protocol'
-import { AgentHostModelConfig, AgentHostModelOptions } from '../src/renderer/components/AgentHostModelConfig'
+import { AgentHostModelConfig, AgentHostModelOptions, AgentHostSessionConfigOptions } from '../src/renderer/components/AgentHostModelConfig'
 import { formatRequestedModelSummary } from '../src/renderer/chat/turnModelSummary'
+import type { AgentHostSessionConfigView } from '../src/shared/agentHost'
 import { agentHostModelConfigSchema, modelConfigErrors, sanitizeInheritedModelSelection } from '../src/shared/agentHostModelConfig'
 import type { ModelConfig } from '../src/shared/agentHostModelConfig'
 import { modelConfigFixture } from './agent-host-model-fixture'
 
 describe('Host model configuration', () => {
-  it('keeps options collapsed, summarizes defaults and typed overrides, and supports keyboard and outside dismissal', async () => {
+  it('keeps options collapsed, summarizes defaults and segmented track overrides, and supports keyboard and outside dismissal', async () => {
     const changed = vi.fn()
     function Harness() {
       const [config, setConfig] = useState<ModelConfig>({})
@@ -25,9 +26,13 @@ describe('Host model configuration', () => {
     trigger.focus()
     await user.keyboard('{Enter}')
     expect(screen.getByRole('dialog', { name: 'Model options' })).toHaveFocus()
-    await user.selectOptions(screen.getByRole('combobox', { name: 'Context Size' }), screen.getByRole('option', { name: '872K' }))
+    const contextTrack = screen.getByRole('radiogroup', { name: 'Context Size' })
+    await user.click(within(contextTrack).getByRole('radio', { name: '872K' }))
     expect(changed).toHaveBeenLastCalledWith({ contextSize: 872000 })
     expect(trigger).toHaveTextContent('Medium · 872K')
+    // Arrow key slides across the segmented track
+    await user.keyboard('{ArrowLeft}')
+    expect(changed).toHaveBeenLastCalledWith({ contextSize: 272000 })
     await user.keyboard('{Escape}')
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
     expect(trigger).toHaveFocus()
@@ -49,18 +54,66 @@ describe('Host model configuration', () => {
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
   })
 
-  it('hides absent options but allows inspecting locked options and resetting stale overrides', async () => {
+  it('hides absent options and internal vscode.* keys while allowing inspecting locked options and resetting stale overrides', async () => {
     const changed = vi.fn()
     const user = userEvent.setup()
     const { rerender } = render(<AgentHostModelOptions config={{}} disabled={false} onChange={changed} />)
     expect(screen.queryByRole('button')).not.toBeInTheDocument()
-    rerender(<AgentHostModelOptions schema={modelConfigFixture} config={{ thinkingLevel: 'max' }} disabled onChange={changed} />)
+
+    // Internal vscode.* duplicate keys do not render duplicate Effort Level tracks or summary items
+    const schemaWithInternal: ConfigSchema = {
+      type: 'object',
+      properties: {
+        ...modelConfigFixture.properties,
+        'vscode.thinkingLevel': { type: 'string', title: 'Thinking Level', enum: ['low', 'medium', 'high'], enumLabels: ['Low', 'Medium', 'High'], default: 'high' },
+      },
+    }
+    rerender(<AgentHostModelOptions schema={schemaWithInternal} config={{ thinkingLevel: 'max' }} disabled onChange={changed} />)
+    expect(screen.getByRole('button', { name: 'Model options' })).toHaveTextContent('Max · 272K')
     await user.click(screen.getByRole('button', { name: 'Model options' }))
-    expect(screen.getByRole('combobox', { name: 'Thinking Level' })).toBeDisabled()
+    expect(screen.getAllByRole('radiogroup', { name: 'Thinking Level' })).toHaveLength(1)
+    expect(within(screen.getByRole('radiogroup', { name: 'Thinking Level' })).getByRole('radio', { name: 'Max' })).toBeDisabled()
     expect(screen.getByRole('button', { name: 'Reset model options to defaults' })).toBeDisabled()
     rerender(<AgentHostModelOptions config={{ thinkingLevel: 'max' }} disabled={false} onChange={changed} />)
     await user.click(screen.getByRole('button', { name: 'Reset model options to defaults' }))
     expect(changed).toHaveBeenCalledExactlyOnceWith({})
+  })
+
+  it('renders Copilot Agent mode and Permissions as segmented tracks', async () => {
+    const onChange = vi.fn()
+    const user = userEvent.setup()
+    const sessionConfig: AgentHostSessionConfigView = {
+      mode: {
+        key: 'mode',
+        title: 'Agent mode',
+        channel: 'session',
+        currentValue: 'interactive',
+        options: [
+          { value: 'interactive', label: 'Interactive', description: 'Step-by-step collaboration', icon: 'comment-discussion' },
+          { value: 'plan', label: 'Plan', description: 'Plan first, execute when ready', icon: 'tasklist' },
+          { value: 'autopilot', label: 'Autopilot', description: 'Works autonomously within permissions', icon: 'rocket' },
+        ],
+      },
+      autoApprove: {
+        key: 'autoApprove',
+        title: 'Permissions',
+        channel: 'session',
+        currentValue: 'default',
+        options: [
+          { value: 'default', label: 'Manual', description: 'Asks when approval settings don’t apply', icon: 'key' },
+          { value: 'assisted', label: 'Assisted', description: 'Evaluates risk before running tools', icon: 'sparkle' },
+          { value: 'autoApprove', label: 'Allow all', description: 'Runs tool calls without asking', icon: 'warning' },
+        ],
+      },
+    }
+    render(<AgentHostSessionConfigOptions sessionConfig={sessionConfig} disabled={false} onChange={onChange} />)
+    const trigger = screen.getByRole('button', { name: 'Agent mode and permissions' })
+    expect(trigger).toHaveTextContent('Interactive · Manual')
+    await user.click(trigger)
+    await user.click(within(screen.getByRole('radiogroup', { name: 'Agent mode' })).getByRole('radio', { name: 'Autopilot' }))
+    expect(onChange).toHaveBeenLastCalledWith({ mode: 'autopilot' })
+    await user.click(within(screen.getByRole('radiogroup', { name: 'Permissions' })).getByRole('radio', { name: 'Allow all' }))
+    expect(onChange).toHaveBeenLastCalledWith({ autoApprove: 'autoApprove' })
   })
 
   it('does not submit a chat when confirming a free-form option with Enter', async () => {
@@ -107,10 +160,10 @@ describe('Host model configuration', () => {
     }
     const user = userEvent.setup()
     render(<Harness />)
-    await user.selectOptions(screen.getByRole('combobox', { name: 'Feature flag' }), screen.getByRole('option', { name: 'false' }))
-    await user.selectOptions(screen.getByRole('combobox', { name: 'Mode' }), screen.getByRole('option', { name: 'None' }))
+    await user.click(within(screen.getByRole('radiogroup', { name: 'Feature flag' })).getByRole('radio', { name: 'false' }))
+    await user.click(within(screen.getByRole('radiogroup', { name: 'Mode' })).getByRole('radio', { name: 'None' }))
     expect(changed).toHaveBeenLastCalledWith({ flag: false, mode: null })
-    await user.selectOptions(screen.getByRole('combobox', { name: 'Mode' }), screen.getByRole('option', { name: 'Literal default' }))
+    await user.click(within(screen.getByRole('radiogroup', { name: 'Mode' })).getByRole('radio', { name: 'Literal default' }))
     const defaults = screen.getAllByRole('checkbox')
     await user.click(defaults[0])
     await user.type(screen.getByRole('textbox', { name: 'Instructions' }), 'custom')
@@ -119,7 +172,7 @@ describe('Host model configuration', () => {
     await user.clear(budget)
     await user.type(budget, '42')
     expect(changed).toHaveBeenLastCalledWith({ flag: false, mode: 'default', text: 'custom', number: 42 })
-    expect(screen.getByRole('combobox', { name: 'Locked' })).toBeDisabled()
+    expect(within(screen.getByRole('radiogroup', { name: 'Locked' })).getByRole('radio', { name: 'fixed' })).toBeDisabled()
     await user.click(screen.getByRole('button', { name: 'Reset model options to defaults' }))
     expect(changed).toHaveBeenLastCalledWith({})
   })
