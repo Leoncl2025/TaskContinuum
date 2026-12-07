@@ -95,6 +95,7 @@ function computeDropZone(event: DragEvent<HTMLElement>, allowSplit: boolean): Sp
 }
 
 const paneGroupDomHosts = new Map<string, HTMLDivElement>()
+const paneHeaderDomHosts = new Map<string, HTMLDivElement>()
 
 function getOrCreateGroupDomHost(gridId: string, groupId: string): HTMLDivElement {
   const poolKey = `${gridId}::${groupId}`
@@ -111,6 +112,25 @@ function getOrCreateGroupDomHost(gridId: string, groupId: string): HTMLDivElemen
     host = document.createElement('div')
     host.className = 'pane-group-host'
     paneGroupDomHosts.set(poolKey, host)
+  }
+  return host
+}
+
+function getOrCreateHeaderDomHost(bodyId: string, panelKey: string): HTMLDivElement {
+  const poolKey = `${bodyId}::${panelKey}`
+  let host = paneHeaderDomHosts.get(poolKey)
+  if (!host) {
+    if (paneHeaderDomHosts.size >= 128) {
+      for (const [oldestKey, oldestEl] of paneHeaderDomHosts) {
+        if (!oldestKey.startsWith(`${bodyId}::`) && !oldestEl.isConnected) {
+          paneHeaderDomHosts.delete(oldestKey)
+          break
+        }
+      }
+    }
+    host = document.createElement('div')
+    host.className = 'titlebar-chat-host'
+    paneHeaderDomHosts.set(poolKey, host)
   }
   return host
 }
@@ -1171,7 +1191,58 @@ function PaneGroupBody({
     return resolved
   }, [visitedKeys, activeLocalKey, group.id, taskById, orderedBindingsForTask, groupSessionsByTask])
 
+  const bodyId = useId()
   const awaitingSyncCount = activeTask && awaitingSyncCountForTask ? awaitingSyncCountForTask(activeTask.id) : 0
+
+  const getHeaderHost = useCallback((panelKey: string): HTMLDivElement => {
+    return getOrCreateHeaderDomHost(bodyId, panelKey)
+  }, [bodyId])
+
+  const activeMountedPanel = useMemo(
+    () => mountedPanels.find((panel) =>
+      panel.localKey === activeLocalKey && (panel.kind !== 'group' || Boolean(onSendGroupMessage && onResumeGroupDelivery)),
+    ),
+    [mountedPanels, activeLocalKey, onSendGroupMessage, onResumeGroupDelivery],
+  )
+  const activeHeaderPanelKey = activeMountedPanel?.panelKey
+
+  useLayoutEffect(() => {
+    if (!unifiedHeaderTarget) return
+    if (isMultiGroup || !activeHeaderPanelKey) {
+      unifiedHeaderTarget.replaceChildren()
+      return
+    }
+    const activeHost = getHeaderHost(activeHeaderPanelKey)
+    if (unifiedHeaderTarget.firstChild !== activeHost || unifiedHeaderTarget.childNodes.length !== 1) {
+      unifiedHeaderTarget.replaceChildren(activeHost)
+    }
+    return () => {
+      if (activeHost.parentNode === unifiedHeaderTarget) {
+        activeHost.remove()
+      }
+    }
+  }, [unifiedHeaderTarget, isMultiGroup, activeHeaderPanelKey, getHeaderHost])
+
+  useEffect(() => {
+    const prefix = `${bodyId}::`
+    const liveKeys = new Set(mountedPanels.map((panel) => `${prefix}${panel.panelKey}`))
+    for (const [poolKey, host] of paneHeaderDomHosts) {
+      if (poolKey.startsWith(prefix) && !liveKeys.has(poolKey)) {
+        host.remove()
+        paneHeaderDomHosts.delete(poolKey)
+      }
+    }
+  }, [bodyId, mountedPanels])
+
+  useEffect(() => () => {
+    const prefix = `${bodyId}::`
+    for (const [poolKey, host] of paneHeaderDomHosts) {
+      if (poolKey.startsWith(prefix)) {
+        host.remove()
+        paneHeaderDomHosts.delete(poolKey)
+      }
+    }
+  }, [bodyId])
 
   const handleCloseGroup = useCallback(() => {
     onCloseGroup()
@@ -1181,6 +1252,7 @@ function PaneGroupBody({
     {mountedPanels.map((panel) => {
       const visible = panel.localKey === activeLocalKey
       const slot: 'single' | 'primary' | 'secondary' = !isMultiGroup ? 'single' : groupIndex === 0 ? 'primary' : 'secondary'
+      const panelHeaderTarget = !isMultiGroup && unifiedHeaderTarget ? getHeaderHost(panel.panelKey) : undefined
       const panelDraft = restoredDrafts?.[panel.panelKey]
       const localDraft = restoredDrafts?.[panel.localKey]
       const draftLookup = panelDraft && localDraft
@@ -1200,7 +1272,7 @@ function PaneGroupBody({
             hideClose={isPopupWindow && !isMultiGroup}
             initialDraft={initialDraft}
             restoredDraft={draftLookup}
-            headerTarget={!isMultiGroup && unifiedHeaderTarget ? unifiedHeaderTarget : undefined}
+            headerTarget={panelHeaderTarget}
             linkedSessions={linkedSessions}
             visible={visible}
             active={visible && groupFocused}
@@ -1253,7 +1325,7 @@ function PaneGroupBody({
           minimalHeader={isPopupWindow}
           initialDraft={initialDraft}
           restoredDraft={draftLookup}
-          headerTarget={!isMultiGroup && unifiedHeaderTarget ? unifiedHeaderTarget : undefined}
+          headerTarget={panelHeaderTarget}
           cachedTitle={cachedTitles[agentHostKey(panel.binding.agentHost)]}
           customTitle={customTitles?.[agentHostKey(panel.binding.agentHost)]}
           linkedSessions={linkedSessions}

@@ -161,7 +161,7 @@
 @container agent-chat (min-width: 640px) {
   .ahp-chat-header { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto; grid-template-areas: "title meta actions"; }
 }
-.titlebar .ahp-chat-header { display: flex; gap: 10px; height: 31px; min-width: 0; padding: 0; border: 0; }
+.titlebar .ahp-chat-header { flex: 1; display: flex; gap: 10px; height: 31px; min-width: 0; padding: 0; border: 0; }
 .titlebar .ahp-chat-title { flex: 1; }
 .titlebar .ahp-chat-meta { flex: 0 1 auto; max-width: 45%; }
 .titlebar .ahp-chat-actions { flex-shrink: 0; }

@@ -3,6 +3,7 @@ import userEvent from '@testing-library/user-event'
 import { useState } from 'react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { MessageKind } from '@microsoft/agent-host-protocol'
+import { agentHostKey } from '../src/shared/agentHost'
 import type { AgentHostBridge, AgentHostView } from '../src/shared/agentHost'
 import { formatGroupSingleTrackEnvelope } from '../src/shared/groupSessions'
 import type { GroupSessionBridge, GroupSessionId, GroupSessionRecord } from '../src/shared/groupSessions'
@@ -840,5 +841,84 @@ describe('Group Sessions UI: right-click creation, visual distinction, and singl
     const singlePanel = screen.getByRole('complementary', { name: 'Agent Host task chat' })
     expect(singlePanel.querySelector('.group-message-assistant')).toBeNull()
     expect(singlePanel.querySelector('.group-assistant-bubble')).toBeNull()
+  })
+
+  it('atomically swaps a single titlebar-chat-host when switching between open task tabs without stacking headers', async () => {
+    const user = userEvent.setup()
+    installMinimalAgentHostBridge()
+    const { owner, devBinding, testBinding } = createMockBindings()
+    const multiTaskBindings: SessionBindings = {
+      'T-0001': [devBinding],
+      'T-0002': [testBinding],
+    }
+    const observedHeaderCounts: number[] = []
+
+    function TaskSwitchHarness() {
+      const [tree, setTree] = useState(() =>
+        createInitialPaneTree(['T-0001', 'T-0002'], 'T-0001', {
+          'T-0001': sessionBindingKey(devBinding),
+          'T-0002': sessionBindingKey(testBinding),
+        }),
+      )
+      const [headerSlot, setHeaderSlot] = useState<HTMLDivElement | null>(null)
+      return (
+        <div>
+          <div
+            data-testid="task-switch-titlebar"
+            ref={(el) => {
+              setHeaderSlot(el)
+              if (el && !el.dataset.observing) {
+                el.dataset.observing = '1'
+                const observer = new MutationObserver(() => {
+                  observedHeaderCounts.push(el.querySelectorAll('.ahp-chat-header').length)
+                })
+                observer.observe(el, { childList: true, subtree: true })
+              }
+            }}
+          />
+          <PaneWorkspaceGrid
+            tree={tree}
+            onTreeChange={setTree}
+            tasks={fixtureTasks}
+            bindings={multiTaskBindings}
+            orderedBindingsForTask={(id) => multiTaskBindings[id] ?? []}
+            theme="light"
+            unifiedHeaderTarget={headerSlot}
+            cachedTitles={{
+              [agentHostKey(devBinding.agentHost)]: devBinding.title,
+              [agentHostKey({ ...testBinding.agentHost, owner })]: testBinding.title,
+            }}
+          />
+        </div>
+      )
+    }
+
+    render(<TaskSwitchHarness />)
+    const titlebar = screen.getByTestId('task-switch-titlebar')
+    expect(titlebar.querySelectorAll('.titlebar-chat-host')).toHaveLength(1)
+    expect(titlebar.querySelectorAll('.ahp-chat-header')).toHaveLength(1)
+    expect(within(titlebar).getByText('Dev Backend Session')).toBeInTheDocument()
+
+    const tabs = screen.getByRole('tablist', { name: 'Open tasks' })
+    const tab1 = within(tabs).getByRole('tab', { name: fixtureTasks[0].title })
+    const tab2 = within(tabs).getByRole('tab', { name: fixtureTasks[1].title })
+
+    // Switch Task 1 -> Task 2 -> Task 1 -> Task 2; at no mutation step may 2 headers coexist in titlebar!
+    await user.click(tab2)
+    expect(titlebar.querySelectorAll('.titlebar-chat-host')).toHaveLength(1)
+    expect(titlebar.querySelectorAll('.ahp-chat-header')).toHaveLength(1)
+    expect(within(titlebar).getByText('QA Test Session')).toBeInTheDocument()
+    expect(within(titlebar).queryByText('Dev Backend Session')).not.toBeInTheDocument()
+
+    await user.click(tab1)
+    expect(titlebar.querySelectorAll('.titlebar-chat-host')).toHaveLength(1)
+    expect(titlebar.querySelectorAll('.ahp-chat-header')).toHaveLength(1)
+    expect(within(titlebar).getByText('Dev Backend Session')).toBeInTheDocument()
+    expect(within(titlebar).queryByText('QA Test Session')).not.toBeInTheDocument()
+
+    await user.click(tab2)
+    expect(titlebar.querySelectorAll('.ahp-chat-header')).toHaveLength(1)
+    expect(within(titlebar).getByText('QA Test Session')).toBeInTheDocument()
+    expect(Math.max(0, ...observedHeaderCounts)).toBeLessThanOrEqual(1)
   })
 })
