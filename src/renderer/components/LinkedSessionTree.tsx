@@ -432,14 +432,12 @@ export function LinkedSessionTree({
     const isPoppedOut = Boolean(popoutKeys?.has(key))
     const canDragRow = !renaming && (canArrange || Boolean(onSplit))
     const leadingIcon = (
-      <span className="session-drag-grip session-leading-icon" data-draggable={canDragRow || undefined} aria-hidden="true">
+      <span className="session-drag-grip session-leading-icon" data-draggable={canDragRow || undefined} title={harnessLabel} aria-hidden="true">
         <Icon name={harnessIcon} />
       </span>
     )
     const metadataRow = (
       <span className="session-machine" title={`${harnessLabel} · ${binding.owner.machineName}`}>
-        <span className="session-harness">{harnessLabel}</span>
-        <span className="session-meta-sep" aria-hidden="true">·</span>
         <span className="session-machine-name" title={binding.owner.machineName}>{ownerText}</span>
       </span>
     )
@@ -531,14 +529,12 @@ export function LinkedSessionTree({
     const participantSummary = groupSession.participants.map((p) => `@${p.handle}`).join(', ')
     const countLabel = `${groupSession.participants.length} ${groupSession.participants.length === 1 ? 'session' : 'sessions'}`
     const leadingIcon = (
-      <span className="session-drag-grip session-leading-icon" data-draggable={canDragRow || undefined} aria-hidden="true">
+      <span className="session-drag-grip session-leading-icon" data-draggable={canDragRow || undefined} title="Group" aria-hidden="true">
         <Icon name="organization" />
       </span>
     )
     const metadataRow = (
       <span className="session-machine" title={`Group · ${participantSummary}`}>
-        <span className="session-harness">Group</span>
-        <span className="session-meta-sep" aria-hidden="true">·</span>
         <span className="session-machine-name" title={participantSummary}>
           {activeDeliveries > 0 ? `${activeDeliveries} responding` : countLabel}
         </span>

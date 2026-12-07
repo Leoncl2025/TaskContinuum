@@ -380,7 +380,7 @@ describe('Group Sessions UI: right-click creation, visual distinction, and singl
     expect(within(folderItem).getByText('3')).toBeInTheDocument()
     const roomItem = within(folderItem).getByRole('treeitem', { name: 'API Contract Room' })
     expect(roomItem.querySelector('.codicon-organization')).not.toBeNull()
-    expect(within(roomItem).getByText('Group')).toBeInTheDocument()
+    expect(within(roomItem).queryByText('Group')).not.toBeInTheDocument()
     expect(within(roomItem).getByText('2 sessions')).toBeInTheDocument()
 
     // 2. Unified titlebar slot contains ONLY the active Group Session header (with organization icon, no neon GROUP pill)
