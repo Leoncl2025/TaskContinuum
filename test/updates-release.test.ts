@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createHash, randomUUID } from 'node:crypto'
 import { mkdir, mkdtemp, writeFile, rm } from 'node:fs/promises'
 import { join } from 'node:path'
-import { fetchLatestRelease, isNewer, LATEST_RELEASE_API, parseRelease, stableVersion } from '../src/main/updates/release'
+import { fetchLatestRelease, isNewer, LATEST_RELEASE_API, LATEST_RELEASE_WEB_URL, parseRelease, RELEASES_ATOM_URL, stableVersion } from '../src/main/updates/release'
 import { createElectronInstaller, validateInstallerMetadata } from '../src/main/updates/updater'
 import { createDesktopUpdateService } from '../src/main/updates'
 
@@ -96,14 +96,73 @@ describe('stable GitHub releases', () => {
     input.assets.push(input.assets[0])
     expect(() => parseRelease(input)).toThrow()
   })
-  it('uses only fixed unauthenticated GitHub endpoint and rejects HTTP failures', async () => {
-    const fetcher = vi.fn().mockResolvedValue({ ok: true, text: async () => JSON.stringify(githubRelease()) })
+  it('uses fixed unauthenticated GitHub endpoint, falls back to GitHub web/CDN on HTTP 403/429 rate limits, and rejects untrusted redirects', async () => {
+    const fetcher = vi.fn().mockResolvedValue({ ok: true, status: 200, text: async () => JSON.stringify(githubRelease()) })
     vi.stubGlobal('fetch', fetcher)
     expect(await fetchLatestRelease()).toMatchObject({ version: '0.2.0' })
     expect(fetcher).toHaveBeenCalledWith(LATEST_RELEASE_API, expect.objectContaining({ redirect: 'error', headers: { Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28' } }))
-    fetcher.mockResolvedValueOnce({ ok: false, status: 403 })
+
+    // Non-rate-limit errors (e.g. 500) still fail directly
+    fetcher.mockResolvedValueOnce({ ok: false, status: 500 })
+    await expect(fetchLatestRelease()).rejects.toThrow('HTTP 500')
+
+    // Shared NAT IP HTTP 403 rate limit falls back to /releases/latest + CDN latest.yml + releases.atom
+    const validYml = `version: 0.2.6\nfiles:\n  - url: TaskContinuum-0.2.6-win-x64-setup.exe\n    sha512: ${sha512}\n    size: 153684957\npath: TaskContinuum-0.2.6-win-x64-setup.exe\nsha512: ${sha512}\n`
+    const atomXml = `<?xml version="1.0" encoding="UTF-8"?><feed><entry><link rel="alternate" type="text/html" href="https://github.com/Leoncl2025/TaskContinuum/releases/tag/v0.2.6"/><title>Task Continuum v0.2.6</title><content type="html">&lt;p&gt;Group Sessions &amp;amp; Codex&lt;/p&gt;</content></entry></feed>`
+    fetcher
+      .mockResolvedValueOnce({ ok: false, status: 403 })
+      .mockResolvedValueOnce({
+        ok: false,
+        status: 302,
+        headers: new Headers({ location: 'https://github.com/Leoncl2025/TaskContinuum/releases/tag/v0.2.6' }),
+      })
+      .mockResolvedValueOnce({
+        ok: false,
+        status: 302,
+        headers: new Headers({ location: 'https://release-assets.githubusercontent.com/github-production-release-asset/123/latest.yml' }),
+      })
+      .mockResolvedValueOnce({ ok: true, status: 200, text: async () => validYml })
+      .mockResolvedValueOnce({ ok: true, status: 200, text: async () => atomXml })
+
+    const fallbackRelease = await fetchLatestRelease()
+    expect(fallbackRelease).toEqual({
+      version: '0.2.6',
+      tag: 'v0.2.6',
+      url: 'https://github.com/Leoncl2025/TaskContinuum/releases/tag/v0.2.6',
+      installerName: 'TaskContinuum-0.2.6-win-x64-setup.exe',
+      name: 'Task Continuum v0.2.6',
+      notes: 'Group Sessions & Codex',
+      hasInstaller: true,
+    })
+    expect(fetcher).toHaveBeenCalledWith(LATEST_RELEASE_WEB_URL, expect.objectContaining({ redirect: 'manual' }))
+    expect(fetcher).toHaveBeenCalledWith(RELEASES_ATOM_URL, expect.objectContaining({ redirect: 'error' }))
+
+    // Rejects untrusted redirect host during fallback
+    fetcher
+      .mockResolvedValueOnce({ ok: false, status: 403 })
+      .mockResolvedValueOnce({
+        ok: false,
+        status: 302,
+        headers: new Headers({ location: 'https://evil.invalid/Leoncl2025/TaskContinuum/releases/tag/v0.2.6' }),
+      })
     await expect(fetchLatestRelease()).rejects.toThrow('HTTP 403')
-    fetcher.mockResolvedValueOnce({ ok: true, text: async () => 'not JSON' })
+
+    // Rejects untrusted CDN redirect host for latest.yml
+    fetcher
+      .mockResolvedValueOnce({ ok: false, status: 429 })
+      .mockResolvedValueOnce({
+        ok: false,
+        status: 302,
+        headers: new Headers({ location: 'https://github.com/Leoncl2025/TaskContinuum/releases/tag/v0.2.6' }),
+      })
+      .mockResolvedValueOnce({
+        ok: false,
+        status: 302,
+        headers: new Headers({ location: 'https://evil.invalid/latest.yml' }),
+      })
+    await expect(fetchLatestRelease()).rejects.toThrow('Untrusted release asset redirect host')
+
+    fetcher.mockResolvedValueOnce({ ok: true, status: 200, text: async () => 'not JSON' })
     await expect(fetchLatestRelease()).rejects.toThrow()
   })
 })
