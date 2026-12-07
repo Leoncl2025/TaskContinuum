@@ -396,9 +396,9 @@ describe('AgentHostSessionsSidebar', () => {
     const labels = () => within(tree).getAllByRole('treeitem').map((item) => item.getAttribute('aria-label'))
     await screen.findByRole('treeitem', { name: 'Alpha session' })
     expect(screen.getByText('3 sessions')).toBeInTheDocument()
-    // Defaults to Latest ("Last response" / updated-desc) out of the box.
-    expect(sortTrigger).toHaveTextContent('Last response')
-    expect(labels()).toEqual(['Alpha session', 'Beta session', 'Zeta session'])
+    // Defaults to Manual out of the box, preserving binding link order.
+    expect(sortTrigger).toHaveTextContent('Manual')
+    expect(labels()).toEqual(['Zeta session', 'Alpha session', 'Beta session'])
 
     async function chooseSort(optionName: RegExp | string) {
       await user.click(sortTrigger)
@@ -406,13 +406,13 @@ describe('AgentHostSessionsSidebar', () => {
       await user.click(within(listbox).getByRole('option', { name: optionName }))
     }
 
-    await chooseSort(/^Manual/)
-    expect(sortTrigger).toHaveTextContent('Manual')
-    expect(labels()).toEqual(['Zeta session', 'Alpha session', 'Beta session'])
-
     await chooseSort('Last response')
     expect(sortTrigger).toHaveTextContent('Last response')
     expect(labels()).toEqual(['Alpha session', 'Beta session', 'Zeta session'])
+
+    await chooseSort(/^Manual/)
+    expect(sortTrigger).toHaveTextContent('Manual')
+    expect(labels()).toEqual(['Zeta session', 'Alpha session', 'Beta session'])
 
     await chooseSort('Created (newest)')
     expect(labels()).toEqual(['Beta session', 'Alpha session', 'Zeta session'])

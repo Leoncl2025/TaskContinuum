@@ -15,7 +15,7 @@ export type SessionBindings = Record<string, SessionBinding[]>
 
 export const sessionSortModes = ['manual', 'updated-desc', 'created-desc', 'created-asc', 'title-asc', 'title-desc', 'machine-asc'] as const
 export type SessionSortMode = typeof sessionSortModes[number]
-export const DEFAULT_SESSION_SORT_MODE: SessionSortMode = 'updated-desc'
+export const DEFAULT_SESSION_SORT_MODE: SessionSortMode = 'manual'
 
 export interface SessionSortOptions {
   mode: SessionSortMode

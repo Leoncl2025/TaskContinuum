@@ -333,10 +333,7 @@ export function useWorkbenchSelection(workspaceId: string | undefined) {
       const currentTaskSort = selection?.sessionSorts?.[taskId] ?? (selection?.sessionSort ?? (hasSavedManualLayout ? 'manual' : DEFAULT_SESSION_SORT_MODE))
       if (selection && currentDefault === mode && currentTaskSort === mode) return selection
       const resolvedTaskId = activeTaskId !== undefined ? activeTaskId : selection ? selection.taskId : taskId
-      const baseSorts = rememberTaskSort(selection, taskId, null, mode)
-      const nextSorts = hasSavedManualLayout && mode === DEFAULT_SESSION_SORT_MODE
-        ? { ...baseSorts, [taskId]: mode }
-        : baseSorts
+      const nextSorts = rememberTaskSort(selection, taskId, null, mode)
       return {
         version: 2,
         taskId: resolvedTaskId,

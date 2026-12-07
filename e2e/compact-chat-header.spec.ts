@@ -33,37 +33,37 @@ for (const theme of ['light', 'dark'] as const) {
     const sortPicker = sidebar.getByRole('button', { name: 'Sort sessions', exact: true })
     const titles = () => tree.getByRole('treeitem').evaluateAll((items) => items.map((item) => item.getAttribute('aria-label')))
 
-    // Defaults to Latest ("Last response" / updated-desc) out of the box.
-    await expect(sortPicker).toHaveText('Last response')
+    // Defaults to Manual out of the box.
+    await expect(sortPicker).toHaveText('Manual')
     await expect.poll(titles).toEqual([
-      'Investigate session creation',
-      'Verify the next release',
-      'A deliberately long conversation title that should remain on one compact line',
       'A focused release plan',
+      'Investigate session creation',
+      'A deliberately long conversation title that should remain on one compact line',
+      'Verify the next release',
     ])
 
-    // Drag 'Verify the next release' up to the top -> pins task to Manual.
+    // Drag 'Verify the next release' up to the top -> keeps task on Manual.
     const bottomButton = tree.getByRole('treeitem', { name: 'Verify the next release', exact: true }).getByRole('button', { name: 'Open Verify the next release', exact: true })
     const activeItem = tree.getByRole('treeitem', { name: 'A focused release plan', exact: true })
-    const firstSmartItem = tree.getByRole('treeitem', { name: 'Investigate session creation', exact: true })
-    await bottomButton.dragTo(firstSmartItem.locator('.session-tree-row'), { targetPosition: { x: 90, y: 4 } })
+    await bottomButton.dragTo(activeItem.locator('.session-tree-row'), { targetPosition: { x: 90, y: 4 } })
     await expect(sortPicker).toHaveText('Manual')
     await expect.poll(titles).toEqual([
       'Verify the next release',
+      'A focused release plan',
       'Investigate session creation',
       'A deliberately long conversation title that should remain on one compact line',
-      'A focused release plan',
     ])
     // Dragging did not switch the active conversation away from 'A focused release plan'.
     await expect(activeItem).toHaveAttribute('aria-selected', 'true')
 
     // Drag 'Investigate session creation' down to the bottom via its drag grip.
+    const longItem = tree.getByRole('treeitem', { name: 'A deliberately long conversation title that should remain on one compact line', exact: true })
     const middleGrip = tree.getByRole('treeitem', { name: 'Investigate session creation', exact: true }).locator('.session-drag-grip')
-    await middleGrip.dragTo(activeItem.locator('.session-tree-row'), { targetPosition: { x: 90, y: 46 } })
+    await middleGrip.dragTo(longItem.locator('.session-tree-row'), { targetPosition: { x: 90, y: 46 } })
     await expect.poll(titles).toEqual([
       'Verify the next release',
-      'A deliberately long conversation title that should remain on one compact line',
       'A focused release plan',
+      'A deliberately long conversation title that should remain on one compact line',
       'Investigate session creation',
     ])
 

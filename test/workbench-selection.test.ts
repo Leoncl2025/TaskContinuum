@@ -315,6 +315,8 @@ describe('device-local workbench selection', () => {
     expect(sortSessionBindings(items, { mode: 'created-asc' }).map((i) => i.title)).toEqual(['Session 10', 'Session 2', 'Alpha review'])
 
     const hook = renderHook(() => useWorkbenchSelection('workspace'))
+    expect(hook.result.current.sessionSort).toBe('manual')
+    expect(hook.result.current.taskSortMode('T-0002')).toBe('manual')
     act(() => hook.result.current.setSessionSort('T-0002', 'updated-desc', 'T-0002', ['T-0002', 'T-0003']))
     expect(hook.result.current.taskSortMode('T-0002')).toBe('updated-desc')
     expect(hook.result.current.taskSortMode('T-0003')).toBe('updated-desc')
