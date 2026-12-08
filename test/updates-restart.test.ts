@@ -134,4 +134,58 @@ describe('update restart coordination', () => {
     expect(() => operations.run(() => {})).toThrow('services have stopped')
     await expect(guard.install(installer)).rejects.toThrow('services have stopped')
   })
+
+  it('does not block restart on slow in-flight read-only polls while rejecting new reads during preparation', async () => {
+    const { dependencies, operations, guard, installer } = fixture()
+    dependencies.requestRenderer.mockImplementation((id) => {
+      // Once update preparation has started, new read polls are rejected cleanly.
+      expect(() => operations.runRead(() => 'poll')).toThrow('preparing')
+      guard.respond(id, [])
+    })
+    let finishSlowRead!: () => void
+    const slowRead = operations.runReadAsync(() => new Promise<string>((resolve) => {
+      finishSlowRead = () => resolve('done')
+    }))
+    try {
+      await guard.install(installer)
+      expect(installer).toHaveBeenCalledOnce()
+      await expect(operations.runReadAsync(async () => 'poll')).rejects.toThrow('preparing')
+    } finally {
+      finishSlowRead()
+      await slowRead
+    }
+  })
+
+  it('drains short in-flight write operations within drainTimeoutMs so restart succeeds on the first click', async () => {
+    const operations = new DesktopOperations()
+    const requestRenderer = vi.fn<(id: string) => void>()
+    const installer = vi.fn()
+    const guard = new UpdateRestartGuard({
+      operations,
+      requestRenderer,
+      resumeRenderer: vi.fn(),
+      rendererAvailable: () => true,
+      hasActiveWork: () => false,
+      cleanup: async () => {},
+      timeoutMs: 200,
+      drainTimeoutMs: 150,
+    })
+    requestRenderer.mockImplementation((id) => guard.respond(id, []))
+
+    let finishShortWrite!: () => void
+    const shortWrite = operations.runAsync(() => new Promise<void>((resolve) => {
+      finishShortWrite = resolve
+    }))
+
+    const installing = guard.install(installer)
+    // While draining, new read and write operations are blocked from piling on.
+    expect(() => operations.run(() => {})).toThrow('preparing')
+    expect(() => operations.runRead(() => {})).toThrow('preparing')
+    expect(requestRenderer).not.toHaveBeenCalled()
+
+    setTimeout(() => finishShortWrite(), 15)
+    await Promise.all([shortWrite, installing])
+    expect(requestRenderer).toHaveBeenCalledOnce()
+    expect(installer).toHaveBeenCalledOnce()
+  })
 })

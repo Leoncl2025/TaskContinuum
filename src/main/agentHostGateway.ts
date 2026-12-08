@@ -80,10 +80,11 @@ export function attachAgentHostGateway(server: Server, options: AgentHostGateway
   let bufferedResponseBytes = 0
   let terminalLeases = 0
   let pendingUpgrades = 0
-  let activeRequests = 0
+  let activeExecutions = 0
   let relayedCalls = 0
   const upgrades = new Set<AbortController>()
   const runOperation = <T>(action: () => Promise<T>): Promise<T> => options.operations ? options.operations.runAsync(action) : action()
+  const runReadOperation = <T>(action: () => Promise<T>): Promise<T> => options.operations ? options.operations.runReadAsync(action) : action()
   server.on('upgrade', (request, socket, head) => {
     const suppliedTrace = z.uuid().safeParse(request.headers[AGENT_HOST_TRACE_HEADER])
     const traceId = suppliedTrace.success ? suppliedTrace.data : randomUUID()
@@ -98,7 +99,7 @@ export function attachAgentHostGateway(server: Server, options: AgentHostGateway
       stepStarted = performance.now()
     }
     logAgentHostDiagnostic('gateway.upgrade', { traceId, status: 'begin', step })
-    void runOperation(async () => {
+    void runReadOperation(async () => {
       if (request.headers.origin || request.headers.host !== `127.0.0.1:${options.port()}` || (request.url?.length ?? 0) > 4096 || sockets.clients.size + pendingUpgrades >= 128) throw new Error('Denied.')
       pendingUpgrades++
       const abort = new AbortController()
@@ -441,13 +442,15 @@ export function attachAgentHostGateway(server: Server, options: AgentHostGateway
         if (resource && unsubscribeBarrier && unsubscribeBarriers.get(resource) === unsubscribeBarrier) unsubscribeBarriers.delete(resource)
       }
       pendingRequests++
-      activeRequests++
+      const isExecution = lane === 'execution'
+      if (isExecution) activeExecutions++
       logAgentHostDiagnostic('gateway.request', { target, traceId, status: 'begin', step: 'queue', method, channel, pending: pendingRequests })
+      const executeLane = isExecution ? runOperation : runReadOperation
       const queued = scheduler.enqueue({
         owner: socket, lane, activeTerminal, bytes: Buffer.byteLength(raw),
         drop: (expired) => {
           pendingRequests--
-          activeRequests--
+          if (isExecution) activeExecutions--
           finishUnsubscribe()
           if (initializer) rejectInitialization?.(new Error('Agent Host initialization was interrupted.'))
           if (expired) {
@@ -459,7 +462,7 @@ export function attachAgentHostGateway(server: Server, options: AgentHostGateway
           logAgentHostDiagnostic('gateway.socket', { target, traceId, status: 'error', step: 'response', error })
           fail('transport-closed')
         },
-        run: async (queueMs) => runOperation(async () => {
+        run: async (queueMs) => executeLane(async () => {
           let step: NonNullable<AgentHostDiagnosticDetails['step']> = 'authorization'
           let authMs = 0
           let authorized = false
@@ -974,15 +977,15 @@ export function attachAgentHostGateway(server: Server, options: AgentHostGateway
         }).finally(() => {
           finishUnsubscribe()
           pendingRequests--
-          activeRequests--
+          if (isExecution) activeExecutions--
         }),
       })
-      if (!queued) { pendingRequests--; activeRequests--; finishUnsubscribe(); if (initializer) rejectInitialization?.(new Error('Agent Host gateway is busy.')); fail('queue-limit') }
+      if (!queued) { pendingRequests--; if (isExecution) activeExecutions--; finishUnsubscribe(); if (initializer) rejectInitialization?.(new Error('Agent Host gateway is busy.')); fail('queue-limit') }
     })
   }
 
   return {
-    hasActiveWork: () => pendingUpgrades > 0 || activeRequests > 0 || relayedCalls > 0,
+    hasActiveWork: () => activeExecutions > 0 || relayedCalls > 0,
     revalidate: () => { for (const check of checks) check() },
     close: () => {
       snapshotStore.close()

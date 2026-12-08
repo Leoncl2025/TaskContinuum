@@ -5,7 +5,7 @@ import type { WorkspaceGitSyncStatus } from '../../shared/gitSync'
 import { remoteConfigLimits } from '../../shared/remoteConfig'
 import type { RemoteSettingChanges } from './settingsFile'
 import { machineAliasChangeSchema } from './machineAlias'
-import { handleDesktopOperation } from '../desktopOperations'
+import { handleDesktopOperation, handleDesktopReadOperation } from '../desktopOperations'
 
 export interface GitSyncActions {
   status(root: string): Promise<WorkspaceGitSyncStatus>
@@ -23,10 +23,13 @@ export function registerGitSyncBridge(requireWindow: (event: IpcMainInvokeEvent)
   function handle(name: string, action: (window: BrowserWindow, value: unknown) => Promise<unknown>) {
     handleDesktopOperation(ipcMain, `remote-vscode:git-${name}`, async (event, value: unknown) => action(requireWindow(event), value))
   }
+  function handleRead(name: string, action: (window: BrowserWindow, value: unknown) => Promise<unknown>) {
+    handleDesktopReadOperation(ipcMain, `remote-vscode:git-${name}`, async (event, value: unknown) => action(requireWindow(event), value))
+  }
   async function unchanged(root: string) {
     if (await currentRoot() !== root) throw new Error('The active workspace changed. Repeat this action in the intended workspace.')
   }
-  handle('status', async () => {
+  handleRead('status', async () => {
     const root = await currentRoot()
     return service.activeStatus ? service.activeStatus(root) : service.status(root)
   })

@@ -23,7 +23,7 @@ import { GroupSessionService } from './groupSessionService'
 import { SessionCollaborationService } from './sessionCollaborationService'
 import { TaskContinuumAgentHostTools } from './taskContinuumAgentHostTools'
 import { startSessionCollaborationMcpBridge } from './sessionCollaborationMcpBridge'
-import { desktopOperations, handleDesktopOperation } from './desktopOperations'
+import { desktopOperations, handleDesktopOperation, handleDesktopReadOperation } from './desktopOperations'
 
 export function registerRemoteVSCodeBridge(requireWindow: (event: IpcMainInvokeEvent) => BrowserWindow, currentRoot: () => Promise<string>,
   onStatusChanged: () => void = () => {}, onBindingsChanged: () => void = () => {}, onGroupSessionsChanged: () => void = () => {}) {
@@ -144,10 +144,13 @@ export function registerRemoteVSCodeBridge(requireWindow: (event: IpcMainInvokeE
   function handle(channel: string, action: (window: BrowserWindow, ...values: unknown[]) => unknown): void {
     handleDesktopOperation(ipcMain, `remote-vscode:${channel}`, (event, ...values: unknown[]) => action(requireWindow(event), ...values))
   }
+  function handleRead(channel: string, action: (window: BrowserWindow, ...values: unknown[]) => unknown): void {
+    handleDesktopReadOperation(ipcMain, `remote-vscode:${channel}`, (event, ...values: unknown[]) => action(requireWindow(event), ...values))
+  }
   async function unchanged(root: string): Promise<void> {
     if (await currentRoot() !== root) throw new Error('The task workspace changed. Reopen the remote connection action; no replacement workspace was used.')
   }
-  handle('devices', async () => devices.list(await currentRoot()))
+  handleRead('devices', async () => devices.list(await currentRoot()))
   handle('device-connect', async (_window, value) => devices.connect(await currentRoot(), id(value)))
   handle('device-disconnect', async (_window, value) => devices.disconnect(await currentRoot(), id(value)))
   handle('device-forget', async (window, value) => {
@@ -155,7 +158,7 @@ export function registerRemoteVSCodeBridge(requireWindow: (event: IpcMainInvokeE
     const consent = await dialog.showMessageBox(window, { type: 'question', message: 'Forget this device connection?', detail: 'Repository links, original sessions, historical data and device SSH keys are not deleted.', buttons: ['Cancel', 'Forget'], defaultId: 0, cancelId: 0 })
     if (consent.response === 1) { await unchanged(root); await devices.forget(root, id(value)) }
   })
-  handle('tunnel-status', async (_window, refresh) => { await currentRoot(); return tunnels.status(z.boolean().optional().parse(refresh) ?? false) })
+  handleRead('tunnel-status', async (_window, refresh) => { await currentRoot(); return tunnels.status(z.boolean().optional().parse(refresh) ?? false) })
   handle('tunnel-login', async () => { await currentRoot(); await tunnels.login() })
   handle('tunnel-cancel', async () => { await currentRoot(); await tunnels.cancel() })
   handle('tunnel-reset', async (window) => {

@@ -9,6 +9,7 @@ interface RestartDependencies {
   hasActiveWork(): boolean
   cleanup(): Promise<void>
   timeoutMs?: number
+  drainTimeoutMs?: number
 }
 
 export class UpdateRestartGuard {
@@ -36,9 +37,13 @@ export class UpdateRestartGuard {
 
   async install(installer: () => void | Promise<void>): Promise<void> {
     const { operations } = this.dependencies
-    operations.lock()
-    this.active = true
+    const drainTimeoutMs = this.dependencies.drainTimeoutMs
+      ?? (this.dependencies.timeoutMs !== undefined ? Math.min(5, Math.max(0, Math.floor(this.dependencies.timeoutMs / 2))) : 2_500)
     this.aborted = false
+    if (!operations.tryLock()) {
+      await operations.acquireInstallLock(drainTimeoutMs)
+    }
+    this.active = true
     let timer: ReturnType<typeof setTimeout> | undefined
     let cleanupStarted = false
     try {

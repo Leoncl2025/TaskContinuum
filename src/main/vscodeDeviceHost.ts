@@ -488,7 +488,17 @@ export class VSCodeDeviceHost {
           response.setHeader('Content-Type', 'application/json')
           response.end(JSON.stringify(result))
         }
-        void (this.operations ? this.operations.runAsync(operation) : operation()).catch((error: unknown) => {
+        const isReadOnlyDeviceRoute = [
+          '/device/identity',
+          '/device/agent-host/sessions',
+          '/device/agent-host/workers',
+          '/device/agent-host/creation-status',
+          '/device/group-sessions/messages',
+        ].includes(request.url ?? '')
+        const executeRoute = () => this.operations
+          ? (isReadOnlyDeviceRoute ? this.operations.runReadAsync(operation) : this.operations.runAsync(operation))
+          : operation()
+        void executeRoute().catch((error: unknown) => {
           if (request.url?.startsWith('/device/files/') && !response.headersSent) {
             const failure = transferFailure(error instanceof DesktopOperationUnavailableError ? new FileTransferError('BUSY', error.message) : error)
             const status = failure.code === 'ACCESS_DENIED' ? 403 : failure.code === 'UNSUPPORTED' ? 404 : failure.code === 'BUSY' ? 429 : 400

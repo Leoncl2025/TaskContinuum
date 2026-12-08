@@ -12,7 +12,7 @@ import { registerAgentHostBridge } from './agentHostBridge'
 import { registerChatLinkBridge } from './chatLinkBridge'
 import { startAgentHostDiagnostics, stopAgentHostDiagnostics } from './agentHostDiagnostics'
 import { UpdateRestartGuard } from './updateRestartGuard'
-import { desktopOperations, handleDesktopOperation } from './desktopOperations'
+import { desktopOperations, handleDesktopOperation, handleDesktopReadOperation } from './desktopOperations'
 import { createDesktopUpdateService } from './updates'
 import { registerUpdateBridge } from './updateBridge'
 import { MultiWindowInstallCoordinator, SessionWindowManager } from './sessionWindows'
@@ -145,7 +145,7 @@ function registerDesktopBridge(): void {
     sessionWindows?.savePaneTree(window, tree)
     return Promise.resolve()
   })
-  handleDesktopOperation(ipcMain, 'desktop:session-window-report-state', (event, state: unknown) => {
+  handleDesktopReadOperation(ipcMain, 'desktop:session-window-report-state', (event, state: unknown) => {
     const window = requireTrustedWindow(event)
     sessionWindows?.reportState(window, state)
     return Promise.resolve()

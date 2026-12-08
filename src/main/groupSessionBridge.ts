@@ -9,7 +9,7 @@ import {
   updateGroupParticipantsRequestSchema,
 } from '../shared/groupSessions'
 import { collaborationTaskIdSchema } from '../shared/sessionCollaboration'
-import { handleDesktopOperation } from './desktopOperations'
+import { handleDesktopOperation, handleDesktopReadOperation } from './desktopOperations'
 import type { GroupSessionService } from './groupSessionService'
 
 export function registerGroupSessionBridge(
@@ -22,18 +22,23 @@ export function registerGroupSessionBridge(
       action(requireWindow(event), ...values),
     )
   }
+  function handleRead(channel: string, action: (window: BrowserWindow, ...values: unknown[]) => unknown): void {
+    handleDesktopReadOperation(ipcMain, `group-sessions:${channel}`, (event, ...values: unknown[]) =>
+      action(requireWindow(event), ...values),
+    )
+  }
 
-  handle('list', async (_window, rawTaskId) => {
+  handleRead('list', async (_window, rawTaskId) => {
     const taskId = rawTaskId === undefined ? undefined : collaborationTaskIdSchema.parse(rawTaskId)
     return service.list(await currentRoot(), taskId)
   })
 
-  handle('get', async (_window, rawGroupId) => {
+  handleRead('get', async (_window, rawGroupId) => {
     const groupId = groupSessionIdSchema.parse(rawGroupId)
     return service.get(await currentRoot(), groupId)
   })
 
-  handle('sync-history', async (_window, rawGroupId) => {
+  handleRead('sync-history', async (_window, rawGroupId) => {
     const groupId = groupSessionIdSchema.parse(rawGroupId)
     return service.syncHistory(await currentRoot(), groupId)
   })
