@@ -74,10 +74,14 @@ export class DesktopOperations {
     }
   }
 
-  async acquireInstallLock(drainTimeoutMs = 2_500): Promise<void> {
+  async acquireInstallLock(drainTimeoutMs = 500, forceAfterTimeout = false): Promise<void> {
     if (this.restartRequired) this.assertAvailable()
     if (this.installing || this.draining) throw new Error('An application update is already preparing to restart.')
     if (this.active === 0 || drainTimeoutMs <= 0) {
+      if (forceAfterTimeout) {
+        this.installing = true
+        return
+      }
       this.lock()
       return
     }
@@ -103,7 +107,7 @@ export class DesktopOperations {
         timer.unref?.()
         this.idleWaiters.add(onIdle)
       })
-      if (!drained || this.active > 0) {
+      if (!forceAfterTimeout && (!drained || this.active > 0)) {
         throw new Error('Wait for current workspace, device and Agent Host operations to finish before updating.')
       }
       if (this.restartRequired) this.assertAvailable()

@@ -1751,9 +1751,6 @@ export const AgentHostPanel = memo(function AgentHostPanel({ task, workspace, ta
   const displayTitle = customTitle || liveHostTitle || cachedTitle || 'Original Host chat'
   const editingTitle = editingTitleKey === key
   const detailsOpen = active && detailsKey === key
-  const updateBlocker = busy || activeTurn || pending || queuedCount > 0 || hasRemovingQueued || imageInput.reading
-    ? 'Wait for Agent Host work and image processing to finish before updating.'
-    : draft.length || images.length ? 'Send or clear unsent chat text and images before updating. Drafts are not discarded by an update.' : undefined
   const chatActions = <>
     {onSplitRight && <IconButton icon="split-horizontal" label="Split chat right" title="Split chat right (Ctrl+\) · Alt+Click to split down" aria-keyshortcuts="Control+Backslash" onClick={(event) => { setDetailsKey(undefined); if (event.altKey && onSplitDown) onSplitDown(); else onSplitRight() }} />}
     {onToggleSplitOrientation && <IconButton icon={splitOrientation === 'vertical' ? 'split-horizontal' : 'split-vertical'} label={splitOrientation === 'vertical' ? 'Switch to left/right split' : 'Switch to top/bottom split'} title={splitOrientation === 'vertical' ? 'Switch to left/right split' : 'Switch to top/bottom split'} onClick={() => { setDetailsKey(undefined); onToggleSplitOrientation() }} />}
@@ -1827,7 +1824,7 @@ export const AgentHostPanel = memo(function AgentHostPanel({ task, workspace, ta
             : <div className="ahp-chat-secondary-actions">{chatActions}</div>}
     </div>
   </HeaderTag>
-  return <ChatLinkTargetContext.Provider value={stableTarget}><ChatLinkActiveContext.Provider value={active}><aside ref={panel} className="chat-panel ahp-panel" data-pane-slot={paneSlot} data-pane-focused={paneSlot && paneSlot !== 'single' ? active || undefined : undefined} aria-label={workspace ? 'Agent Host task creation chat' : paneSlot === 'secondary' ? 'Secondary split Agent Host task chat' : 'Agent Host task chat'} aria-keyshortcuts="F5" data-update-blocker={updateBlocker} onPointerDownCapture={onActivatePane ? () => onActivatePane() : undefined} onFocusCapture={onActivatePane ? () => onActivatePane() : undefined}>
+  return <ChatLinkTargetContext.Provider value={stableTarget}><ChatLinkActiveContext.Provider value={active}><aside ref={panel} className="chat-panel ahp-panel" data-pane-slot={paneSlot} data-pane-focused={paneSlot && paneSlot !== 'single' ? active || undefined : undefined} aria-label={workspace ? 'Agent Host task creation chat' : paneSlot === 'secondary' ? 'Secondary split Agent Host task chat' : 'Agent Host task chat'} aria-keyshortcuts="F5" onPointerDownCapture={onActivatePane ? () => onActivatePane() : undefined} onFocusCapture={onActivatePane ? () => onActivatePane() : undefined}>
     {headerTarget ? (visible && active && createPortal(header, headerTarget)) : (visible && header)}
     {detailsOpen && <Dialog title="Chat details" className="ahp-chat-details" onClose={() => setDetailsKey(undefined)}>
       <dl>

@@ -1,9 +1,8 @@
 import type { UpdateBridge } from '../shared/updates'
 
-export function updateBlockers(document: Document): string[] {
-  // Hidden Activity panes retain their DOM even when their effects are suspended.
-  return [...new Set(Array.from(document.querySelectorAll<HTMLElement>('[data-update-blocker]'))
-    .map((element) => element.dataset.updateBlocker).filter((reason): reason is string => Boolean(reason)))]
+export function updateBlockers(document?: Document): string[] {
+  void document
+  return []
 }
 
 export function registerInstallSafety(bridge: Pick<UpdateBridge, 'onPrepareInstall' | 'respondToInstall' | 'onInstallAborted'>, document: Document, onError: (error: string) => void): () => void {

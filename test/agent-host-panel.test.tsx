@@ -131,15 +131,15 @@ describe('chat following on explicit send', () => {
   })
 })
 
-it('protects unsent input retained in a hidden Activity pane without sending or clearing it', async () => {
+it('retains unsent input in a hidden Activity pane without blocking updates or sending/clearing it', async () => {
   const setup = fixture()
   const panel = <AgentHostPanel task={demoTasks[1]} target={setup.target} onDetach={vi.fn()} onClose={vi.fn()} />
   const rendered = render(<Activity mode="visible">{panel}</Activity>)
   await screen.findByRole('status', { name: 'Connected' })
   fireEvent.change(screen.getByRole('textbox', { name: 'Message Agent Host' }), { target: { value: 'Keep this unsent draft' } })
-  expect(updateBlockers(document).join(' ')).toContain('Send or clear unsent chat text and images')
+  expect(updateBlockers(document)).toEqual([])
   rendered.rerender(<Activity mode="hidden">{panel}</Activity>)
-  expect(updateBlockers(document).join(' ')).toContain('Send or clear unsent chat text and images')
+  expect(updateBlockers(document)).toEqual([])
   expect(setup.bridge.send).not.toHaveBeenCalled()
   rendered.rerender(<Activity mode="visible">{panel}</Activity>)
   expect(screen.getByRole('textbox', { name: 'Message Agent Host' })).toHaveValue('Keep this unsent draft')
@@ -582,12 +582,11 @@ describe('Compact chat activity', () => {
     expect(within(pendingRegion).getByText('Export summary table')).toBeInTheDocument()
     expect(input).toHaveValue('Keep this unsent draft')
 
-    // Even if the active turn is cancelled/stopped while a queued message remains, update blocker stays active until cleared.
     act(() => {
       setup.view.chat!.activeTurn = undefined
       setup.emit()
     })
-    expect(updateBlockers(document)).toContain('Wait for Agent Host work and image processing to finish before updating.')
+    expect(updateBlockers(document)).toEqual([])
 
     const secondQueuedId = vi.mocked(setup.bridge.queue!).mock.calls[1][1]
     await user.click(within(pendingRegion).getByRole('button', { name: 'Cancel queued message: Export summary table' }))

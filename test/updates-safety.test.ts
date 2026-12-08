@@ -20,15 +20,15 @@ function fixture() {
 }
 
 describe('renderer update safety', () => {
-  it('includes hidden panes and deduplicates blockers without reading private content', () => {
+  it('returns no update blockers so explicit user restarts are never blocked', () => {
     const pane = document.createElement('aside')
     pane.hidden = true
     pane.dataset.updateBlocker = 'Unsent text or images'
     document.body.append(pane, pane.cloneNode())
-    expect(updateBlockers(document)).toEqual(['Unsent text or images'])
+    expect(updateBlockers(document)).toEqual([])
   })
 
-  it('freezes input until main confirms an abort, preserving draft content', () => {
+  it('freezes input until main confirms an abort, preserving draft content without reporting blockers', () => {
     const { bridge, prepare, abort, dispose } = fixture()
     const draft = document.createElement('textarea')
     draft.value = 'Keep my private draft'
@@ -42,7 +42,7 @@ describe('renderer update safety', () => {
     prepare('request')
     expect(document.body.inert).toBe(true)
     expect(dialog.inert).toBe(true)
-    expect(bridge.respondToInstall).toHaveBeenCalledWith('request', ['Send or clear unsent draft'])
+    expect(bridge.respondToInstall).toHaveBeenCalledWith('request', [])
     const key = new KeyboardEvent('keydown', { key: 'n', ctrlKey: true, bubbles: true, cancelable: true })
     document.dispatchEvent(key)
     expect(key.defaultPrevented).toBe(true)
