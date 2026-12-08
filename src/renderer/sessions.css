@@ -226,15 +226,16 @@
 .ahp-chat-placeholder { max-width: 800px; margin: 0 auto; padding: 24px 18px; font-size: 12px; line-height: 1.6; }
 .ahp-history-pagination { max-width: 800px; margin-inline: auto; padding: 10px 18px; font-size: 11px; }
 .ahp-history-pagination > p { margin: 6px 0; }
-.ahp-panel .composer-toolbar { justify-content: flex-start; flex-wrap: wrap; gap: 4px; padding: 4px 12px 8px; }
+.ahp-panel .composer-toolbar { justify-content: flex-start; flex-wrap: nowrap; min-width: 0; gap: 4px; padding: 4px 12px 8px; }
+.ahp-panel .composer-toolbar.group-composer-toolbar { flex-wrap: wrap; }
 .ahp-panel .composer-toolbar > :last-child { margin-left: auto; }
-.ahp-model-controls { display: flex; min-width: 0; max-width: min(220px, 48%); }
-.ahp-model-controls label { display: flex; align-items: center; gap: 4px; min-width: 0; font-size: 11px; color: var(--muted); }
-.ahp-model-controls select { field-sizing: content; min-width: 0; max-width: 100%; height: 26px; padding: 3px 2px; background: transparent; border: 0; border-radius: var(--radius-sm); text-overflow: ellipsis; font-size: 11px; cursor: pointer; }
+.ahp-model-controls { display: flex; flex: 0 1 auto; min-width: 0; max-width: min(220px, 48%); overflow: hidden; }
+.ahp-model-controls label { display: flex; align-items: center; gap: 4px; min-width: 0; max-width: 100%; overflow: hidden; font-size: 11px; color: var(--muted); }
+.ahp-model-controls select { field-sizing: content; min-width: 0; max-width: 100%; height: 26px; padding: 3px 2px; background: transparent; border: 0; border-radius: var(--radius-sm); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11px; cursor: pointer; }
 .ahp-model-controls select:hover, .ahp-options-trigger:hover { background: var(--hover); }
 .ahp-model-controls option { background: var(--input); color: var(--text); }
-.ahp-model-options { min-width: 0; max-width: min(190px, 44%); }
-.ahp-options-trigger { display: flex; align-items: center; gap: 4px; max-width: 100%; height: 26px; padding: 3px 6px; border-radius: var(--radius-sm); color: var(--muted); font-size: 11px; }
+.ahp-model-options { flex: 0 1 auto; min-width: 0; max-width: min(190px, 44%); overflow: hidden; }
+.ahp-options-trigger { display: flex; align-items: center; gap: 4px; min-width: 0; max-width: 100%; height: 26px; padding: 3px 6px; border-radius: var(--radius-sm); color: var(--muted); font-size: 11px; }
 .ahp-options-trigger > .codicon:first-child { font-size: 12.5px; flex-shrink: 0; }
 .ahp-options-trigger > .codicon:last-child { font-size: 11px; flex-shrink: 0; }
 .ahp-options-trigger > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -681,13 +682,16 @@ a.chat-image-reference { color: var(--link); }
 /* Group Envelope inside 1-on-1 AgentHostPanel */
 .ahp-panel .message-user.message-group-envelope { border: 1px solid var(--group-border); background: var(--group-surface); }
 .message-origin-link.is-group-link { color: var(--group-badge-fg); font-weight: 500; }
-.group-envelope-body { display: grid; gap: 8px; }
+.group-envelope-body { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; min-width: 0; }
 .group-envelope-meta-bar { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; color: var(--muted); font-size: 11px; }
 .group-envelope-tag { padding: 0 5px; border-radius: 4px; background: var(--group-badge-bg); color: var(--group-badge-fg); font-weight: 600; font-size: 10.5px; }
 .group-mention-pill { padding: 0 6px; border-radius: 999px; background: var(--group-badge-bg); color: var(--group-badge-fg); font-weight: 600; font-size: 11px; }
-.group-envelope-disclosure { margin-top: 2px; border-top: 1px dashed var(--border); padding-top: 6px; font-size: 11px; color: var(--muted); }
+.group-envelope-disclosure { min-width: 0; margin-top: 2px; border-top: 1px dashed var(--border); padding-top: 6px; font-size: 11px; color: var(--muted); }
 .group-envelope-disclosure > summary { cursor: pointer; user-select: none; font-weight: 500; }
-.group-envelope-roster { margin: 6px 0 4px; font-size: 11px; }
+.group-envelope-disclosure > summary:focus:not(:focus-visible) { outline: none; }
+.group-envelope-disclosure > summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 4px; }
+.group-envelope-disclosure-body { contain: inline-size; width: 100%; min-width: 0; }
+.group-envelope-roster { margin: 6px 0 4px; font-size: 11px; overflow-wrap: anywhere; }
 .group-envelope-context-pre { margin: 4px 0 0; padding: 8px; border-radius: var(--radius-sm); background: var(--bg); border: 1px solid var(--border); white-space: pre-wrap; overflow-wrap: anywhere; font-size: 11px; line-height: 1.5; max-height: 180px; overflow: auto; }
 
 /* Create / Manage Group Session Dialog */
@@ -715,7 +719,8 @@ a.chat-image-reference { color: var(--link); }
 .group-dialog-empty > .codicon { font-size: 20px; color: var(--subtle); }
 .group-dialog-actions { margin-top: 4px; }
 
-.ahp-steer-button { display: inline-flex; align-items: center; gap: 4px; padding: 3px 9px; font-size: 11px; flex-shrink: 0; }
+.ahp-panel .ahp-steer-button, .ahp-steer-button { display: inline-flex; align-items: center; justify-content: center; gap: 4px; height: 26px; padding: 0 8px; border-radius: var(--radius-sm); font-size: 11px; line-height: 1; white-space: nowrap; flex-shrink: 0; }
+.ahp-panel .ahp-steer-button > .codicon { font-size: 12px; }
 .ahp-approval-bar { margin-top: 8px; padding: 10px 12px; border: 1px solid var(--accent); border-radius: var(--radius-md); background: var(--raised); display: grid; gap: 8px; }
 .ahp-approval-header { display: flex; align-items: center; gap: 6px; font-size: 12px; }
 .ahp-approval-message { font-size: 12px; line-height: 1.5; overflow-wrap: anywhere; }

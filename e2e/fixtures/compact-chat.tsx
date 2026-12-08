@@ -22,6 +22,7 @@ const target = {
 }
 const turnTimestamps = parameters.has('timestamps')
 const headerDemo = parameters.has('header-demo')
+const steerEnvelopeDemo = parameters.has('steer-envelope-demo')
 const demoSender = {
   clientId: '44444444-4444-4444-8444-444444444444',
   username: 'lianc',
@@ -36,12 +37,79 @@ const demoTurnStarts = [
   '2026-11-23T13:02:18.000Z',
 ]
 const demoTurnDurations = [8_400, 14_200, 6_300, 22_000, 11_800, 72_000]
+const demoGroupEnvelopeText = [
+  '[TaskContinuum Group Session · 发版Session Group+Codex | room:da071bfa-51d4-42a1-ab3a-e24b9672162f | task:T-0002 | seq:507 | id:f254ef39-1674-428e-845f-3a7458a9c18c | to:@session-collaboration]',
+  'Participants: @session-collaboration (Session Collaboration — You), @respond-to-greeting (Respond to greeting), @codex (codex开发), @code-review (code review), @release (发版), @wiki (Wiki)',
+  'Unread group context (1 message):',
+  '- [#500 | id:11111111-1111-4111-8111-222222222222 | at:2026-12-07T14:10:00.000Z @release (发版)]: 已按该顺序完成：先基于 `5c4c212` 构建校验并将 `v0.2.7` 发布切换为 `Latest`，随后删除 `v0.2.6` 的 GitHub Release。',
+  '',
+  'Current message (#507 from Leon (User)):',
+  '@session-collaboration 合到main 并请release session 发布最新版 删掉v0.2.7 版本',
+  '',
+  '---',
+  'Reply instructions (Group Session room:da071bfa-51d4-42a1-ab3a-e24b9672162f): Your final markdown reply in this turn will be shared.',
+].join('\n')
+
 const view: AgentHostView = {
   target, state: 'connected', canSend: true, readOnly: false, terminals: {},
+  ...(steerEnvelopeDemo ? {
+    sessionConfig: {
+      mode: {
+        key: 'mode',
+        title: 'Mode',
+        options: [
+          { value: 'interactive', label: 'Agent' },
+          { value: 'autopilot', label: 'Autopilot', icon: 'rocket' },
+        ],
+        currentValue: 'autopilot',
+        channel: 'chat',
+      },
+      autoApprove: {
+        key: 'autoApprove',
+        title: 'Permissions',
+        options: [
+          { value: false, label: 'Ask' },
+          { value: true, label: 'Allow all' },
+        ],
+        currentValue: true,
+        channel: 'session',
+      },
+    },
+  } : {}),
   chat: {
     resource: target.chatId, title: groupDemo ? 'Performance lead' : long ? 'A detailed release plan with a very long title '.repeat(8) : 'A focused release plan',
     modifiedAt: '', status: 1,
-    turns: Array.from({ length: parameters.has('markdown') ? 1 : 6 }, (_, index) => ({
+    ...(steerEnvelopeDemo ? {
+      activeTurn: {
+        id: 'active-turn-1',
+        startedAt: '2026-12-07T14:14:30.000Z',
+        message: { text: 'Investigate layout shift', origin: { kind: MessageKind.User } },
+        responseParts: [{ kind: 'markdown' as ResponsePartKind.Markdown, id: 'live-1', content: 'Streaming response in progress...' }],
+        usage: undefined,
+      },
+    } : {}),
+    turns: steerEnvelopeDemo
+      ? [{
+          id: 'turn-envelope-507',
+          state: 'complete' as Turn['state'],
+          startedAt: '2026-12-07T14:14:00.000Z',
+          duration: 4_200,
+          message: {
+            text: demoGroupEnvelopeText,
+            origin: { kind: MessageKind.User },
+            _meta: {
+              taskcontinuumCollaboration: {
+                version: 1,
+                action: 'send',
+                senderDevice: demoSender,
+                sourceTarget: target,
+              },
+            },
+          },
+          responseParts: [{ kind: 'markdown' as ResponsePartKind.Markdown, id: 'resp-507', content: 'Merged to `main` and notified `@release`.' }],
+          usage: undefined,
+        }]
+      : Array.from({ length: parameters.has('markdown') ? 1 : 6 }, (_, index) => ({
       id: `turn-${index}`, state: 'complete' as Turn['state'],
       ...(turnTimestamps ? {
         startedAt: demoTurnStarts[index % demoTurnStarts.length],
@@ -129,7 +197,20 @@ const sidebarSessions: AgentHostSession[] = [
 ]
 window.agentHost = {
   list: async () => ({ sessions: parameters.has('sessions') ? sidebarSessions : [], warnings: [] }),
-  models: async () => [{ id: 'gpt-6', name: 'GPT-6', provider: 'copilotcli' }],
+  models: async () => steerEnvelopeDemo
+    ? [{
+        id: 'gemini-4-carbon',
+        name: 'Gemini 4 Carbon',
+        provider: 'copilotcli',
+        configSchema: {
+          type: 'object',
+          properties: {
+            reasoningEffort: { type: 'string', title: 'Reasoning effort', enum: ['medium', 'high'], enumLabels: ['Medium', 'High'], default: 'high' },
+            contextSize: { type: 'number', title: 'Context size', enum: [272000, 1000000], enumLabels: ['272K', '1M'], default: 1000000 },
+          },
+        },
+      }]
+    : [{ id: 'gpt-6', name: 'GPT-6', provider: 'copilotcli' }],
   watch: async (requestedTarget) => {
     calls.watch++
     const id = `fixture-watch-${++watchCounter}`
@@ -156,6 +237,10 @@ window.agentHost = {
     emit()
   },
   send: async () => { calls.send++; return unsupported() }, cancel: unsupported, resolveDelivery: unsupported,
+  ...(steerEnvelopeDemo ? {
+    steer: async () => {},
+    setSessionConfig: async () => {},
+  } : {}),
   localCreationHosts: async () => [], localCreations: async () => [],
   creationWorkers: async () => [], creations: async () => [],
   createLocal: unsupported, localCreationStatus: unsupported, create: unsupported,

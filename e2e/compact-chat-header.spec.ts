@@ -1127,3 +1127,109 @@ for (const scenario of [
     await expect(page.getByRole('button', { name: 'Send to Agent Host' })).toBeDisabled()
   })
 }
+
+for (const theme of ['light', 'dark'] as const) {
+  test(`does not resize composer when Steer appears or resize group envelope card when unfolding Single-track room context in ${theme} mode`, async ({ page }, testInfo) => {
+    const errors: string[] = []
+    page.on('pageerror', (error) => errors.push(error.message))
+    await page.setViewportSize({ width: 1280, height: 860 })
+    await page.goto(`${url}?steer-envelope-demo&theme=${theme}`)
+    await page.evaluate(async () => { await document.fonts.ready })
+
+    const panel = page.getByRole('complementary', { name: 'Agent Host task chat' })
+    await expect(panel.getByText('Agent responding', { exact: true })).toBeVisible()
+    await panel.getByRole('combobox', { name: 'Agent Host model' }).selectOption('gemini-4-carbon')
+    await expect(panel.getByRole('button', { name: 'Agent mode and permissions' })).toContainText('Autopilot · Allow all')
+    await expect(panel.getByRole('button', { name: 'Stop Agent Host response' })).toBeVisible()
+
+    // 1. Check composer & toolbar stability across wide (1280px), split-pane (520px), and narrow (360px) widths when Steer appears/disappears.
+    for (const width of [1280, 520, 360]) {
+      await page.setViewportSize({ width, height: 860 })
+      const composerBox = panel.locator('.composer')
+      const toolbarBox = panel.locator('.composer-toolbar')
+      const logEl = panel.locator('.chat-log')
+      const input = panel.getByRole('textbox', { name: 'Message Agent Host' })
+
+      await input.fill('')
+      await expect(panel.getByRole('button', { name: 'Steer active response' })).toHaveCount(0)
+      const before = await page.evaluate(() => {
+        const comp = document.querySelector('.ahp-panel .composer')!.getBoundingClientRect()
+        const bar = document.querySelector('.ahp-panel .composer-toolbar')!.getBoundingClientRect()
+        const log = document.querySelector<HTMLElement>('.ahp-panel .chat-log')!
+        return {
+          compWidth: comp.width,
+          compHeight: comp.height,
+          barHeight: bar.height,
+          logClientWidth: log.clientWidth,
+          logClientHeight: log.clientHeight,
+        }
+      })
+
+      await input.fill('起始点')
+      const steerBtn = panel.getByRole('button', { name: 'Steer active response' })
+      await expect(steerBtn).toBeVisible()
+
+      const after = await page.evaluate(() => {
+        const comp = document.querySelector('.ahp-panel .composer')!.getBoundingClientRect()
+        const bar = document.querySelector('.ahp-panel .composer-toolbar')!.getBoundingClientRect()
+        const steer = document.querySelector('.ahp-panel .ahp-steer-button')!.getBoundingClientRect()
+        const send = document.querySelector('.ahp-panel .send-button')!.getBoundingClientRect()
+        const log = document.querySelector<HTMLElement>('.ahp-panel .chat-log')!
+        return {
+          compWidth: comp.width,
+          compHeight: comp.height,
+          barHeight: bar.height,
+          steerHeight: steer.height,
+          sendHeight: send.height,
+          centerDiff: Math.abs((steer.y + steer.height / 2) - (send.y + send.height / 2)),
+          logClientWidth: log.clientWidth,
+          logClientHeight: log.clientHeight,
+          overflow: document.documentElement.scrollWidth > innerWidth,
+        }
+      })
+
+      expect(after.steerHeight).toBe(26)
+      expect(after.sendHeight).toBe(26)
+      expect(after.centerDiff).toBeLessThanOrEqual(0.5)
+      expect(after.compHeight).toBe(before.compHeight)
+      expect(after.compWidth).toBe(before.compWidth)
+      expect(after.barHeight).toBe(before.barHeight)
+      expect(after.logClientHeight).toBe(before.logClientHeight)
+      expect(after.logClientWidth).toBe(before.logClientWidth)
+      expect(after.overflow).toBe(false)
+      void composerBox; void toolbarBox; void logEl
+    }
+
+    await page.setViewportSize({ width: 1280, height: 860 })
+    await panel.locator('.composer-area').screenshot({ path: testInfo.outputPath(`steer-composer-no-resize-${theme}.png`) })
+
+    // 2. Check Single-track room context unfold/fold causes 0px width or x-coordinate shift on the bubble and chat log!
+    const envelopeCard = panel.locator('.message-user.message-group-envelope')
+    await expect(envelopeCard).toBeVisible()
+    const summary = envelopeCard.locator('summary', { hasText: 'Single-track room context' })
+
+    const foldedMetrics = await page.evaluate(() => {
+      const card = document.querySelector('.message-user.message-group-envelope')!.getBoundingClientRect()
+      const log = document.querySelector<HTMLElement>('.ahp-panel .chat-log')!
+      return { x: card.x, width: card.width, right: card.right, logClientWidth: log.clientWidth }
+    })
+
+    await summary.click()
+    await expect(envelopeCard.locator('.group-envelope-roster')).toBeVisible()
+    await expect(envelopeCard.locator('.group-envelope-context-pre')).toBeVisible()
+
+    const unfoldedMetrics = await page.evaluate(() => {
+      const card = document.querySelector('.message-user.message-group-envelope')!.getBoundingClientRect()
+      const log = document.querySelector<HTMLElement>('.ahp-panel .chat-log')!
+      return { x: card.x, width: card.width, right: card.right, logClientWidth: log.clientWidth }
+    })
+
+    expect(unfoldedMetrics.width).toBe(foldedMetrics.width)
+    expect(unfoldedMetrics.x).toBe(foldedMetrics.x)
+    expect(unfoldedMetrics.right).toBe(foldedMetrics.right)
+    expect(unfoldedMetrics.logClientWidth).toBe(foldedMetrics.logClientWidth)
+
+    await envelopeCard.screenshot({ path: testInfo.outputPath(`group-envelope-unfolded-no-resize-${theme}.png`) })
+    expect(errors).toEqual([])
+  })
+}

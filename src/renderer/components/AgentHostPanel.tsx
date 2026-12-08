@@ -995,12 +995,14 @@ const ChatTurnItem = memo(function ChatTurnItem({
           {(origin.groupEnvelope.unreadContextBlock || origin.groupEnvelope.participantsLine) && (
             <details className="group-envelope-disclosure">
               <summary>Single-track room context</summary>
-              {origin.groupEnvelope.participantsLine && (
-                <p className="group-envelope-roster">Participants: {origin.groupEnvelope.participantsLine}</p>
-              )}
-              {origin.groupEnvelope.unreadContextBlock && (
-                <pre className="group-envelope-context-pre">{origin.groupEnvelope.unreadContextBlock}</pre>
-              )}
+              <div className="group-envelope-disclosure-body">
+                {origin.groupEnvelope.participantsLine && (
+                  <p className="group-envelope-roster">Participants: {origin.groupEnvelope.participantsLine}</p>
+                )}
+                {origin.groupEnvelope.unreadContextBlock && (
+                  <pre className="group-envelope-context-pre">{origin.groupEnvelope.unreadContextBlock}</pre>
+                )}
+              </div>
             </details>
           )}
         </div>
