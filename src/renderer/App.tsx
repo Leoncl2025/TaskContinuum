@@ -50,6 +50,8 @@ import type { TaskCreationMode } from './components/TaskCreationDialog'
 import { RemoteDevicesDialog } from './components/RemoteDevicesDialog'
 import { AgentHostSessionsSidebar } from './components/AgentHostSessionsSidebar'
 import type { AgentHostHistoryTransfer, AgentHostSession, AgentHostTarget } from '../shared/agentHost'
+import type { AgentHostCreateRequest, AgentHostCreation } from '../shared/agentHostCreation'
+import type { CreateWorkspaceTaskRequest } from '../shared/taskCreation'
 import { agentHostKey } from '../shared/agentHost'
 import { useSessionTitles } from './chat/useSessionTitles'
 import { createSessionDraftStore, nextRestoredDraftNonce } from './chat/sessionDraftStore'
@@ -189,6 +191,12 @@ function Workbench({ workspaces, updates, updateSafetyError, repositorySetupOpen
   const [desktopError, setDesktopError] = useState(false)
   const [actionError, setActionError] = useState<string | null>(null)
   const [activeForks, setActiveForks] = useState<Array<{ id: string; label: string; targetTaskId: string }>>([])
+  const [activeTaskCreations, setActiveTaskCreations] = useState<Array<{ id: string; title: string }>>([])
+  const [activeSessionCreations, setActiveSessionCreations] = useState<Array<{ operationId: string; taskId: string; workerLabel: string }>>([])
+  const currentWorkspaceIdRef = useRef<string | null>(workspace?.id ?? null)
+  useEffect(() => { currentWorkspaceIdRef.current = workspace?.id ?? null }, [workspace?.id])
+  const tasksRef = useRef(tasks)
+  useEffect(() => { tasksRef.current = tasks }, [tasks])
   const compact = useSyncExternalStore(subscribeCompact, isCompact, () => false)
 
   const task = tasks.find((item) => item.id === selectedId)
@@ -679,6 +687,42 @@ function Workbench({ workspaces, updates, updateSafetyError, repositorySetupOpen
     setTaskCreationMode(null)
   }
 
+  function startBackgroundTaskCreation(request: CreateWorkspaceTaskRequest): void {
+    const jobId = crypto.randomUUID()
+    const scope = creationLifetime.current
+    setTaskCreationMode(null)
+    workspaces.setError(null)
+    setActiveTaskCreations((prev) => [...prev, { id: jobId, title: request.draft.title }])
+
+    void (async () => {
+      try {
+        const created = await workspaces.createTaskBackground(request)
+        if (!scope.active || currentWorkspaceIdRef.current !== request.workspaceId) return
+        setCreatedTaskId(created.taskId)
+        const activeEl = document.activeElement
+        const userTyping = activeEl instanceof HTMLTextAreaElement || activeEl instanceof HTMLInputElement
+        if (!userTyping) {
+          setQuery('')
+          selectTask(created.taskId)
+        } else {
+          applyTreeChange((current) => {
+            const group = findPaneGroup(current.root, current.activeGroupId)
+            if (!group || group.openTaskIds.includes(created.taskId)) return current
+            const prevActive = group.activeTaskId
+            const opened = openTaskPageInGroup(current, current.activeGroupId, created.taskId)
+            return prevActive ? openTaskPageInGroup(opened, opened.activeGroupId, prevActive) : opened
+          })
+        }
+      } catch {
+        // Error state is already recorded on workspaces.error by createTaskBackground.
+      } finally {
+        if (scope.active) {
+          setActiveTaskCreations((prev) => prev.filter((item) => item.id !== jobId))
+        }
+      }
+    })()
+  }
+
   function closeTask(id: string): void {
     applyTreeChange((current) => closeTaskPageInGroup(current, current.activeGroupId, id))
   }
@@ -978,13 +1022,85 @@ function Workbench({ workspaces, updates, updateSafetyError, repositorySetupOpen
   async function agentHostCreated(taskId: string, session: AgentHostSession): Promise<void> {
     const scope = creationLifetime.current
     const sessionView = sessionViewLifetime.current
-    if (!scope.active || !workspace || !tasks.some((item) => item.id === taskId)) throw new Error(`The original task ${taskId} is unavailable in this workspace.`)
-    const snapshot = await links.reload()
+    if (!scope.active || !currentWorkspaceIdRef.current || !tasksRef.current.some((item) => item.id === taskId)) {
+      throw new Error(`The original task ${taskId} is unavailable in this workspace.`)
+    }
+    sessionTitles.remember([session])
+    const snapshot = await links.reloadBackground()
     if (!scope.active) throw new Error('The original workspace was closed. Reopen it to recover the saved chat.')
     if (!snapshot) throw new Error('Reload the saved Agent Host binding before opening the created chat.')
     const linked = taskSessionLinks(snapshot.document.bindings, taskId).find((link) => agentHostKey(link) === agentHostKey(session))
     if (!linked) throw new Error('The task binding no longer includes the created chat. No replacement chat was selected.')
-    if (sessionView.active && currentTaskId.current === taskId) selectSession(taskId, { id: session.sessionId, title: session.title, owner: session.owner, agentHost: linked })
+    const binding: SessionBinding = { id: session.sessionId, title: session.title, owner: session.owner, agentHost: linked }
+    selection.rememberDefaultSession(taskId, sessionBindingKey(binding))
+    setAgentHostRevision((value) => value + 1)
+    if (sessionView.active && currentTaskId.current === taskId) selectSession(taskId, binding)
+  }
+
+  function dispatchSessionCreation(
+    request: AgentHostCreateRequest,
+    workerLabel: string,
+    isControlsMounted: () => boolean,
+  ): Promise<AgentHostCreation> {
+    const api = window.agentHost
+    if (!api) return Promise.reject(new Error('The Agent Host desktop API is unavailable.'))
+    const wsId = currentWorkspaceIdRef.current
+    const scope = creationLifetime.current
+    setActionError(null)
+    setActiveSessionCreations((prev) => [
+      ...prev.filter((item) => item.operationId !== request.operationId),
+      { operationId: request.operationId, taskId: request.taskId, workerLabel },
+    ])
+
+    return (async () => {
+      try {
+        let current = await api.create(request)
+        while (current.state === 'creating' && scope.active && currentWorkspaceIdRef.current === wsId && !isControlsMounted()) {
+          await new Promise((resolve) => setTimeout(resolve, 1200))
+          if (!scope.active || currentWorkspaceIdRef.current !== wsId) break
+          current = await api.creationStatus(request.operationId)
+        }
+        // When the user navigated away from the Create controls while remote creation was in flight,
+        // complete binding reload + default-session selection in the background here.
+        if (scope.active && currentWorkspaceIdRef.current === wsId && !isControlsMounted()) {
+          if (current.state === 'ready' && current.session) {
+            sessionTitles.remember([current.session])
+            const snapshot = await links.reloadBackground()
+            if (scope.active && currentWorkspaceIdRef.current === wsId && snapshot) {
+              const linked = taskSessionLinks(snapshot.document.bindings, current.taskId)
+                .find((link) => agentHostKey(link) === agentHostKey(current.session!))
+              if (linked) {
+                const binding: SessionBinding = {
+                  id: current.session.sessionId,
+                  title: current.session.title,
+                  owner: current.session.owner,
+                  agentHost: linked,
+                }
+                selection.rememberDefaultSession(current.taskId, sessionBindingKey(binding))
+                setAgentHostRevision((value) => value + 1)
+                const activeEl = document.activeElement
+                const userTyping = activeEl instanceof HTMLTextAreaElement || activeEl instanceof HTMLInputElement
+                if (currentTaskId.current === current.taskId && !userTyping) {
+                  selectSession(current.taskId, binding)
+                }
+              }
+            }
+          } else if (current.state !== 'creating') {
+            setActionError(current.error ?? `Session creation for ${request.taskId} needs review in Agent Host sessions → Create.`)
+          }
+        }
+        return current
+      } catch (failure) {
+        if (scope.active && currentWorkspaceIdRef.current === wsId && !isControlsMounted()) {
+          setActionError(failure instanceof Error ? failure.message : `Session creation for ${request.taskId} could not be confirmed.`)
+        }
+        throw failure
+      } finally {
+        if (scope.active) {
+          setActiveSessionCreations((prev) => prev.filter((item) => item.operationId !== request.operationId))
+        }
+      }
+    })()
   }
 
   async function detachSession(taskId: string, binding: SessionBinding): Promise<void> {
@@ -1057,13 +1173,32 @@ function Workbench({ workspaces, updates, updateSafetyError, repositorySetupOpen
     {selection.error && <div className="copilot-banner copilot-error" role="alert"><Icon name="error" /><span>{selection.error}</span><IconButton icon="close" label="Dismiss selection memory error" onClick={selection.dismissError} /></div>}
     {machineAliasesError && dialog !== 'remote-devices' && <div className="copilot-banner copilot-error" role="alert"><Icon name="error" /><span>{machineAliasesError}</span><IconButton icon="refresh" label="Reload workspace machine aliases" onClick={() => { void refreshMachineAliases() }} /></div>}
     {groupSessions.error && <div className="copilot-banner copilot-error" role="alert"><Icon name="error" /><span>{groupSessions.error}</span><IconButton icon="close" label="Dismiss group session error" onClick={groupSessions.dismissError} /></div>}
-    {activeForks.length > 0 && (
-      <div className="copilot-banner" role="status" aria-live="polite">
+    {(activeTaskCreations.length > 0 || activeSessionCreations.length > 0 || activeForks.length > 0) && (
+      <div
+        className="copilot-banner"
+        role="status"
+        aria-live="polite"
+        data-update-blocker="Wait for background task or session creation to finish before updating."
+      >
         <Icon name="loading" className="codicon-modifier-spin" />
         <span>
-          {activeForks.length === 1
-            ? `Forking "${activeForks[0].label}" to ${activeForks[0].targetTaskId}...`
-            : `Forking ${activeForks.length} sessions in the background...`}
+          {[
+            activeTaskCreations.length === 1
+              ? `Creating task "${activeTaskCreations[0].title}"...`
+              : activeTaskCreations.length > 1
+                ? `Creating ${activeTaskCreations.length} tasks...`
+                : null,
+            activeSessionCreations.length === 1
+              ? `Creating session on ${activeSessionCreations[0].workerLabel} for ${activeSessionCreations[0].taskId}...`
+              : activeSessionCreations.length > 1
+                ? `Creating ${activeSessionCreations.length} sessions in the background...`
+                : null,
+            activeForks.length === 1
+              ? `Forking "${activeForks[0].label}" to ${activeForks[0].targetTaskId}...`
+              : activeForks.length > 1
+                ? `Forking ${activeForks.length} sessions in the background...`
+                : null,
+          ].filter(Boolean).join(' · ')}
         </span>
       </div>
     )}
@@ -1145,7 +1280,7 @@ function Workbench({ workspaces, updates, updateSafetyError, repositorySetupOpen
         onRenameSession={(binding, nextName) => sessionTitles.rename(binding.agentHost, nextName)}
         onLayoutChange={sidebarTask ? (next, makeManual) => selection.setSessionLayout(sidebarTask.id, next, makeManual, selectedId, openTasks) : undefined}
         onSortMode={sidebarTask ? (mode) => selection.setSessionSort(sidebarTask.id, mode, selectedId, openTasks) : undefined}
-        onDetach={sidebarTask ? (binding) => detachSession(sidebarTask.id, binding) : undefined} onLink={linkAgentHost} onCreated={agentHostCreated}
+        onDetach={sidebarTask ? (binding) => detachSession(sidebarTask.id, binding) : undefined} onLink={linkAgentHost} onDispatchCreate={dispatchSessionCreation} onCreated={agentHostCreated}
         onDevices={() => setDialog('remote-devices')} onClose={toggleSidebar} /> : <TaskSidebar key={createdTaskId ?? 'initial'} tasks={tasks} selectedId={sidebarTask?.id ?? selectedId} query={query} onQuery={setQuery} onSelect={selectTask} onTaskContextMenu={(taskId, anchor) => setSidebarContextMenu({ x: anchor.x, y: anchor.y, groupId: focusedGroup.id, taskId })} onCreate={onCreateRepository} onCreateTask={openTaskCreation} creationDisabled={!workspaces.available || workspaceLocked || workspaces.busy} onClose={toggleSidebar} workspace={workspace ?? undefined} workspaceControls={workspaceControls} />)}
       {!compact && sidebarVisible && <WorkbenchSash layout={layout} panel="sidebar" onResize={(width) => changePanelWidth('sidebar', width)} onReset={() => changePanelWidth('sidebar', defaultLayout.sidebarWidth)} />}
 
@@ -1253,7 +1388,7 @@ function Workbench({ workspaces, updates, updateSafetyError, repositorySetupOpen
 
     <UpdateNotice updates={updates} />
     {dialog === 'updates' && <Dialog title="About and updates" onClose={() => setDialog(null)}><UpdateSettings updates={updates} /></Dialog>}
-    {taskCreationMode && workspace && <div data-update-blocker="Finish or close task creation before updating."><TaskCreationDialog workspace={workspace} workspaces={workspaces} initialMode={taskCreationMode} onCreated={taskCreated} onAgent={() => { setTaskCreationMode(null); setTaskAgentOpen(true); showChat() }} onClose={() => setTaskCreationMode(null)} /></div>}
+    {taskCreationMode && workspace && <div data-update-blocker="Finish or close task creation before updating."><TaskCreationDialog workspace={workspace} workspaces={workspaces} initialMode={taskCreationMode} onSubmitBackground={startBackgroundTaskCreation} onCreated={taskCreated} onAgent={() => { setTaskCreationMode(null); setTaskAgentOpen(true); showChat() }} onClose={() => setTaskCreationMode(null)} /></div>}
     {dialog === 'quick-open' && <Dialog title="Quick open" className="quick-open" onClose={() => setDialog(null)}><input className="quick-input" aria-label="Find a task" placeholder="Type a task name or ID…" value={quickQuery} onChange={(event) => setQuickQuery(event.target.value)} autoFocus /><div className="quick-results">{filterTasks(tasks, quickQuery, 'all').map((item) => <button type="button" key={item.id} onClick={() => { selectTask(item.id); setDialog(null) }}><Icon name="file-text" /><strong>{item.title}</strong><span>{item.id}</span></button>)}{!filterTasks(tasks, quickQuery, 'all').length && <p>No matching tasks.</p>}</div><p className="dialog-hint">Tab to a result · Enter to open · Esc to close</p></Dialog>}
 
     {dialog === 'settings' && <Dialog title="Preferences" onClose={() => setDialog(null)}><section className="settings-section"><h3>Profile</h3><label className="form-field"><span>Display name</span><input type="text" aria-label="Display name" maxLength={USER_DISPLAY_NAME_MAX_LENGTH} placeholder={userProfile.displayName || userProfile.loginUsername || 'Your name'} value={userProfile.customDisplayName} onChange={(event) => userProfile.setCustomDisplayName(event.target.value)} /></label><p className="muted settings-field-hint">Shown on your messages instead of your raw OS login{userProfile.displayName && userProfile.displayName !== userProfile.loginUsername ? ` (auto-detected from Git: ${userProfile.displayName})` : ''}.</p></section><section className="settings-section"><h3>Appearance</h3><div className="theme-options">{(['dark', 'light'] as const).map((theme) => <label key={theme}><input type="radio" name="theme" checked={layout.theme === theme} onChange={() => setLayout((value) => ({ ...value, theme }))} /><span>{theme === 'dark' ? 'Dark' : 'Light'}</span></label>)}</div><button type="button" className="secondary-button" onClick={() => { setLayout((value) => ({ ...defaultLayout, theme: value.theme })); applyTreeChange(() => createInitialPaneTree(focusedGroup.openTaskIds, focusedGroup.activeTaskId, focusedGroup.sessions)); setCompactPanel(primaryPanel) }}>Reset panel layout</button></section><section className="settings-section"><h3>Integrations</h3><div className="integration-row"><span>Native Agent Host (AHP)</span><span className="integration-state">{window.agentHost ? 'Desktop API available' : 'Desktop API unavailable'}</span></div><div className="integration-row"><span>Remote devices and automatic workspace links</span><span className="integration-state">{window.remoteVSCode ? 'Desktop API available' : 'Desktop API unavailable'}</span></div></section><section className="settings-section"><h3>Keyboard shortcuts</h3><div className="shortcut-row"><span>New task</span><kbd>Ctrl / ⌘ N</kbd></div><div className="shortcut-row"><span>Quick open</span><kbd>Ctrl / ⌘ P</kbd></div><div className="shortcut-row"><span>Previous task tab</span><kbd>Ctrl PgUp</kbd></div><div className="shortcut-row"><span>Next task tab</span><kbd>Ctrl PgDown</kbd></div><div className="shortcut-row"><span>Previous session in current task</span><kbd>Ctrl Shift PgUp</kbd></div><div className="shortcut-row"><span>Next session in current task</span><kbd>Ctrl Shift PgDown</kbd></div><div className="shortcut-row"><span>Split focused task page right</span><kbd>Ctrl / ⌘ \</kbd></div><div className="shortcut-row"><span>Split focused task page down</span><kbd>Ctrl / ⌘ K Ctrl / ⌘ \</kbd></div><div className="shortcut-row"><span>Copy task page into new window</span><kbd>Ctrl / ⌘ K O</kbd></div><div className="shortcut-row"><span>Close focused split pane</span><kbd>Ctrl / ⌘ Shift \</kbd></div><div className="shortcut-row"><span>Move session up or down</span><kbd>Alt ↑ / ↓</kbd></div><div className="shortcut-row"><span>Reconnect Agent Host and retry models</span><kbd>F5</kbd></div><div className="shortcut-row"><span>Toggle task sidebar</span><kbd>Ctrl / ⌘ B</kbd></div><div className="shortcut-row"><span>Toggle chat</span><kbd>Ctrl / ⌘ Alt B</kbd></div><div className="shortcut-row"><span>Toggle task details</span><kbd>Ctrl / ⌘ Alt D</kbd></div></section><p className="dialog-hint">{workspace ? `Workspace: ${workspace.root}. Create new tasks in the Explorer; existing task views remain read-only. Session links: immutable Agent Host metadata.` : 'No workspace is selected. Create or open a task repository to get started; nothing is published automatically.'} Icons: Microsoft Codicons · CC BY 4.0.</p></Dialog>}

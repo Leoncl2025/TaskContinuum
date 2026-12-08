@@ -39,9 +39,50 @@ describe('read-only task workspaces', () => {
     expect(workspace.tasks[0].checklist).toEqual([{ id: 'CL-001', title: 'Completed criterion', done: true }, { id: 'CL-002', title: 'Pending criterion', done: false }])
     expect(taskProgress(workspace.tasks[0])).toBe(50)
     expect(filterTasks(workspace.tasks, '', 'active')).toHaveLength(1)
-    expect(workspace.diagnostics?.some((issue) => issue.code === 'SCHEMA_INVALID')).toBe(true)
-    expect(workspace.warnings.some((warning) => warning.includes('SCHEMA_INVALID'))).toBe(true)
+    expect(workspace.warnings).toEqual([])
     expect(await readFile(join(directory, 'Checklist.md'), 'utf8')).toBe(checklist)
+  })
+
+  it('reads Option A .taskcontinuum/config.json + free-form README.md with plain GFM checkboxes', async () => {
+    const root = await mkdtemp(join(await fixtureRoot(), 'taskcontinuum-option-a-'))
+    roots.push(root)
+    const directory = join(root, 'tasks', 'T-0001-option-a')
+    await mkdir(directory, { recursive: true })
+    await mkdir(join(root, '.taskcontinuum'), { recursive: true })
+    await writeFile(join(root, '.taskcontinuum', 'config.json'), JSON.stringify({
+      schemaVersion: '1.0',
+      workspace: 'Option A Workspace',
+      paths: { tasks: 'tasks' },
+    }))
+    await writeFile(join(directory, 'task.json'), JSON.stringify({
+      schemaVersion: '1.0',
+      id: 'T-0001',
+      title: 'Option A Task',
+      type: 'feature',
+      status: 'in-progress',
+      priority: 'P1',
+      owner: 'Leon',
+      relations: { level: 'task', parent: null },
+    }))
+    await writeFile(
+      join(directory, 'README.md'),
+      '# Option A Task\n\nFree-form scenario and design notes without YAML frontmatter.\n\n- [x] Ship `.taskcontinuum/config.json`\n- [ ] Deprecate `agentdesk-kit`\n',
+    )
+    const workspace = await readTaskWorkspace(root)
+    expect(workspace.title).toBe('Option A Workspace')
+    expect(workspace.warnings).toEqual([])
+    expect(workspace.tasks).toHaveLength(1)
+    expect(workspace.tasks[0]).toMatchObject({
+      id: 'T-0001',
+      title: 'Option A Task',
+      summary: 'Free-form scenario and design notes without YAML frontmatter.',
+      checklist: [
+        { id: '#1', title: 'Ship .taskcontinuum/config.json', done: true },
+        { id: '#2', title: 'Deprecate agentdesk-kit', done: false },
+      ],
+    })
+    expect(workspace.tasks[0].documents?.readme).toContain('Free-form scenario and design notes')
+    expect(taskProgress(workspace.tasks[0])).toBe(50)
   })
 
   it('refreshes on-disk changes and derives a stable identity from the folder', async () => {
@@ -55,7 +96,7 @@ describe('read-only task workspaces', () => {
 
   it('rejects non-workspaces and traversal in the configured tasks path', async () => {
     const { root } = await fixture()
-    await expect(readTaskWorkspace(join(root, 'tasks'))).rejects.toThrow('AgentDesk workspace')
+    await expect(readTaskWorkspace(join(root, 'tasks'))).rejects.toThrow('Task Continuum workspace')
     await writeFile(join(root, '.agentdesk', 'config.json'), JSON.stringify({ schemaVersion: '1.0', workspace: 'Unsafe', paths: { tasks: '../outside' } }))
     await expect(readTaskWorkspace(root)).rejects.toThrow('inside the workspace')
   })

@@ -1,80 +1,84 @@
 import fs from 'node:fs'
 import path from 'node:path'
-import { randomUUID } from 'node:crypto'
-import { renderAllSchemas } from '../../shared/taskDocuments/schemaFiles.js'
-import { IndexFile } from '../../shared/taskDocuments/indexFile.js'
+import { taskJsonSchema, workspaceConfigSchema, type WorkspaceDiagnostic } from '../../shared/workspaceConfig.js'
 import { DocumentFiles } from './files.js'
-import { buildIndex } from './indexer.js'
-import { scanDocuments, validateDocuments, type DocumentDiagnostic } from './validation.js'
-import { createTaskDocuments, readTaskCreationDraft, taskCreationDraftSchema } from './create.js'
+import { createTaskDocuments, readTaskCreationDraft, resolveWorkspaceConfigPath, taskCreationDraftSchema } from './create.js'
+
+export function validateWorkspaceTasks(root: string, only?: string): {
+  workspaceName: string
+  taskCount: number
+  diagnostics: WorkspaceDiagnostic[]
+} {
+  const files = new DocumentFiles(root)
+  const { configPath } = resolveWorkspaceConfigPath(files)
+  const config = workspaceConfigSchema.parse(JSON.parse(files.readFileSync(configPath, 'utf8')))
+  const diagnostics: WorkspaceDiagnostic[] = []
+  const seenIds = new Set<string>()
+  let taskCount = 0
+  const tasksDir = files.contained(path.resolve(files.root, config.paths.tasks))
+  if (files.existsSync(tasksDir)) {
+    for (const entry of files.readdirSync(tasksDir, { withFileTypes: true })) {
+      const absolute = files.contained(path.join(tasksDir, entry.name))
+      if (!fs.lstatSync(absolute).isDirectory()) continue
+      const taskFile = path.join(absolute, 'task.json')
+      if (!files.existsSync(taskFile)) {
+        diagnostics.push({ severity: 'warn', code: 'MISSING_TASK_JSON', path: `${config.paths.tasks}/${entry.name}`, message: 'Directory has no task.json.' })
+        continue
+      }
+      try {
+        const parsed = taskJsonSchema.parse(JSON.parse(files.readFileSync(taskFile, 'utf8')))
+        if (only && parsed.id !== only) continue
+        taskCount++
+        if (seenIds.has(parsed.id)) {
+          diagnostics.push({ severity: 'error', code: 'DUPLICATE_TASK_ID', taskId: parsed.id, path: `${config.paths.tasks}/${entry.name}/task.json`, message: `Duplicate task ID ${parsed.id}.` })
+        }
+        seenIds.add(parsed.id)
+      } catch (error) {
+        diagnostics.push({
+          severity: 'error',
+          code: 'INVALID_TASK_JSON',
+          path: `${config.paths.tasks}/${entry.name}/task.json`,
+          message: error instanceof Error ? error.message : 'Invalid task.json.',
+        })
+      }
+    }
+  }
+  return { workspaceName: config.workspace, taskCount, diagnostics }
+}
 
 export function run(args: string[], cwd: string): number {
   const [command, ...options] = args
   if (!command || command === '--help') {
     console.log([
-      'task-documents validate [T-0001] | scan --all | check | reindex | schema:gen [--check]; all accept --root <directory>',
+      'task-documents validate [T-0001] [--root <directory>]',
       'task-documents create --title <title> [--description <text>] [--parent T-0001] [--owner <member>] [--level <level>] [--type <type>] [--priority <priority>] [--slug <slug>] [--acceptance <line> ...] [--actor <actor>] --root <directory>',
       'task-documents create --draft <workspace-contained JSON file> [--actor <actor>] --root <directory>',
     ].join('\n'))
     return command ? 0 : 2
   }
   if (command === 'create') return runCreate(options, cwd)
-  if (!['validate', 'scan', 'check', 'reindex', 'schema:gen'].includes(command)) throw new Error(`Unknown command: ${command}`)
+  if (command !== 'validate' && command !== 'check') throw new Error(`Unknown command: ${command}`)
   let root = cwd
   let only: string | undefined
-  let check = false
-  let all = false
   for (let i = 0; i < options.length; i++) {
     const option = options[i]
     if (option === '--root') {
       const value = options[++i]
       if (!value || value.startsWith('--')) throw new Error('--root requires a directory.')
       root = path.resolve(cwd, value)
-    } else if (option === '--check' && command === 'schema:gen') check = true
-    else if (option === '--all' && command === 'scan') all = true
-    else if (/^T-\d+$/.test(option) && command === 'validate' && !only) only = option
-    else throw new Error(`Unsupported argument: ${option}`)
-  }
-  if (command === 'scan' && !all) throw new Error('Specify scan --all; staged-git scanning is not part of this command.')
-  if (command === 'schema:gen') {
-    const files = new DocumentFiles(root)
-    let drift = false
-    for (const schema of renderAllSchemas()) {
-      const file = files.contained(path.join(files.root, '.agentdesk', 'schema', schema.file))
-      if (check) {
-        if (!files.existsSync(file) || files.readFileSync(file, 'utf8').replace(/\r\n/g, '\n') !== schema.content) {
-          console.error(`ERROR [SCHEMA_DRIFT] ${schema.file}`)
-          drift = true
-        }
-      } else writeOwnedFile(files, file, schema.content)
+    } else if (/^T-\d+$/.test(option) && command === 'validate' && !only) {
+      only = option
+    } else {
+      throw new Error(`Unsupported argument: ${option}`)
     }
-    console.log(check ? 'Schema drift check completed.' : 'Generated 4 document schemas.')
-    return drift ? 1 : 0
   }
-  const result = validateDocuments(root, only)
-  const diagnostics: DocumentDiagnostic[] = command === 'scan' ? [] : [...result.issues]
-  if (command === 'scan' || command === 'check') {
-    const scanned = scanDocuments(result.files, result.workspace)
-    // Invalid config/path data must not make scan succeed over a fallback directory.
-    if (command === 'scan') diagnostics.push(...result.workspace.issues)
-    diagnostics.push(...scanned.issues)
-    for (const finding of scanned.findings) diagnostics.push({
-      severity: finding.severity, code: finding.kind === 'secret' ? 'SECRET' : 'INJECTION',
-      message: `${finding.reason}: ${finding.excerpt}`, path: finding.path, line: finding.line,
-    })
-  }
-  for (const diagnostic of diagnostics) {
+  const result = validateWorkspaceTasks(root, only)
+  for (const diagnostic of result.diagnostics) {
     console.log(`${diagnostic.severity.toUpperCase()} [${diagnostic.code}] ${diagnostic.taskId ?? diagnostic.path ?? '-'}${diagnostic.line ? `:${diagnostic.line}` : ''}: ${diagnostic.message}`)
   }
-  const errors = diagnostics.filter((item) => item.severity === 'error').length
-  const warnings = diagnostics.filter((item) => item.severity === 'warn').length
-  console.log(`Workspace: ${result.workspace.config.workspace}; tasks: ${result.workspace.tasks.length}; ${errors} error(s), ${warnings} warning(s).`)
-  if (command === 'reindex') {
-    const { index } = buildIndex(result.workspace, result.files.texts)
-    IndexFile.parse(index)
-    writeOwnedFile(result.files, path.join(result.files.root, '.agentdesk', 'index.json'), `${JSON.stringify(index, null, 2)}\n`)
-    console.log('Rebuilt .agentdesk/index.json; canonical documents unchanged.')
-  }
+  const errors = result.diagnostics.filter((item) => item.severity === 'error').length
+  const warnings = result.diagnostics.filter((item) => item.severity === 'warn').length
+  console.log(`Workspace: ${result.workspaceName}; tasks: ${result.taskCount}; ${errors} error(s), ${warnings} warning(s).`)
   return errors ? 1 : 0
 }
 
@@ -117,18 +121,4 @@ function runCreate(args: string[], cwd: string): number {
   const result = createTaskDocuments(root, parsed, { actor, source: 'agent' })
   console.log(JSON.stringify({ taskId: result.taskId, directory: result.directory }))
   return 0
-}
-
-function writeOwnedFile(files: DocumentFiles, target: string, content: string): void {
-  const file = files.contained(target)
-  fs.mkdirSync(path.dirname(file), { recursive: true })
-  files.contained(file)
-  const staging = `${file}.${randomUUID()}.staging`
-  try {
-    fs.writeFileSync(staging, content, { encoding: 'utf8', flag: 'wx' })
-    files.contained(file)
-    fs.renameSync(staging, file)
-  } finally {
-    if (fs.existsSync(staging)) fs.unlinkSync(staging)
-  }
 }

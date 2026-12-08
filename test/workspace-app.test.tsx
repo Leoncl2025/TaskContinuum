@@ -1579,4 +1579,144 @@ describe('workspace switching in the desktop workbench', () => {
       { provider: 'agent-host', ...forkedTarget },
     ])
   })
+
+  it('creates a new task and a remote worker session in the background without blocking chat typing, sidebar navigation, or task switching', async () => {
+    const { bridge, first, repository, target, agentHost } = creationFixture()
+    const remoteOwner = { clientId: '00000000-0000-4000-8000-000000000099', machineName: 'DJEK5-Remote' }
+    const remoteWorker: AgentHostWorker = {
+      id: 'worker-djek5',
+      owner: remoteOwner,
+      state: 'connected',
+      hosts: [{ hostId: 'remote-host-1', name: 'Remote VS Code Host', available: true }],
+      workspaces: [{
+        id: 'remote-ws-1',
+        name: 'Shared project',
+        canSend: true,
+        taskState: 'available',
+        expectedRevision: 'a'.repeat(64),
+      }],
+    }
+    repository[first.id] = {
+      document: { schemaVersion: '2.1', bindings: { 'T-0002': [{ provider: 'agent-host', ...target }] } },
+      revision: 'a'.repeat(64),
+      localOwner: target.owner,
+    }
+    vi.mocked(agentHost.creationWorkers).mockResolvedValue([remoteWorker])
+    vi.mocked(agentHost.creations).mockResolvedValue([])
+    vi.mocked(bridge.getTaskCreationContext).mockResolvedValue({
+      workspaceId: first.id,
+      root: first.root,
+      members: [{ id: 'owner', name: 'Owner' }],
+      levels: [{ id: 'epic', title: 'Epic', rank: 0 }, { id: 'task', title: 'Task', rank: 1 }, { id: 'subtask', title: 'Subtask', rank: 2 }],
+      parents: [],
+      types: ['feature', 'bug', 'chore', 'spike', 'doc', 'ops'],
+      priorities: ['P0', 'P1', 'P2', 'P3'],
+      defaults: { owner: 'owner', level: 'task', type: 'feature', priority: 'P2' },
+    })
+
+    let resolveCreateTask!: (res: { state: WorkspaceState; taskId: string }) => void
+    vi.mocked(bridge.createTask).mockImplementation(
+      () => new Promise((resolve) => { resolveCreateTask = resolve }),
+    )
+
+    let resolveRemoteCreate!: (res: AgentHostCreation) => void
+    vi.mocked(agentHost.create).mockImplementation(
+      () => new Promise((resolve) => { resolveRemoteCreate = resolve }),
+    )
+
+    const user = userEvent.setup()
+    render(<App />)
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Open workspace folder' })).toBeEnabled())
+    await user.click(screen.getByRole('button', { name: 'Open workspace folder' }))
+
+    // 1. Trigger Create New Task -> modal closes immediately, UI is NOT inert, user keeps typing in T-0002 chat!
+    await user.keyboard('{Control>}n{/Control}')
+    const taskDialog = await screen.findByRole('dialog', { name: 'Create task' })
+    await waitFor(() => expect(bridge.getTaskCreationContext).toHaveBeenCalledWith(first.id))
+    await user.type(within(taskDialog).getByRole('textbox', { name: 'Task title' }), 'Async background task')
+    await user.click(within(taskDialog).getByRole('button', { name: 'Create task' }))
+
+    expect(screen.queryByRole('dialog', { name: 'Create task' })).not.toBeInTheDocument()
+    expect(document.querySelector('.workbench')).not.toHaveAttribute('inert')
+    expect(screen.getByRole('button', { name: 'Switch workspace folder' })).toBeEnabled()
+    expect(screen.getByText(/Creating task "Async background task"/)).toBeInTheDocument()
+
+    const composer = await screen.findByRole('textbox', { name: 'Message Agent Host' })
+    composer.focus()
+    await user.type(composer, 'Typing while task + git push run')
+    expect(composer).toHaveValue('Typing while task + git push run')
+
+    // Resolve createTask while user has focus in T-0002's composer -> adds T-0003 without stealing typing focus!
+    const createdTaskRecord = {
+      ...first.tasks[0],
+      id: 'T-0003',
+      title: 'Async background task',
+      documents: { readme: '# Async background task\n\nFree-form notes.', requirements: '# Async background task\n\nFree-form notes.', plan: null, checklist: null },
+    }
+    const updatedSnapshot: WorkspaceSnapshot = { ...first, tasks: [...first.tasks, createdTaskRecord] }
+    await act(async () => {
+      resolveCreateTask({ state: { current: updatedSnapshot, recent: [updatedSnapshot] }, taskId: 'T-0003' })
+    })
+    await waitFor(() => expect(screen.queryByText(/Creating task "Async background task"/)).not.toBeInTheDocument())
+    expect(composer).toHaveValue('Typing while task + git push run')
+    expect(screen.getByRole('tab', { name: 'Actual UI task' })).toHaveAttribute('aria-selected', 'true')
+
+    // 2. Switch to T-0003, start Create Remote New Session, then IMMEDIATELY close sidebar and switch back to T-0002 to keep typing!
+    await user.click(screen.getByRole('tab', { name: 'Async background task' }))
+    await user.click(screen.getByRole('button', { name: 'Agent Host sessions' }))
+    const sidebar = await screen.findByRole('complementary', { name: 'Agent Host sessions' })
+    await user.click(within(sidebar).getByRole('tab', { name: 'Create' }))
+
+    await waitFor(() => expect(within(sidebar).getByRole('combobox', { name: 'Remote worker' })).toBeEnabled())
+    await user.selectOptions(within(sidebar).getByRole('combobox', { name: 'Remote worker' }), 'worker-djek5')
+    await user.selectOptions(within(sidebar).getByRole('combobox', { name: 'Shared worker workspace' }), 'remote-ws-1')
+    await user.selectOptions(within(sidebar).getByRole('combobox', { name: 'Exact Agent Host' }), 'remote-host-1')
+    await user.click(within(sidebar).getByRole('button', { name: 'Create and assign to T-0003' }))
+
+    // Immediately close sidebar and switch back to T-0002 while remote SSH session creation is still pending!
+    expect(await screen.findByText(/Creating session on DJEK5-Remote for T-0003/)).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Switch workspace folder' })).toBeEnabled()
+    await user.click(within(sidebar).getByRole('button', { name: 'Hide session sidebar' }))
+    expect(screen.queryByRole('complementary', { name: 'Agent Host sessions' })).not.toBeInTheDocument()
+    await user.click(screen.getByRole('tab', { name: 'Actual UI task' }))
+
+    // Remote worker finishes creating the session in the background!
+    const remoteSession: AgentHostSession = {
+      sessionId: 'ahp-session:/remote-created-uuid',
+      chatId: 'ahp-chat://default/remote',
+      owner: remoteOwner,
+      title: 'Remote Copilot Chat',
+      provider: 'copilotcli',
+      updatedAt: new Date().toISOString(),
+      canSend: true,
+    }
+    const createdReq = vi.mocked(agentHost.create).mock.calls[0][0]
+    repository[first.id] = {
+      document: {
+        schemaVersion: '2.1',
+        bindings: {
+          'T-0002': [{ provider: 'agent-host', ...target }],
+          'T-0003': [{ provider: 'agent-host', sessionId: remoteSession.sessionId, chatId: remoteSession.chatId, owner: remoteOwner }],
+        },
+      },
+      revision: 'b'.repeat(64),
+      localOwner: target.owner,
+    }
+    await act(async () => {
+      resolveRemoteCreate({
+        ...createdReq,
+        state: 'ready',
+        session: remoteSession,
+      })
+    })
+
+    await waitFor(() => expect(screen.queryByText(/Creating session on DJEK5-Remote for T-0003/)).not.toBeInTheDocument())
+    // Switching back to T-0003 immediately connects to the newly created remote session!
+    await user.click(screen.getByRole('tab', { name: 'Async background task' }))
+    await waitFor(() => expect(agentHost.watch).toHaveBeenCalledWith({
+      sessionId: remoteSession.sessionId,
+      chatId: remoteSession.chatId,
+      owner: remoteOwner,
+    }))
+  })
 })

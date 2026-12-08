@@ -4,12 +4,17 @@ import { statusLabels, taskProgress } from '../../shared/tasks'
 import { Icon } from './Primitives'
 import { WorkspaceDocument } from './WorkspaceDocument'
 
-const tabs = ['Overview', 'Requirements', 'Plan', 'Checklist'] as const
+const legacyTabs = ['Overview', 'Requirements', 'Plan', 'Checklist'] as const
+const lightweightTabs = ['Overview', 'Document', 'Checklist'] as const
+type ViewerTab = typeof legacyTabs[number] | typeof lightweightTabs[number]
 
 type TaskViewerProps = { task: TaskRecord; onChat(): void; workspaceName?: string }
 
 const TaskViewerBody = memo(function TaskViewerBody({ task, onChat, workspaceName = 'Task Continuum' }: TaskViewerProps) {
-  const [tab, setTab] = useState<typeof tabs[number]>('Overview')
+  const isLightweight = task.documents?.readme !== undefined && task.documents.readme !== null
+  const tabs: readonly ViewerTab[] = isLightweight ? lightweightTabs : legacyTabs
+  const [rawTab, setTab] = useState<ViewerTab>('Overview')
+  const tab: ViewerTab = tabs.includes(rawTab) ? rawTab : 'Overview'
   const progress = taskProgress(task)
   const checked = task.checklist.filter((item) => item.done).length
 
@@ -41,6 +46,7 @@ const TaskViewerBody = memo(function TaskViewerBody({ task, onChat, workspaceNam
         <section className="next-action"><span className="next-action-icon"><Icon name="arrow-right" /></span><div><h2>Next action</h2><p>{task.nextAction}</p></div></section>
         <section className="document-section"><div className="section-heading"><h2>Acceptance criteria</h2><button type="button" className="text-button" onClick={() => setTab('Checklist')}>View all <Icon name="arrow-right" /></button></div>{checklist(3)}</section>
       </>}
+      {tab === 'Document' && <WorkspaceDocument source={task.documents?.readme ?? null} />}
       {tab === 'Requirements' && <WorkspaceDocument source={task.documents?.requirements ?? null} />}
       {tab === 'Plan' && <WorkspaceDocument source={task.documents?.plan ?? null} />}
       {tab === 'Checklist' && <section className="document-section"><h2>Acceptance checklist</h2><p>{checked} of {task.checklist.length} criteria checked.</p>{checklist()}{!task.checklist.length && <p className="muted">No acceptance criteria recorded.</p>}</section>}

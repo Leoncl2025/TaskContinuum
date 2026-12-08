@@ -140,32 +140,39 @@ export class WorkspaceStore {
     })
   }
 
-  createTask(value: unknown): Promise<CreateWorkspaceTaskResult> {
-    return this.update(async () => {
-      const request = createWorkspaceTaskRequestSchema.parse(value)
-      const workspace = this.repositoryWorkspace(request.workspaceId)
-      const created = createTaskDocuments(workspace.root, request.draft, { source: 'ui' })
-      let publicationError: string | undefined
+  async createTask(value: unknown): Promise<CreateWorkspaceTaskResult> {
+    const request = createWorkspaceTaskRequestSchema.parse(value)
+    const { workspace, created, initialState } = await this.update(async () => {
+      const current = this.repositoryWorkspace(request.workspaceId)
+      const createdFiles = createTaskDocuments(current.root, request.draft, { source: 'ui' })
       try {
-        const git = await GitReplica.open({
-          workspaceRoot: workspace.root, stateDirectory: join(this.stateDirectory, 'task-publication', workspace.id), prepare: false,
-        })
-        try { await git.publishCreatedTask(created.taskId, created.directory, created.files) }
-        finally { await git.close() }
+        const state = await this.open(current.root)
+        return { workspace: current, created: createdFiles, initialState: state }
       } catch (error) {
-        publicationError = `Task ${created.taskId} was created locally, but automatic Git publication did not complete. ${error instanceof Error ? error.message : 'Check repository access and publish the task in terminal Git.'} Do not create the task again.`
-      }
-      try {
-        const state = await this.open(workspace.root)
-        if (publicationError) {
-          state.warning = publicationError
-          this.state.warning = publicationError
-        }
-        return { state, taskId: created.taskId }
-      } catch (error) {
-        throw new Error(`Task ${created.taskId} was created at ${created.directory}, but the workspace could not be refreshed. Use Refresh workspace instead of creating it again. ${error instanceof Error ? error.message : 'Workspace history could not be saved.'}`)
+        throw new Error(`Task ${createdFiles.taskId} was created at ${createdFiles.directory}, but the workspace could not be refreshed. Use Refresh workspace instead of creating it again. ${error instanceof Error ? error.message : 'Workspace history could not be saved.'}`)
       }
     })
+    let publicationError: string | undefined
+    try {
+      const git = await GitReplica.open({
+        workspaceRoot: workspace.root, stateDirectory: join(this.stateDirectory, 'task-publication', workspace.id), prepare: false,
+      })
+      try { await git.publishCreatedTask(created.taskId, created.directory, created.files) }
+      finally { await git.close() }
+    } catch (error) {
+      publicationError = `Task ${created.taskId} was created locally, but automatic Git publication did not complete. ${error instanceof Error ? error.message : 'Check repository access and publish the task in terminal Git.'} Do not create the task again.`
+    }
+    if (!publicationError) return { state: initialState, taskId: created.taskId }
+    const state = await this.update(async () => {
+      if (this.state.current?.id === workspace.id) {
+        this.state.warning = publicationError
+        const next = structuredClone(this.state)
+        next.warning = publicationError
+        return next
+      }
+      return { ...initialState, warning: publicationError }
+    })
+    return { state, taskId: created.taskId }
   }
 
   getTaskAgentInstructions(value: unknown, cliPath?: string): Promise<string> {

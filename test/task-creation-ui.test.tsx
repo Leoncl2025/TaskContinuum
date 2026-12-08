@@ -90,18 +90,23 @@ describe('quick task creation', () => {
     expect(agent.createLocal).not.toHaveBeenCalled()
   })
 
-  it('retains input and does not duplicate a pending creation when submission is repeated', async () => {
+  it('closes the modal immediately without locking the workbench while createTask is pending, and surfaces background errors cleanly', async () => {
     const { bridge, user, dialog } = await setup()
     let fail!: (error: Error) => void
     vi.mocked(bridge.createTask).mockImplementationOnce(() => new Promise((_resolve, reject) => { fail = reject }))
     await user.type(within(dialog).getByRole('textbox', { name: 'Task title' }), 'Keep this title')
     await user.click(within(dialog).getByRole('button', { name: 'Create task' }))
-    fireEvent.submit(dialog.querySelector('form')!)
+
+    // Modal closed immediately (0ms), workbench is NOT inert, and background banner shows progress!
+    expect(screen.queryByRole('dialog', { name: 'Create task' })).not.toBeInTheDocument()
+    expect(document.querySelector('.workbench')).not.toHaveAttribute('inert')
+    expect(screen.getByRole('button', { name: 'New task repository' })).toBeEnabled()
+    expect(screen.getByText(/Creating task "Keep this title"/)).toBeInTheDocument()
     expect(bridge.createTask).toHaveBeenCalledOnce()
-    expect(within(dialog).getByRole('button', { name: 'Cancel' })).toBeDisabled()
+
     await act(async () => { fail(new Error('Task creation is already in progress.')) })
-    expect(await within(dialog).findByRole('alert')).toHaveTextContent('already in progress')
-    expect(within(dialog).getByRole('textbox', { name: 'Task title' })).toHaveValue('Keep this title')
+    expect(await screen.findByRole('alert')).toHaveTextContent('already in progress')
+    expect(screen.queryByText(/Creating task "Keep this title"/)).not.toBeInTheDocument()
     expect((await bridge.getState()).current?.tasks).toEqual([])
   })
 

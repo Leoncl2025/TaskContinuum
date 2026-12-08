@@ -4,7 +4,7 @@ import { link, lstat, mkdir, realpath, rm, writeFile } from 'node:fs/promises'
 import { devNull } from 'node:os'
 import { isAbsolute, join, resolve } from 'node:path'
 import { z } from 'zod'
-import { Config } from '../shared/taskDocuments/config'
+import { TASKCONTINUUM_CONFIG_PATH, workspaceConfigSchema } from '../shared/workspaceConfig'
 import { workspaceRepositoryNameLimit } from '../shared/workspace'
 import type { CreateWorkspaceRepositoryRequest, RepositoryCredentialHelper, WorkspaceDescriptor, WorkspaceRepositoryPushPlan, WorkspaceRepositoryStatus } from '../shared/workspace'
 
@@ -101,24 +101,20 @@ async function saveRecord(record: RepositoryRecord): Promise<void> {
 }
 
 function skeleton(name: string, owner: string): Record<string, string> {
-  const config = Config.parse({
-    schemaVersion: '1.0.0', workspace: name,
-    levels: ['epic', 'feature', 'story', 'task', 'subtask'].map((id, rank) => ({ id, rank, title: id[0].toUpperCase() + id.slice(1) })),
-    columns: [
-      { id: 'backlog', title: 'Backlog', statuses: ['backlog', 'analyzing', 'designing', 'ready'] },
-      { id: 'active', title: 'In progress', statuses: ['in-progress', 'in-review', 'blocked'] },
-      { id: 'done', title: 'Done', statuses: ['done', 'dropped'] },
-    ],
-    members: [{ id: 'owner', name: owner.slice(0, 60), kind: 'human' }],
-    bridge: { vscodeExtension: { enabled: false, autoInject: false }, sync: { defaultSources: [] } },
-  })
+  const raw = {
+    schemaVersion: '1.0' as const,
+    workspace: name,
+    paths: { tasks: 'tasks' },
+    members: [{ id: 'owner', name: owner.slice(0, 60), kind: 'human' as const }],
+  }
+  workspaceConfigSchema.parse(raw)
   return {
-    '.agentdesk/config.json': JSON.stringify(config, null, 2) + '\n',
+    [TASKCONTINUUM_CONFIG_PATH]: JSON.stringify(raw, null, 2) + '\n',
     'tasks/.gitkeep': '',
     '.gitignore': [
-      '/.agentdesk/index.json', '/.agentdesk/jobs/', '/.agentdesk/cache/', '/.agentdesk/logs/',
       '/.taskcontinuum/local/', '/.taskcontinuum/cache/', '/.taskcontinuum/runtime/', '/.taskcontinuum/logs/',
-      '/.taskcontinuum/*.local.json', '/.taskcontinuum/*.key', '/.runtime/',
+      '/.taskcontinuum/*.local.json', '/.taskcontinuum/*.key',
+      '/.agentdesk/index.json', '/.agentdesk/jobs/', '/.agentdesk/cache/', '/.agentdesk/logs/', '/.runtime/',
       '.env', '.env.*', '!.env.example', '*.log', '*.local', '*.tmp', '.DS_Store', 'Thumbs.db', '',
     ].join('\n'),
   }
@@ -215,7 +211,7 @@ export class WorkspaceRepositoryService {
       const gitIdentity = await directoryIdentity(join(root, '.git'))
       await this.git(root, ['init', '--quiet', '--initial-branch=main', '--template='])
       await assertDirectory(join(root, '.git'), gitIdentity)
-      await mkdir(join(root, '.agentdesk'))
+      await mkdir(join(root, '.taskcontinuum'))
       await mkdir(join(root, 'tasks'))
       const files = skeleton(request.name, name)
       for (const [path, content] of Object.entries(files)) {

@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import type { CreateWorkspaceRepositoryRequest, WorkspaceState } from '../shared/workspace'
-import type { CreateWorkspaceTaskRequest } from '../shared/taskCreation'
+import type { CreateWorkspaceTaskRequest, CreateWorkspaceTaskResult } from '../shared/taskCreation'
 
 export function useWorkspaces() {
   const bridge = window.workspace
@@ -9,11 +9,19 @@ export function useWorkspaces() {
   const [error, setError] = useState<string | null>(null)
   const mounted = useRef(false)
   const pending = useRef(Boolean(bridge))
+  const activeWorkspaceId = useRef<string | null>(null)
+  const backgroundTaskQueue = useRef<Promise<void>>(Promise.resolve())
+
+  function applyWorkspaceState(next: WorkspaceState): void {
+    activeWorkspaceId.current = next.current?.id ?? null
+    setState(next)
+    setError(next.warning ?? null)
+  }
 
   useEffect(() => {
     mounted.current = true
     void bridge?.getState().then((value) => {
-      if (mounted.current) { setState(value); setError(value.warning ?? null) }
+      if (mounted.current) applyWorkspaceState(value)
     }).catch((failure: unknown) => {
       if (mounted.current) setError(failure instanceof Error ? failure.message : 'The workspace could not be loaded.')
     }).finally(() => {
@@ -31,11 +39,32 @@ export function useWorkspaces() {
     try {
       const value = await action()
       const next = snapshot(value)
-      if (mounted.current && next) { setState(next); setError(next.warning ?? null) }
+      if (mounted.current && next) applyWorkspaceState(next)
       return value
     } finally {
       pending.current = false
       if (mounted.current) setBusy(false)
+    }
+  }
+
+  async function createTaskBackground(request: CreateWorkspaceTaskRequest): Promise<CreateWorkspaceTaskResult> {
+    const api = nativeBridge()
+    let outcome!: CreateWorkspaceTaskResult
+    const op = backgroundTaskQueue.current.then(async () => {
+      outcome = await api.createTask(request)
+      if (mounted.current && (activeWorkspaceId.current === request.workspaceId || activeWorkspaceId.current === null)) {
+        applyWorkspaceState(outcome.state)
+      }
+    })
+    backgroundTaskQueue.current = op.catch(() => undefined)
+    try {
+      await op
+      return outcome
+    } catch (failure) {
+      if (mounted.current && activeWorkspaceId.current === request.workspaceId) {
+        setError(failure instanceof Error ? failure.message : 'Task creation failed. Existing task files were retained.')
+      }
+      throw failure
     }
   }
 
@@ -58,6 +87,7 @@ export function useWorkspaces() {
     closeWorkspace: () => run(() => nativeBridge().closeWorkspace()),
     createRepository: (request: CreateWorkspaceRepositoryRequest) => change(() => nativeBridge().createRepository(request), (value) => value),
     createTask: (request: CreateWorkspaceTaskRequest) => change(() => nativeBridge().createTask(request), (value) => value.state),
+    createTaskBackground,
     refreshCreatedTasks: () => change(() => nativeBridge().refresh(), (value) => value),
   }
 }

@@ -105,7 +105,7 @@ export function RepositorySetup({ workspace, workspaces, onClose }: {
         <label className="form-field">Repository name<input value={name} onChange={(event) => setName(event.target.value)} required maxLength={workspaceRepositoryNameLimit} placeholder="my-tasks" spellCheck={false} autoComplete="off" /></label>
       </fieldset>
       {target && <p className="repository-path" aria-label="New repository location"><code>{target}</code></p>}
-      <p className="dialog-hint">Includes .agentdesk/config.json and an empty tasks folder. No tasks, conversations, or remote device settings are preloaded. GitHub is optional in the next step.</p>
+      <p className="dialog-hint">Includes .taskcontinuum/config.json and an empty tasks folder. No tasks, conversations, or remote device settings are preloaded. GitHub is optional in the next step.</p>
       {issue && <p className="repository-error" role="alert">{issue}</p>}
       <div className="dialog-actions"><button type="button" className="secondary-button" disabled={busy !== null} onClick={onClose}>Cancel</button><button type="submit" className="primary-button" disabled={busy !== null || workspaces.busy}>{busy === 'creating' ? 'Creating repository...' : 'Create repository'}</button></div>
     </form> : <>

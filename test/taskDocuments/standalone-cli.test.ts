@@ -22,33 +22,23 @@ it('runs the relocated checker without an AgentDesk checkout, tsx, or a product 
   await mkdir(join(product, 'scripts'), { recursive: true })
   await mkdir(join(product, 'src', 'main'), { recursive: true })
   await mkdir(join(product, 'src', 'shared'), { recursive: true })
-  await mkdir(join(workspace, '.agentdesk'), { recursive: true })
+  await mkdir(join(workspace, '.taskcontinuum'), { recursive: true })
   await mkdir(taskDirectory, { recursive: true })
   await cp(resolve('scripts', 'task-documents.mjs'), join(product, 'scripts', 'task-documents.mjs'))
   await cp(resolve('src'), join(product, 'src'), { recursive: true })
   await writeFile(join(product, 'package.json'), '{"private":true,"type":"module"}\n')
   // Only installed dependencies are shared; the relocated source has no sibling checkout.
   await symlink(resolve('node_modules'), join(product, 'node_modules'), process.platform === 'win32' ? 'junction' : 'dir')
-  await writeFile(join(workspace, '.agentdesk', 'config.json'), JSON.stringify(makeConfig()))
+  await writeFile(join(workspace, '.taskcontinuum', 'config.json'), JSON.stringify(makeConfig()))
   const taskFile = join(taskDirectory, 'task.json')
   const originalTask = `${JSON.stringify(makeTask({ id: 'T-0001' }), null, 2)}\n`
   await writeFile(taskFile, originalTask)
-  for (const [file, doc] of [
-    ['RequirementAnalysis.md', 'requirement-analysis'],
-    ['Plan.md', 'plan'],
-    ['Checklist.md', 'checklist'],
-  ]) {
-    await writeFile(join(taskDirectory, file), `---\ndoc: ${doc}\nupdated: "2026-09-14"\n---\n`)
-  }
+  await writeFile(join(taskDirectory, 'README.md'), '# Task T-0001\n')
 
   const commands = [
     ['validate'],
     ['validate', 'T-0001'],
-    ['scan', '--all'],
     ['check'],
-    ['schema:gen'],
-    ['schema:gen', '--check'],
-    ['reindex'],
   ]
   for (const command of commands) {
     const result = spawnSync(process.execPath, [join(product, 'scripts', 'task-documents.mjs'), ...command, '--root', workspace], {
@@ -86,14 +76,14 @@ it('runs the relocated checker without an AgentDesk checkout, tsx, or a product 
     expect(result.stderr).toContain('DOCUMENT_COMMAND_FAILED')
   }
   expect(await readFile(taskFile, 'utf8')).toBe(originalTask)
-  expect(await readdir(join(workspace, '.agentdesk', 'cache'))).toEqual([])
+  expect(await readdir(join(workspace, '.taskcontinuum', 'cache'))).toEqual([])
 }, 60000)
 
 it('serializes independent CLI processes through a workspace lock without colliding IDs', async () => {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'taskcon-create-processes-')))
   temporaryRoots.push(root)
-  await mkdir(join(root, '.agentdesk'))
-  await writeFile(join(root, '.agentdesk', 'config.json'), JSON.stringify(makeConfig()))
+  await mkdir(join(root, '.taskcontinuum'))
+  await writeFile(join(root, '.taskcontinuum', 'config.json'), JSON.stringify(makeConfig()))
   const script = resolve('scripts', 'task-documents.mjs')
   const launch = (title: string) => new Promise<{ status: number | null; stdout: string; stderr: string }>((resolveRun, reject) => {
     const child = spawn(process.execPath, [script, 'create', '--title', title, '--root', root], {
@@ -124,9 +114,7 @@ it('serializes independent CLI processes through a workspace lock without collid
   const directories = await readdir(join(root, 'tasks'))
   expect(directories).toHaveLength(2)
   for (const directory of directories) {
-    expect(await readdir(join(root, 'tasks', directory))).toContain('task.json')
-    expect(await readdir(join(root, 'tasks', directory, 'designs'))).toEqual([])
-    expect(await readdir(join(root, 'tasks', directory, 'ref'))).toEqual([])
+    expect((await readdir(join(root, 'tasks', directory))).sort()).toEqual(['README.md', 'task.json'])
   }
-  expect(await readdir(join(root, '.agentdesk', 'cache'))).toEqual([])
+  expect(await readdir(join(root, '.taskcontinuum', 'cache'))).toEqual([])
 }, 60000)

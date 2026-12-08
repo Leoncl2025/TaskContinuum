@@ -190,8 +190,38 @@ export function useSessionLinks(workspace: WorkspaceSnapshot | null) {
     }
   }
 
+  async function reloadBackground(): Promise<SessionLinksSnapshot | undefined> {
+    if (!workspace || !bridge) return undefined
+    const wsId = workspace.id
+    let loaded: SessionLinksSnapshot | undefined
+    const op = backgroundQueue.current.then(async () => {
+      for (let waitStep = 0; pending.current && waitStep < 50; waitStep++) {
+        await new Promise((resolve) => setTimeout(resolve, 40))
+      }
+      readGeneration.current += 1
+      pending.current = true
+      try {
+        loaded = await bridge.getSessionLinks(wsId)
+        if (mounted.current && activeWorkspaceIdRef.current === wsId) {
+          applySnapshot(loaded)
+          setError(null)
+        }
+      } catch (failure) {
+        if (mounted.current && activeWorkspaceIdRef.current === wsId) {
+          setError(failure instanceof Error ? failure.message : 'Repository session links could not be read.')
+        }
+      } finally {
+        pending.current = false
+        flushRefresh.current?.()
+      }
+    })
+    backgroundQueue.current = op.catch(() => undefined)
+    await op
+    return loaded
+  }
+
   return {
-    bindings, busy, error, attach, attachBackground, detach, reload, localOwner: snapshot?.localOwner,
+    bindings, busy, error, attach, attachBackground, detach, reload, reloadBackground, localOwner: snapshot?.localOwner,
     ready: !busy && !error && workspace !== null && snapshot !== null,
   }
 }

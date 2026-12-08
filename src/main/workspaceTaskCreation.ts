@@ -1,6 +1,6 @@
 import { existsSync } from 'node:fs'
-import { z } from 'zod/v3'
-import { TaskId } from '../shared/taskDocuments/common'
+import { z } from 'zod'
+import { taskIdSchema } from '../shared/workspaceConfig'
 import { taskCreationDraftSchema } from '../shared/taskCreation'
 import { MAX_CHAT_TEXT_LENGTH } from '../shared/chatAttachments'
 import type { TaskAgentInstructionsRequest, TaskCreationContext } from '../shared/taskCreation'
@@ -15,7 +15,7 @@ export const createWorkspaceTaskRequestSchema = z.object({
 export const taskAgentInstructionsRequestSchema = z.object({
   workspaceId,
   goal: z.string().trim().min(1, 'Describe the task you want the agent to create.').max(MAX_CHAT_TEXT_LENGTH),
-  parentId: TaskId.nullable().optional(),
+  parentId: taskIdSchema.nullable().optional(),
 }).strict()
 
 export function taskAgentInstructions(context: TaskCreationContext, request: TaskAgentInstructionsRequest, cliPath?: string): string {
@@ -23,7 +23,7 @@ export function taskAgentInstructions(context: TaskCreationContext, request: Tas
   if (request.parentId && !parent) throw new Error('The selected parent task no longer exists. Refresh the task list.')
   const draft = {
     title: 'A concise task title',
-    description: 'Requirements and desired outcome',
+    description: 'Free-form Markdown notes, background, design, or desired outcome',
     parentId: request.parentId ?? null,
     owner: context.defaults.owner,
     type: context.defaults.type,
@@ -34,9 +34,9 @@ export function taskAgentInstructions(context: TaskCreationContext, request: Tas
     ? [
       'The Task Continuum CLI is available here (requires Node.js 24):',
       `CLI script: ${JSON.stringify(cliPath)}`,
-      'To create files when requested, save the draft JSON under .agentdesk/cache/ in this workspace, then invoke Node with these separate arguments (quote for the terminal shell):',
-      JSON.stringify([cliPath, 'create', '--root', context.root, '--draft', '.agentdesk/cache/new-task-draft.json', '--actor', 'copilot']),
-      'The CLI allocates the ID and writes the complete canonical task directory. Use its returned taskId/directory; do not invent IDs or overwrite existing task folders.',
+      'To create files when requested, save the draft JSON under .taskcontinuum/cache/ in this workspace, then invoke Node with these separate arguments (quote for the terminal shell):',
+      JSON.stringify([cliPath, 'create', '--root', context.root, '--draft', '.taskcontinuum/cache/new-task-draft.json', '--actor', 'copilot']),
+      'The CLI allocates the ID and writes the lightweight task directory (task.json + free-form README.md). Use its returned taskId/directory; do not invent IDs or overwrite existing task folders.',
       'For multiple tasks, create each separately and report which succeeded. Do not blindly repeat a successful creation.',
     ]
     : ['This installation does not expose the source CLI. Return a JSON draft for review in the app; do not write incomplete task files by hand.']

@@ -1,6 +1,6 @@
 import type { TaskRecord } from './tasks'
 import type { SessionLinksSnapshot, UpdateSessionLink } from './sessionBindings'
-import type { Issue } from './taskDocuments/common'
+import type { WorkspaceDiagnostic } from './workspaceConfig'
 import type { CreateWorkspaceTaskRequest, CreateWorkspaceTaskResult, TaskAgentInstructionsRequest, WorkspaceTaskCreationContext } from './taskCreation'
 
 export interface WorkspaceDescriptor {
@@ -13,7 +13,7 @@ export interface WorkspaceDescriptor {
 export interface WorkspaceSnapshot extends WorkspaceDescriptor {
   tasks: TaskRecord[]
   warnings: string[]
-  diagnostics?: Array<Omit<Issue, 'code'> & { code: string; line?: number }>
+  diagnostics?: WorkspaceDiagnostic[]
   loadedAt: string
 }
 

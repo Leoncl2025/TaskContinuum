@@ -49,7 +49,7 @@ describe('selected and recent workspaces', () => {
   it('keeps the current workspace when a folder is invalid or a recent ID is untrusted', async () => {
     const { first, second, store } = await fixture()
     const initial = await store.openFolder(first)
-    await expect(store.openFolder(join(second, 'tasks'))).rejects.toThrow('AgentDesk workspace')
+    await expect(store.openFolder(join(second, 'tasks'))).rejects.toThrow('Task Continuum workspace')
     await expect(store.openRecent(second)).rejects.toThrow('recent list')
     expect((await store.getState()).current?.id).toBe(initial.current?.id)
     expect(await store.getCurrentRoot()).toBe(first)

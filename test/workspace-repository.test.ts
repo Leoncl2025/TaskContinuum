@@ -4,7 +4,7 @@ import { lstat, mkdir, readFile, readdir, rename, rm, symlink, writeFile } from 
 import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { Config } from '../src/shared/taskDocuments/config'
+import { workspaceConfigSchema } from '../src/shared/workspaceConfig'
 import { readTaskWorkspace } from '../src/main/workspaceReader'
 import { createWorkspaceRepositorySchema, repositoryPushRequestSchema, WorkspaceRepositoryService } from '../src/main/workspaceRepository'
 import { repositoryFixture } from './workspace-repository-fixture'
@@ -41,14 +41,12 @@ describe('local task repository creation', () => {
     expect(snapshot.tasks).toEqual([])
     expect(snapshot.warnings).toEqual([])
     expect(snapshot.diagnostics).toEqual([])
-    const config = Config.parse(JSON.parse(await readFile(join(root, '.agentdesk', 'config.json'), 'utf8')))
+    const config = workspaceConfigSchema.parse(JSON.parse(await readFile(join(root, '.taskcontinuum', 'config.json'), 'utf8')))
     expect(config.workspace).toBe('my-tasks')
     expect(config.members).toEqual([{ id: 'owner', name: 'Repository Fixture', kind: 'human' }])
-    expect(config.bridge.jobs.autoApply).toBe(false)
-    expect(config.bridge.sync.defaultSources).toEqual([])
     expect((await lstat(join(root, '.git'))).isDirectory()).toBe(true)
     expect(await fixture.git(root, 'branch', '--show-current')).toBe('main')
-    expect((await fixture.git(root, 'ls-tree', '-r', '--name-only', 'HEAD')).split(/\r?\n/)).toEqual(['.agentdesk/config.json', '.gitignore', 'tasks/.gitkeep'])
+    expect((await fixture.git(root, 'ls-tree', '-r', '--name-only', 'HEAD')).split(/\r?\n/)).toEqual(['.gitignore', '.taskcontinuum/config.json', 'tasks/.gitkeep'])
     expect(await fixture.git(root, 'log', '-1', '--format=%an <%ae>')).toBe('Repository Fixture <repository-fixture@example.invalid>')
     expect(await fixture.git(root, 'status', '--porcelain')).toBe('')
     expect(await fixture.git(root, 'remote')).toBe('')

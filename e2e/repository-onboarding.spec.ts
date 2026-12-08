@@ -110,7 +110,7 @@ test('starts empty, creates a separate task Git repository, and restores it afte
   expect(await git(root, 'remote')).toBe('')
   expect(await git(parent, 'branch', '--show-current')).toBe('parent-branch')
   expect(await readdir(join(root, 'tasks'))).toEqual(['.gitkeep'])
-  const config = await readFile(join(root, '.agentdesk', 'config.json'), 'utf8')
+  const config = await readFile(join(root, '.taskcontinuum', 'config.json'), 'utf8')
   expect(JSON.parse(config).workspace).toBe('task-notes')
 
   await app.close()
@@ -122,7 +122,7 @@ test('starts empty, creates a separate task Git repository, and restores it afte
 
   const clone = join(runtime, 'cloned-task-notes')
   await git(runtime, 'clone', '--no-hardlinks', '--', root, clone)
-  expect(await readFile(join(clone, '.agentdesk', 'config.json'), 'utf8')).toBe(config)
+  expect(await readFile(join(clone, '.taskcontinuum', 'config.json'), 'utf8')).toBe(config)
   await app.evaluate(({ dialog }, root) => {
     dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [root] })
   }, clone)
@@ -212,12 +212,15 @@ test('creates tasks from the quick form and a reviewed agent draft without a ses
   await dialog.getByRole('textbox', { name: 'Task title', exact: true }).fill('Implement sign-in')
   await dialog.getByRole('textbox', { name: 'Description (optional)' }).fill('Support the managed account flow.')
   await dialog.getByRole('button', { name: 'Create task', exact: true }).click()
+  await page.getByRole('button', { name: 'Toggle task details', exact: true }).click()
   await expect(page.getByRole('heading', { level: 1, name: 'Implement sign-in' })).toBeVisible()
+  await page.getByRole('tab', { name: 'Document', exact: true }).click()
+  await expect(page.getByText('Support the managed account flow.').last()).toBeVisible()
   expect((await page.evaluate(() => window.workspace!.getState())).current?.tasks.map((task) => task.id)).toEqual(['T-0001'])
   const folder = (await readdir(join(root, 'tasks'))).find((name) => name.startsWith('T-0001-'))!
   const task = JSON.parse(await readFile(join(root, 'tasks', folder, 'task.json'), 'utf8'))
   expect(task.status).toBe('backlog')
-  expect(await readFile(join(root, 'tasks', folder, 'RequirementAnalysis.md'), 'utf8')).toContain('Support the managed account flow.')
+  expect(await readFile(join(root, 'tasks', folder, 'README.md'), 'utf8')).toContain('Support the managed account flow.')
   expect(await git(root, 'rev-parse', 'HEAD')).toBe(initialHead)
   expect(await git(root, 'remote')).toBe('')
 

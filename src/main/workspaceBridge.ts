@@ -39,7 +39,7 @@ export function registerWorkspaceBridge(
   handleRead('state', async () => scheduleOpen(await store.getState()), requireReadWindow)
   handle('open-folder', async (window) => {
     const state = await store.getState()
-    const chosen = await dialog.showOpenDialog(window, { title: 'Open AgentDesk workspace', properties: ['openDirectory'], defaultPath: state.current?.root ?? process.cwd() })
+    const chosen = await dialog.showOpenDialog(window, { title: 'Open Task Continuum workspace', properties: ['openDirectory'], defaultPath: state.current?.root ?? process.cwd() })
     if (chosen.canceled || !chosen.filePaths[0]) return null
     return scheduleOpen(await store.openFolder(chosen.filePaths[0]))
   })

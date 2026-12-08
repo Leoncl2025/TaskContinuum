@@ -10,6 +10,11 @@ interface CreationControlsProps {
   taskId?: string
   taskReady: boolean
   disabled?: boolean
+  onDispatchCreate?(
+    request: AgentHostCreateRequest,
+    workerLabel: string,
+    isMounted: () => boolean,
+  ): Promise<AgentHostCreation>
   onCreated?(taskId: string, session: AgentHostSession): Promise<void>
 }
 
@@ -42,7 +47,7 @@ export function AgentHostCreationControls(props: CreationControlsProps) {
   return <CreationControls key={props.taskId ?? 'no-task'} {...props} />
 }
 
-function CreationControls({ taskId, taskReady, disabled = false, onCreated }: CreationControlsProps) {
+function CreationControls({ taskId, taskReady, disabled = false, onDispatchCreate, onCreated }: CreationControlsProps) {
   const bridge = window.agentHost
   const aliases = useMachineAliases()
   const supported = Boolean(bridge && ['creationWorkers', 'creations', 'create', 'creationStatus', 'bindCreation'].every((name) => typeof bridge[name as keyof typeof bridge] === 'function'))
@@ -201,12 +206,15 @@ function CreationControls({ taskId, taskReady, disabled = false, onCreated }: Cr
       ...(resolvedProvider && resolvedProvider !== 'copilotcli' ? { provider: resolvedProvider } : {}),
       expectedRevision: workspace.expectedRevision,
     }
+    const workerLabel = machineLabel(worker.owner, aliases)
     let completed = false
     await run(async (scope) => {
       const operation: AgentHostCreation = { ...request, state: 'creating' }
       save(operation)
       try {
-        const result = await bridge!.create(request)
+        const result = await (onDispatchCreate
+          ? onDispatchCreate(request, workerLabel, () => scope.active)
+          : bridge!.create(request))
         if (!scope.active) return
         if (!sameOperation(operation, result)) throw new Error('The response does not match the original creation operation.')
         save(result)

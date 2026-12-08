@@ -23,7 +23,7 @@ export interface TaskRecord {
   plan: string[]
   checklist: AcceptanceItem[]
   progress?: number
-  documents?: { requirements: string | null; plan: string | null; checklist: string | null }
+  documents?: { readme?: string | null; requirements: string | null; plan: string | null; checklist: string | null }
 }
 
 export const statusLabels: Record<TaskStatus, string> = {

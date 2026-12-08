@@ -1,6 +1,7 @@
 import { Fragment, useEffect, useId, useMemo, useRef, useState } from 'react'
 import { agentHostKey, agentProviderIcon, agentProviderLabel, inferAgentHostProvider } from '../../shared/agentHost'
 import type { AgentHostHistoryTransfer, AgentHostSession } from '../../shared/agentHost'
+import type { AgentHostCreateRequest, AgentHostCreation } from '../../shared/agentHostCreation'
 import type { GroupSessionId, GroupSessionRecord } from '../../shared/groupSessions'
 import { compareSessionNames, DEFAULT_SESSION_SORT_MODE, sessionBindingKey, sessionSortModes } from '../chat/sessionBindings'
 import type { SessionBinding, SessionBindings, SessionSortMode } from '../chat/sessionBindings'
@@ -72,6 +73,11 @@ interface Props {
   onSyncNow?(): Promise<void>
   onDetach?(binding: SessionBinding): Promise<void>
   onLink(session: AgentHostSession): Promise<void>
+  onDispatchCreate?(
+    request: AgentHostCreateRequest,
+    workerLabel: string,
+    isMounted: () => boolean,
+  ): Promise<AgentHostCreation>
   onCreated?(taskId: string, session: AgentHostSession): Promise<void>
   onDevices(): void
   onClose(): void
@@ -152,7 +158,7 @@ function SessionSortMenu({ count, groupCount = 0, modes = sessionSortModes, valu
   </div>
 }
 
-export function AgentHostSessionsSidebar({ taskId, taskTitle, taskReady = false, bindings = {}, groupSessions = [], orderedKeys, sessionLayout, sortMode, activeKey, popoutKeys, provisional = false, awaitingSyncCount = 0, expandSession, renameSession, renameGroupSession, localOwnerId, busy = false, initialView = 'current', cachedTitles, sessionTimestamps, historyTransfers, titleCacheError, onTitles, onSelect, onSelectGroupSession, onSplit, onPopOut, onCreateGroupSession, onManageGroupMembers, onRenameGroupSession, onDeleteGroupSession, onGroupSessionContextMenu, onEmptyAreaContextMenu, onSessionContextMenu, onRenameSession, onLayoutChange, onSortMode, onSyncNow, onDetach, onLink, onCreated, onDevices, onClose }: Props) {
+export function AgentHostSessionsSidebar({ taskId, taskTitle, taskReady = false, bindings = {}, groupSessions = [], orderedKeys, sessionLayout, sortMode, activeKey, popoutKeys, provisional = false, awaitingSyncCount = 0, expandSession, renameSession, renameGroupSession, localOwnerId, busy = false, initialView = 'current', cachedTitles, sessionTimestamps, historyTransfers, titleCacheError, onTitles, onSelect, onSelectGroupSession, onSplit, onPopOut, onCreateGroupSession, onManageGroupMembers, onRenameGroupSession, onDeleteGroupSession, onGroupSessionContextMenu, onEmptyAreaContextMenu, onSessionContextMenu, onRenameSession, onLayoutChange, onSortMode, onSyncNow, onDetach, onLink, onDispatchCreate, onCreated, onDevices, onClose }: Props) {
   const bridge = window.agentHost
   const aliases = useMachineAliases()
   const effectiveRenameRequest = renameGroupSession ?? renameSession
@@ -448,7 +454,7 @@ export function AgentHostSessionsSidebar({ taskId, taskTitle, taskReady = false,
           return <section key={agentHostKey(session)} className="ahp-catalog-item" aria-label={`Host session ${label}`}><div><strong><Icon name={agentProviderIcon(provider, session.sessionId)} /><span>{label}</span></strong><p className="muted" title={session.owner.machineName}>{providerText} · {machineLabel(session.owner, aliases)} / {session.canSend ? 'Read and send' : 'Read only'}</p><span className="muted ahp-session-id">{session.sessionId}</span>{exactAssigned ? <p className="muted">Linked to {exactAssigned}</p> : canPromoteSubChat ? <p className="muted">Sub-chat in {parentAssigned} · Link as independent session</p> : parentAssigned && <p className="muted">Linked to {parentAssigned}</p>}</div><IconButton icon="link" label={`Link ${label} to ${taskId ?? 'task'}`} disabled={loading || operating || busy || !taskReady || awaitingSyncCount > 0 || !taskId || linkBlockedByExisting} onClick={() => { void run(async () => { await onLink(session); setView('current') }) }} /></section>
         })}
       </>}
-      {view === 'create' && <AgentHostCreationControls taskId={taskId} taskReady={taskReady && awaitingSyncCount === 0} disabled={operating || busy} onCreated={created} />}
+      {view === 'create' && <AgentHostCreationControls taskId={taskId} taskReady={taskReady && awaitingSyncCount === 0} disabled={operating || busy} onDispatchCreate={onDispatchCreate} onCreated={created} />}
     </div>
   </aside>
 }

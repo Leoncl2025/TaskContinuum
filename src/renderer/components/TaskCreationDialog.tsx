@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { taskCreationDraftSchema } from '../../shared/taskCreation'
-import type { WorkspaceTaskCreationContext } from '../../shared/taskCreation'
+import type { CreateWorkspaceTaskRequest, WorkspaceTaskCreationContext } from '../../shared/taskCreation'
 import type { WorkspaceSnapshot } from '../../shared/workspace'
 import type { useWorkspaces } from '../useWorkspaces'
 import { Dialog, Icon } from './Primitives'
@@ -8,10 +8,11 @@ import '../task-creation.css'
 
 export type TaskCreationMode = 'form' | 'agent'
 
-export function TaskCreationDialog({ workspace, workspaces, initialMode, onCreated, onAgent, onClose }: {
+export function TaskCreationDialog({ workspace, workspaces, initialMode, onSubmitBackground, onCreated, onAgent, onClose }: {
   workspace: WorkspaceSnapshot
   workspaces: ReturnType<typeof useWorkspaces>
   initialMode: 'form' | 'draft'
+  onSubmitBackground?(request: CreateWorkspaceTaskRequest): void
   onCreated(taskId: string): void
   onAgent(): void
   onClose(): void
@@ -81,6 +82,37 @@ export function TaskCreationDialog({ workspace, workspaces, initialMode, onCreat
     }
   }
 
+  function submitForm(): void {
+    if (pending.current) return
+    setError('')
+    setNotice('')
+    try {
+      if (!context || changed) throw new Error('Refresh workspace options before creating a task.')
+      const draft = taskCreationDraftSchema.parse({
+        title,
+        description,
+        parentId: parentId || null,
+        owner: owner || context.defaults.owner,
+        type: type || context.defaults.type,
+        priority: priority || context.defaults.priority,
+        ...(level ? { level } : {}),
+        ...(slug ? { slug } : {}),
+        acceptance: acceptance.split(/\r?\n/).map((line) => line.trim()).filter(Boolean),
+      })
+      if (onSubmitBackground) {
+        pending.current = true
+        onSubmitBackground({ workspaceId: workspace.id, draft })
+        return
+      }
+      void run('creating', async () => {
+        const created = await workspaces.createTask({ workspaceId: workspace.id, draft })
+        onCreated(created.taskId)
+      })
+    } catch (failure) {
+      setError(failure instanceof Error ? failure.message : 'The task draft is invalid.')
+    }
+  }
+
   const parentPicker = <label className="form-field">Parent task (optional)<select value={parentId} onChange={(event) => { setParentId(event.target.value); setLevel('') }} disabled={!context || locked || changed}>
     <option value="">No parent</option>
     {context?.parents.map((task) => <option key={task.id} value={task.id}>{task.id} - {task.title}</option>)}
@@ -99,21 +131,7 @@ export function TaskCreationDialog({ workspace, workspaces, initialMode, onCreat
     {notice && <p className="task-create-notice" role="status">{notice}</p>}
     {mode === 'form' ? <form onSubmit={(event) => {
       event.preventDefault()
-      void run('creating', async () => {
-        if (!context || changed) throw new Error('Refresh workspace options before creating a task.')
-        const draft = taskCreationDraftSchema.parse({
-          title, description,
-          parentId: parentId || null,
-          owner: owner || context.defaults.owner,
-          type: type || context.defaults.type,
-          priority: priority || context.defaults.priority,
-          ...(level ? { level } : {}),
-          ...(slug ? { slug } : {}),
-          acceptance: acceptance.split(/\r?\n/).map((line) => line.trim()).filter(Boolean),
-        })
-        const created = await workspaces.createTask({ workspaceId: workspace.id, draft })
-        onCreated(created.taskId)
-      })
+      submitForm()
     }}>
       <fieldset disabled={busy !== null || changed} className="task-create-fields">
         <label className="form-field">Task title<input value={title} onChange={(event) => setTitle(event.target.value)} required maxLength={120} placeholder="What needs to get done?" autoFocus /></label>
