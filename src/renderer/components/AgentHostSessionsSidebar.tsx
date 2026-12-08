@@ -433,8 +433,19 @@ export function AgentHostSessionsSidebar({ taskId, taskTitle, taskReady = false,
           const label = cachedTitles?.[agentHostKey(session)] ?? session.title
           const provider = inferAgentHostProvider(session.sessionId, session.provider)
           const providerText = agentProviderLabel(provider, session.sessionId)
-          const assigned = Object.entries(bindings).find(([, members]) => members.some((member) => member.owner.clientId === session.owner.clientId && member.id === session.sessionId))?.[0]
-          return <section key={agentHostKey(session)} className="ahp-catalog-item" aria-label={`Host session ${label}`}><div><strong><Icon name={agentProviderIcon(provider, session.sessionId)} /><span>{label}</span></strong><p className="muted" title={session.owner.machineName}>{providerText} · {machineLabel(session.owner, aliases)} / {session.canSend ? 'Read and send' : 'Read only'}</p><span className="muted ahp-session-id">{session.sessionId}</span>{assigned && <p className="muted">Linked to {assigned}</p>}</div><IconButton icon="link" label={`Link ${label} to ${taskId ?? 'task'}`} disabled={loading || operating || busy || !taskReady || awaitingSyncCount > 0 || !taskId || Boolean(assigned && assigned !== taskId)} onClick={() => { void run(async () => { await onLink(session); setView('current') }) }} /></section>
+          const exactAssigned = Object.entries(bindings).find(([, members]) =>
+            members.some((member) =>
+              member.owner.clientId === session.owner.clientId
+              && member.id === session.sessionId
+              && member.agentHost.chatId === session.chatId,
+            ),
+          )?.[0]
+          const parentAssigned = exactAssigned ?? Object.entries(bindings).find(([, members]) =>
+            members.some((member) => member.owner.clientId === session.owner.clientId && member.id === session.sessionId),
+          )?.[0]
+          const canPromoteSubChat = !exactAssigned && Boolean(parentAssigned && session.movable && session.canSend && window.agentHost?.promoteChat)
+          const linkBlockedByExisting = Boolean(parentAssigned && !canPromoteSubChat && (!exactAssigned || exactAssigned !== taskId))
+          return <section key={agentHostKey(session)} className="ahp-catalog-item" aria-label={`Host session ${label}`}><div><strong><Icon name={agentProviderIcon(provider, session.sessionId)} /><span>{label}</span></strong><p className="muted" title={session.owner.machineName}>{providerText} · {machineLabel(session.owner, aliases)} / {session.canSend ? 'Read and send' : 'Read only'}</p><span className="muted ahp-session-id">{session.sessionId}</span>{exactAssigned ? <p className="muted">Linked to {exactAssigned}</p> : canPromoteSubChat ? <p className="muted">Sub-chat in {parentAssigned} · Link as independent session</p> : parentAssigned && <p className="muted">Linked to {parentAssigned}</p>}</div><IconButton icon="link" label={`Link ${label} to ${taskId ?? 'task'}`} disabled={loading || operating || busy || !taskReady || awaitingSyncCount > 0 || !taskId || linkBlockedByExisting} onClick={() => { void run(async () => { await onLink(session); setView('current') }) }} /></section>
         })}
       </>}
       {view === 'create' && <AgentHostCreationControls taskId={taskId} taskReady={taskReady && awaitingSyncCount === 0} disabled={operating || busy} onCreated={created} />}

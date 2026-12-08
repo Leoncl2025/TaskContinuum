@@ -188,6 +188,7 @@ function Workbench({ workspaces, updates, updateSafetyError, repositorySetupOpen
   const [fullScreen, setFullScreen] = useState(false)
   const [desktopError, setDesktopError] = useState(false)
   const [actionError, setActionError] = useState<string | null>(null)
+  const [activeForks, setActiveForks] = useState<Array<{ id: string; label: string; targetTaskId: string }>>([])
   const compact = useSyncExternalStore(subscribeCompact, isCompact, () => false)
 
   const task = tasks.find((item) => item.id === selectedId)
@@ -881,14 +882,97 @@ function Workbench({ workspaces, updates, updateSafetyError, repositorySetupOpen
     const taskId = targetTask.id
     const scope = creationLifetime.current
     const sessionView = sessionViewLifetime.current
-    const binding = { id: session.sessionId, title: session.title, owner: session.owner, agentHost: { sessionId: session.sessionId, chatId: session.chatId, owner: session.owner } }
-    const existing = Object.entries(bindings).find(([, members]) => members.some((current) => current.id === binding.id && current.owner.clientId === binding.owner.clientId))?.[0]
-    if (existing && existing !== taskId) throw new Error(`This session is already linked to ${existing}. Detach it there before moving it.`)
+    const exactBoundTask = Object.entries(bindings).find(([, members]) =>
+      members.some((current) =>
+        current.id === session.sessionId
+        && current.owner.clientId === session.owner.clientId
+        && current.agentHost.chatId === session.chatId,
+      ),
+    )?.[0]
+    const parentBoundTask = exactBoundTask ?? Object.entries(bindings).find(([, members]) =>
+      members.some((current) => current.id === session.sessionId && current.owner.clientId === session.owner.clientId),
+    )?.[0]
+
+    let effectiveSession = session
+    if (parentBoundTask && !exactBoundTask) {
+      if (session.movable && window.agentHost?.promoteChat) {
+        effectiveSession = await window.agentHost.promoteChat(
+          { sessionId: session.sessionId, chatId: session.chatId, owner: session.owner },
+          taskId,
+        )
+        sessionTitles.remember([effectiveSession])
+      } else {
+        throw new Error(`This session is already linked to ${parentBoundTask}. Fork it or detach it there before moving it.`)
+      }
+    } else if (exactBoundTask && exactBoundTask !== taskId) {
+      throw new Error(`This session is already linked to ${exactBoundTask}. Detach it there before moving it.`)
+    }
+
+    const binding = {
+      id: effectiveSession.sessionId,
+      title: effectiveSession.title,
+      owner: effectiveSession.owner,
+      agentHost: { sessionId: effectiveSession.sessionId, chatId: effectiveSession.chatId, owner: effectiveSession.owner },
+    }
     await links.attach(taskId, binding)
     if (!scope.active) throw new Error('The original workspace was closed. Reopen it to view the saved session link.')
     setAgentHostRevision((value) => value + 1)
     setActionError(null)
     if (sessionView.active && currentTaskId.current === taskId) selectSession(taskId, binding)
+  }
+
+  function forkSessionToTask(_sourceTaskId: string, binding: SessionBinding, destinationTaskId: string): void {
+    const forkApi = window.agentHost?.forkSession
+    if (!workspace || !forkApi) {
+      setActionError('Forking sessions requires an active desktop workspace and Agent Host bridge.')
+      return
+    }
+    if (!tasks.some((item) => item.id === destinationTaskId)) {
+      setActionError(`Task ${destinationTaskId} does not exist in this workspace.`)
+      return
+    }
+    const sourceKey = agentHostKey(binding.agentHost)
+    const baseLabel = sessionTitles.customTitles[sourceKey]
+      || sessionTitles.titles[sourceKey]
+      || (binding.title !== 'Agent Host' ? binding.title : binding.id)
+    const forkTitle = `${baseLabel} (Fork)`.slice(0, 200)
+    const jobId = crypto.randomUUID()
+    const scope = creationLifetime.current
+    setActionError(null)
+    setActiveForks((prev) => [...prev, { id: jobId, label: baseLabel, targetTaskId: destinationTaskId }])
+
+    void (async () => {
+      try {
+        const forked = await forkApi(binding.agentHost, destinationTaskId, forkTitle)
+        if (!scope.active) return
+        sessionTitles.remember([forked])
+        const forkedBinding: SessionBinding = {
+          id: forked.sessionId,
+          title: forked.title,
+          owner: forked.owner,
+          ownerIsRemote: forked.owner.clientId !== links.localOwner?.clientId,
+          agentHost: { sessionId: forked.sessionId, chatId: forked.chatId, owner: forked.owner },
+        }
+        await links.attachBackground(destinationTaskId, forkedBinding)
+        if (!scope.active) return
+        const forkedKey = sessionBindingKey(forkedBinding)
+        selection.rememberDefaultSession(destinationTaskId, forkedKey)
+        setAgentHostRevision((value) => value + 1)
+        const activeEl = document.activeElement
+        const userTyping = activeEl instanceof HTMLTextAreaElement || activeEl instanceof HTMLInputElement
+        if (currentTaskId.current === destinationTaskId && !userTyping) {
+          selectSession(destinationTaskId, forkedBinding)
+        }
+      } catch (failure) {
+        if (scope.active) {
+          setActionError(failure instanceof Error ? failure.message : 'The session could not be forked.')
+        }
+      } finally {
+        if (scope.active) {
+          setActiveForks((prev) => prev.filter((entry) => entry.id !== jobId))
+        }
+      }
+    })()
   }
 
   async function agentHostCreated(taskId: string, session: AgentHostSession): Promise<void> {
@@ -973,6 +1057,16 @@ function Workbench({ workspaces, updates, updateSafetyError, repositorySetupOpen
     {selection.error && <div className="copilot-banner copilot-error" role="alert"><Icon name="error" /><span>{selection.error}</span><IconButton icon="close" label="Dismiss selection memory error" onClick={selection.dismissError} /></div>}
     {machineAliasesError && dialog !== 'remote-devices' && <div className="copilot-banner copilot-error" role="alert"><Icon name="error" /><span>{machineAliasesError}</span><IconButton icon="refresh" label="Reload workspace machine aliases" onClick={() => { void refreshMachineAliases() }} /></div>}
     {groupSessions.error && <div className="copilot-banner copilot-error" role="alert"><Icon name="error" /><span>{groupSessions.error}</span><IconButton icon="close" label="Dismiss group session error" onClick={groupSessions.dismissError} /></div>}
+    {activeForks.length > 0 && (
+      <div className="copilot-banner" role="status" aria-live="polite">
+        <Icon name="loading" className="codicon-modifier-spin" />
+        <span>
+          {activeForks.length === 1
+            ? `Forking "${activeForks[0].label}" to ${activeForks[0].targetTaskId}...`
+            : `Forking ${activeForks.length} sessions in the background...`}
+        </span>
+      </div>
+    )}
     {connectionError && <div className="copilot-banner copilot-error" role="alert"><Icon name="error" /><span>{connectionError}</span>{links.error ? <IconButton icon="refresh" label="Reload session links" disabled={links.busy || sessionBusy} onClick={() => { setActionError(null); void links.reload() }} /> : <IconButton icon="close" label="Dismiss Agent Host error" onClick={() => setActionError(null)} />}</div>}
     <WorkbenchBody layout={layout}>
       <nav className="activity-bar" aria-label="Workbench navigation">
@@ -1121,6 +1215,7 @@ function Workbench({ workspaces, updates, updateSafetyError, repositorySetupOpen
                   restoredDrafts={restoredDrafts}
                   onTitles={sessionTitles.remember}
                   onRenameSession={sessionTitles.rename}
+                  onForkSession={window.agentHost?.forkSession ? forkSessionToTask : undefined}
                   onCreateGroupSession={groupSessions.available ? openCreateGroupDialog : undefined}
                   onManageGroupMembers={groupSessions.available ? openManageGroupDialog : undefined}
                   onRenameGroupSession={groupSessions.available ? groupSessions.rename : undefined}
@@ -1196,6 +1291,10 @@ function Workbench({ workspaces, updates, updateSafetyError, repositorySetupOpen
       splitOrientation={sidebarParentSplit?.orientation ?? 'horizontal'}
       canSwap={Boolean(sidebarParentSplit)}
       allowOpenWindow={!sidebarContextMenu.groupSession}
+      forkTasks={tasks}
+      onForkSession={sidebarContextMenu.binding && window.agentHost?.forkSession
+        ? (destTaskId) => forkSessionToTask(sidebarContextMenu.taskId, sidebarContextMenu.binding!, destTaskId)
+        : undefined}
       onCreateGroupSession={groupSessions.available ? () => openCreateGroupDialog(sidebarContextMenu.taskId, sidebarContextMenu.binding) : undefined}
       onManageGroupMembers={sidebarContextMenu.manageMembers}
       onDeleteGroupSession={sidebarContextMenu.deleteGroup}

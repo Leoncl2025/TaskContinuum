@@ -455,11 +455,15 @@ export class AgentHostRegistry {
                 if (Array.isArray(summaryChats) && typeof summaryModifiedAt === 'string' && summaryModifiedAt) {
                   try {
                     const converted: AgentHostSession[] = []
-                    for (const rawChat of summaryChats) {
+                    for (let chatIndex = 0; chatIndex < summaryChats.length; chatIndex++) {
+                      const rawChat = summaryChats[chatIndex]
                       if (!rawChat || typeof rawChat !== 'object') throw new Error('Invalid summary chat entry.')
-                      const chat = rawChat as { resource?: unknown; title?: unknown; interactivity?: unknown; modifiedAt?: unknown }
+                      const chat = rawChat as { resource?: unknown; title?: unknown; interactivity?: unknown; modifiedAt?: unknown; movable?: unknown }
                       if (chat.interactivity === 'hidden') continue
                       const updatedAt = typeof chat.modifiedAt === 'string' && chat.modifiedAt ? chat.modifiedAt : summaryModifiedAt
+                      const inferredMovable = typeof chat.movable === 'boolean'
+                        ? chat.movable
+                        : (summaryChats.length > 1 && chatIndex > 0 && typeof chat.resource === 'string' && !chat.resource.startsWith('ahp-chat://default/'))
                       converted.push(agentHostSessionSchema.parse({
                         sessionId: item.resource,
                         chatId: chat.resource,
@@ -469,6 +473,7 @@ export class AgentHostRegistry {
                         updatedAt,
                         ...(typeof summaryCreatedAt === 'string' && summaryCreatedAt ? { createdAt: summaryCreatedAt.slice(0, 100) } : {}),
                         canSend: chat.interactivity !== 'read-only',
+                        ...(inferredMovable ? { movable: true } : {}),
                       }))
                     }
                     return { converted, skipped: false, cleanupFailed: false }
@@ -498,6 +503,7 @@ export class AgentHostRegistry {
                       updatedAt: chat.modifiedAt,
                       ...(typeof summaryCreatedAt === 'string' && summaryCreatedAt ? { createdAt: summaryCreatedAt.slice(0, 100) } : {}),
                       canSend: chat.interactivity !== 'read-only',
+                      ...(chat.movable ? { movable: true } : {}),
                     }))
                   }
                 } catch {
@@ -715,8 +721,243 @@ export class AgentHostRegistry {
       const state = connection.snapshot(target.sessionId).state as SessionState
       if (!isSupportedAgentHostProvider(state.provider)) throw new Error('This build supports Copilot and Codex Agent Host sessions only.')
       const chat = connection.view.chat!
-      return agentHostSessionSchema.parse({ ...target, title: (chat.title || state.title || 'Untitled chat').slice(0, 2000), provider: state.provider, updatedAt: chat.modifiedAt, canSend: chat.interactivity !== 'read-only' && chat.interactivity !== 'hidden' })
+      const summary = state.chats?.find((entry) => entry.resource === target.chatId)
+      const movable = Boolean(chat.movable || summary?.movable)
+      return agentHostSessionSchema.parse({
+        ...target,
+        title: (chat.title || state.title || 'Untitled chat').slice(0, 2000),
+        provider: state.provider,
+        updatedAt: chat.modifiedAt,
+        canSend: chat.interactivity !== 'read-only' && chat.interactivity !== 'hidden',
+        ...(movable ? { movable: true } : {}),
+      })
     } finally { release() }
+  }
+
+  async promoteChat(rawTarget: AgentHostTarget, signal = AbortSignal.timeout(20_000)): Promise<AgentHostSession> {
+    const target = agentHostTargetSchema.parse(rawTarget)
+    const owner = await this.owner()
+    if (target.owner.clientId !== owner.clientId) {
+      throw new Error('The Agent Host belongs to a different execution device.')
+    }
+    if (target.sessionId.startsWith('codex:/')) {
+      return this.describe(target)
+    }
+    const endpoints = await discoverAgentHosts(this.discovery)
+    const endpoint = await this.resolveEndpoint(target, endpoints, signal)
+    const probe = await this.creationClient(endpoint.instanceId, signal, endpoint)
+    try {
+      const sessionSub = await probe.client.request('subscribe', { channel: target.sessionId })
+      const state = sessionSub.snapshot?.state as SessionState | undefined
+      if (sessionSub.snapshot?.resource !== target.sessionId || !isSupportedAgentHostProvider(state?.provider) || !Array.isArray(state.chats)) {
+        throw new Error('The source Agent Host session could not be verified.')
+      }
+      const chatEntry = state.chats.find((item) => item.resource === target.chatId && item.interactivity !== 'hidden')
+      if (!chatEntry || chatEntry.interactivity === 'read-only') {
+        throw new Error('The selected chat is unavailable or read-only.')
+      }
+      if (state.chats.length === 1 && !chatEntry.movable) {
+        return this.describe(target)
+      }
+      if (chatEntry.movable === false) {
+        throw new Error('This chat is the primary chat of its session and cannot be detached as an independent session. Use Fork Session instead.')
+      }
+      const moveRes = await probe.client.request('moveChat', {
+        channel: target.chatId,
+        destination: { kind: 'newSession' as never },
+      }) as { session?: unknown } | undefined
+      const newSessionId = agentHostSessionIdSchema.parse(moveRes?.session)
+      const movedSub = await probe.client.request('subscribe', { channel: newSessionId })
+      const movedState = movedSub.snapshot?.state as SessionState | undefined
+      const movedChat = movedState?.chats?.find((item) => item.resource === target.chatId && item.interactivity !== 'hidden')
+      if (movedSub.snapshot?.resource !== newSessionId || !movedChat) {
+        throw new Error('The promoted session could not be verified on the Agent Host.')
+      }
+      const localConnection = await this.connection({ sessionId: newSessionId, chatId: target.chatId, owner })
+      const release = localConnection.retain()
+      try { await localConnection.open() } finally { release() }
+      return agentHostSessionSchema.parse({
+        sessionId: newSessionId,
+        chatId: target.chatId,
+        owner,
+        title: (movedChat.title || chatEntry.title || state.title || 'Untitled chat').slice(0, 2000),
+        provider: state.provider,
+        updatedAt: movedChat.modifiedAt,
+        canSend: movedChat.interactivity !== 'read-only',
+      })
+    } finally {
+      await probe.close()
+    }
+  }
+
+  async forkSession(
+    rawSourceTarget: AgentHostTarget,
+    requestedTitle?: string,
+    signal = AbortSignal.timeout(30_000),
+  ): Promise<AgentHostSession> {
+    const sourceTarget = agentHostTargetSchema.parse(rawSourceTarget)
+    const owner = await this.owner()
+    if (sourceTarget.owner.clientId !== owner.clientId) {
+      throw new Error('The Agent Host belongs to a different execution device.')
+    }
+
+    if (this.codexHost && await this.canConnectViaCodexHost(sourceTarget, signal)) {
+      const forked = await this.codexHost.forkSession(sourceTarget.sessionId, requestedTitle, signal)
+      const localConnection = await this.connection({ sessionId: forked.sessionId, chatId: forked.chatId, owner })
+      const release = localConnection.retain()
+      try { await localConnection.open() } finally { release() }
+      return agentHostSessionSchema.parse({
+        sessionId: forked.sessionId,
+        chatId: forked.chatId,
+        owner,
+        title: forked.title,
+        provider: 'codex',
+        updatedAt: forked.updatedAt,
+        createdAt: forked.createdAt,
+        canSend: true,
+      })
+    }
+
+    const endpoints = await discoverAgentHosts(this.discovery)
+    const endpoint = await this.resolveEndpoint(sourceTarget, endpoints, signal)
+    const probe = await this.creationClient(endpoint.instanceId, signal, endpoint)
+    try {
+      const [sessionSub, chatSub] = await Promise.all([
+        probe.client.request('subscribe', { channel: sourceTarget.sessionId }),
+        probe.client.request('subscribe', { channel: sourceTarget.chatId }),
+      ])
+      const sessionState = sessionSub.snapshot?.state as SessionState | undefined
+      const chatState = chatSub.snapshot?.state as {
+        resource?: string
+        title?: string
+        interactivity?: string
+        modifiedAt?: string
+        turns?: Array<{ id: string; state?: string }>
+        turnsNextCursor?: string
+        workingDirectories?: string[]
+      } | undefined
+      if (
+        sessionSub.snapshot?.resource !== sourceTarget.sessionId
+        || !isSupportedAgentHostProvider(sessionState?.provider)
+        || chatSub.snapshot?.resource !== sourceTarget.chatId
+        || !chatState
+      ) {
+        throw new Error('The source Agent Host chat could not be verified.')
+      }
+
+      const baseTitle = chatState.title || sessionState.title || 'Chat'
+      const forkTitle = (requestedTitle?.trim() || `${baseTitle} (Fork)`).slice(0, 200)
+
+      // Locate latest completed turn in the source chat (paging older history if needed).
+      let turns = Array.isArray(chatState.turns) ? chatState.turns : []
+      let latestCompletedTurn = [...turns].reverse().find((t) => t.state !== 'cancelled' && t.state !== 'error')
+      let cursor = chatState.turnsNextCursor
+      for (let page = 0; !latestCompletedTurn && cursor && page < 4; page++) {
+        await probe.client.request('fetchTurns', { channel: sourceTarget.chatId, cursor })
+        const refreshed = await probe.client.request('subscribe', { channel: sourceTarget.chatId })
+        const refreshedChat = refreshed.snapshot?.state as typeof chatState
+        turns = Array.isArray(refreshedChat?.turns) ? refreshedChat.turns : []
+        latestCompletedTurn = [...turns].reverse().find((t) => t.state !== 'cancelled' && t.state !== 'error')
+        if (!refreshedChat?.turnsNextCursor || refreshedChat.turnsNextCursor === cursor) break
+        cursor = refreshedChat.turnsNextCursor
+      }
+
+      if (!latestCompletedTurn) {
+        // Source session has 0 completed turns yet — create a fresh independent session on the same Host & working directory.
+        const freshSessionId = `ahp-session:/${randomUUID()}`
+        const workingDirs = chatState.workingDirectories?.length
+          ? [chatState.workingDirectories[0]]
+          : sessionState.workingDirectories?.length
+            ? [sessionState.workingDirectories[0]]
+            : undefined
+        await probe.client.request('createSession', {
+          channel: freshSessionId,
+          provider: sessionState.provider,
+          ...(workingDirs ? { workingDirectories: workingDirs } : {}),
+        })
+        const createdSub = await probe.client.request('subscribe', { channel: freshSessionId })
+        const createdState = createdSub.snapshot?.state as SessionState | undefined
+        const freshChatId = createdState?.defaultChat ?? createdState?.chats?.[0]?.resource
+        if (!freshChatId) {
+          throw new Error('The forked session has no default chat.')
+        }
+        try {
+          probe.client.dispatch(freshSessionId, {
+            type: 'session/titleChanged',
+            title: forkTitle,
+          } as never)
+        } catch {
+          // Best-effort title update on 0-turn session.
+        }
+        const now = new Date().toISOString()
+        const localConnection = await this.connection({ sessionId: freshSessionId, chatId: freshChatId, owner })
+        const release = localConnection.retain()
+        try { await localConnection.open() } finally { release() }
+        return agentHostSessionSchema.parse({
+          sessionId: freshSessionId,
+          chatId: freshChatId,
+          owner,
+          title: forkTitle,
+          provider: sessionState.provider,
+          updatedAt: now,
+          createdAt: now,
+          canSend: true,
+        })
+      }
+
+      const isShapedChatUri = sourceTarget.chatId.startsWith('ahp-chat://')
+      const newChatUri = isShapedChatUri
+        ? `ahp-chat://${randomUUID()}/${Buffer.from(sourceTarget.sessionId, 'utf8').toString('base64url')}`
+        : `ahp-chat:/${randomUUID()}`
+
+      await probe.client.request('createChat', {
+        channel: sourceTarget.sessionId,
+        chat: newChatUri,
+        title: forkTitle,
+        source: {
+          kind: 'fork' as never,
+          chat: sourceTarget.chatId,
+          turnId: latestCompletedTurn.id,
+        },
+      })
+
+      let newSessionId: string
+      try {
+        const moveRes = await probe.client.request('moveChat', {
+          channel: newChatUri,
+          destination: { kind: 'newSession' as never },
+        }) as { session?: unknown } | undefined
+        newSessionId = agentHostSessionIdSchema.parse(moveRes?.session)
+      } catch (error) {
+        await probe.client.request('disposeChat', { channel: newChatUri }).catch(() => undefined)
+        throw error
+      }
+
+      const movedSub = await probe.client.request('subscribe', { channel: newSessionId })
+      const movedState = movedSub.snapshot?.state as SessionState | undefined
+      const movedChat = movedState?.chats?.find((item) => item.resource === newChatUri && item.interactivity !== 'hidden')
+      if (movedSub.snapshot?.resource !== newSessionId || !movedChat) {
+        throw new Error('The forked independent session could not be verified on the Agent Host.')
+      }
+
+      const now = new Date().toISOString()
+      const localConnection = await this.connection({ sessionId: newSessionId, chatId: newChatUri, owner })
+      const release = localConnection.retain()
+      try { await localConnection.open() } finally { release() }
+
+      return agentHostSessionSchema.parse({
+        sessionId: newSessionId,
+        chatId: newChatUri,
+        owner,
+        title: (movedChat.title || forkTitle).slice(0, 2000),
+        provider: sessionState.provider,
+        updatedAt: movedChat.modifiedAt || now,
+        createdAt: now,
+        canSend: movedChat.interactivity !== 'read-only',
+      })
+    } finally {
+      await probe.close()
+    }
   }
 
   async close(): Promise<void> {

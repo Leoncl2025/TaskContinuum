@@ -162,6 +162,7 @@ export interface PaneWorkspaceGridProps {
   readonly restoredDrafts?: Readonly<Record<string, { readonly nonce: number; readonly text: string }>>
   readonly onTitles?: (sessions: readonly SessionTitleUpdate[]) => void
   readonly onRenameSession?: (target: SessionBinding['agentHost'], nextName: string | null) => void
+  readonly onForkSession?: (sourceTaskId: string, binding: SessionBinding, targetTaskId: string) => void
   readonly onCreateGroupSession?: (taskId: string, seedBinding?: SessionBinding) => void
   readonly onManageGroupMembers?: (group: GroupSessionRecord) => void
   readonly onRenameGroupSession?: (groupId: GroupSessionId, title: string) => Promise<unknown>
@@ -215,6 +216,7 @@ export function PaneWorkspaceGrid({
   restoredDrafts,
   onTitles,
   onRenameSession,
+  onForkSession,
   onCreateGroupSession,
   onManageGroupMembers,
   onRenameGroupSession,
@@ -440,6 +442,10 @@ export function PaneWorkspaceGrid({
       splitOrientation={contextParentSplit?.orientation ?? 'horizontal'}
       canSwap={Boolean(contextParentSplit)}
       allowOpenWindow={Boolean(onPopOutTaskPage && !contextMenu.groupSession)}
+      forkTasks={tasks}
+      onForkSession={contextMenu.binding && onForkSession
+        ? (destTaskId) => onForkSession(contextMenu.taskId, contextMenu.binding!, destTaskId)
+        : undefined}
       onCreateGroupSession={onCreateGroupSession ? () => onCreateGroupSession(contextMenu.taskId, contextMenu.binding) : undefined}
       onManageGroupMembers={contextMenu.groupSession && onManageGroupMembers ? () => onManageGroupMembers(contextMenu.groupSession!) : undefined}
       onDeleteGroupSession={contextMenu.groupSession && onDeleteGroupSession ? () => { void onDeleteGroupSession(contextMenu.groupSession!.id) } : undefined}

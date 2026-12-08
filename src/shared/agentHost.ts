@@ -50,6 +50,7 @@ export interface AgentHostSession extends AgentHostTarget {
   updatedAt: string
   createdAt?: string
   canSend: boolean
+  movable?: boolean
 }
 
 export interface AgentHostHistoryTransfer {
@@ -179,6 +180,8 @@ export interface AgentHostBridge {
   cancel(target: AgentHostTarget, turnId: string): Promise<void>
   rename?(target: AgentHostTarget, title: string): Promise<void>
   setSessionConfig?(target: AgentHostTarget, patch: AgentHostSessionConfigPatch): Promise<void>
+  forkSession?(target: AgentHostTarget, taskId: string, title?: string): Promise<AgentHostSession>
+  promoteChat?(target: AgentHostTarget, taskId: string): Promise<AgentHostSession>
   onView(listener: (event: { id: string; view: AgentHostView }) => void): () => void
   onHistoryTransfer(listener: (event: AgentHostHistoryTransferEvent) => void): () => void
 }

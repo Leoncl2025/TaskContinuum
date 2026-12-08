@@ -1510,4 +1510,73 @@ describe('workspace switching in the desktop workbench', () => {
     expect(await screen.findByRole('textbox', { name: 'Message Agent Host' }))
       .toHaveValue('Draft written inside split pane before close')
   })
+
+  it('forks a session from right-click context menu and auto-links it to the chosen task in the background without blocking UI', async () => {
+    const { bridge, first, repository, target, agentHost } = creationFixture()
+    first.tasks.push({ ...first.tasks[0], id: 'T-0003', title: 'Target feature task' })
+    repository[first.id] = {
+      document: { schemaVersion: '2.1', bindings: { 'T-0002': [{ provider: 'agent-host', ...target }] } },
+      revision: 'a'.repeat(64),
+      localOwner: target.owner,
+    }
+    vi.mocked(agentHost.list).mockResolvedValue({
+      sessions: [{ ...target, title: 'Guide', provider: 'copilotcli', updatedAt: '', canSend: true }],
+      warnings: [],
+    })
+
+    let resolveFork!: (forked: AgentHostSession) => void
+    agentHost.forkSession = vi.fn(
+      () => new Promise<AgentHostSession>((resolve) => { resolveFork = resolve }),
+    )
+
+    const user = userEvent.setup()
+    render(<App />)
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Open workspace folder' })).toBeEnabled())
+    await user.click(screen.getByRole('button', { name: 'Open workspace folder' }))
+    await user.click(await screen.findByRole('button', { name: 'Agent Host sessions' }))
+
+    const sidebar = await screen.findByRole('complementary', { name: 'Agent Host sessions' })
+    const guideBtn = await within(sidebar).findByRole('button', { name: 'Open Guide' })
+    await user.pointer({ target: guideBtn, keys: '[MouseRight]' })
+
+    const forkMenuItem = await screen.findByRole('menuitem', { name: 'Fork Session' })
+    fireEvent.mouseEnter(forkMenuItem.parentElement!)
+    const submenu = await screen.findByRole('menu', { name: 'Fork session to task' })
+    await user.click(within(submenu).getByRole('menuitem', { name: /T-0003 · Target feature task/ }))
+
+    // Menu closed immediately and UI remains 100% interactive while forkSession is in flight!
+    expect(screen.queryByRole('menu', { name: 'Session view actions' })).not.toBeInTheDocument()
+    expect(await screen.findByText(/Forking "Guide" to T-0003/)).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Switch workspace folder' })).toBeEnabled()
+    await user.type(screen.getByRole('textbox', { name: 'Message Agent Host' }), 'Still typing without UI freeze')
+    expect(screen.getByRole('textbox', { name: 'Message Agent Host' })).toHaveValue('Still typing without UI freeze')
+
+    const forkedTarget = {
+      sessionId: 'ahp-session:/forked-independent-uuid',
+      chatId: 'ahp-chat://forked-chat/new',
+      owner: target.owner,
+    }
+    await act(async () => {
+      resolveFork({
+        ...forkedTarget,
+        title: 'Guide (Fork)',
+        provider: 'copilotcli',
+        updatedAt: new Date().toISOString(),
+        canSend: true,
+      })
+    })
+
+    await waitFor(() => expect(bridge.updateSessionLink).toHaveBeenCalledWith({
+      workspaceId: first.id,
+      taskId: 'T-0003',
+      sessionId: forkedTarget.sessionId,
+      agentHost: { chatId: forkedTarget.chatId },
+      owner: target.owner,
+      expectedRevision: 'a'.repeat(64),
+    }))
+    await waitFor(() => expect(screen.queryByText(/Forking "Guide" to T-0003/)).not.toBeInTheDocument())
+    expect(taskSessionLinks(repository[first.id].document.bindings, 'T-0003')).toEqual([
+      { provider: 'agent-host', ...forkedTarget },
+    ])
+  })
 })

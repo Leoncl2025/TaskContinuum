@@ -1056,6 +1056,84 @@ export class CodexAhpHost {
     this.sessions.set(sessionId, managed)
   }
 
+  async forkSession(
+    sourceSessionId: string,
+    requestedTitle?: string,
+    signal?: AbortSignal,
+  ): Promise<{ sessionId: string; chatId: string; title: string; createdAt: string; updatedAt: string }> {
+    if (this.closed) throw new Error('Codex harness host is closed.')
+    const effectiveSignal = signal ? AbortSignal.any([this.hostAbort.signal, signal]) : this.hostAbort.signal
+    effectiveSignal.throwIfAborted()
+    const source = await abortable(this.ensureSessionLoaded(sourceSessionId), effectiveSignal)
+    const baseTitle = source.chatState.title || 'Codex chat'
+    const forkTitle = (requestedTitle?.trim() || `${baseTitle} (Fork)`).slice(0, 200)
+    const now = new Date().toISOString()
+
+    if (!source.threadId) {
+      const idSuffix = randomUUID()
+      const newSessionId = `codex:/${idSuffix}`
+      const newChatId = `ahp-chat:/codex/${idSuffix}`
+      await this.store.upsert({
+        sessionId: newSessionId,
+        threadId: '',
+        cwd: source.cwd,
+        createdAt: now,
+        createdViaTc: true,
+        title: forkTitle,
+        mode: source.mode,
+        permissionsPreset: source.permissionsPreset,
+      })
+      const managed = this.createInMemorySession({
+        sessionId: newSessionId,
+        threadId: '',
+        cwd: source.cwd,
+        createdAt: now,
+        modifiedAt: now,
+        title: forkTitle,
+        createdViaTc: true,
+        hydrated: true,
+        mode: source.mode,
+        permissionsPreset: source.permissionsPreset,
+        turns: [],
+      })
+      this.sessions.set(newSessionId, managed)
+      return { sessionId: newSessionId, chatId: newChatId, title: forkTitle, createdAt: now, updatedAt: now }
+    }
+
+    const client = await this.ensureClient(effectiveSignal)
+    const forked = await abortable(
+      client.request<{ thread?: Record<string, unknown> }>('thread/fork', {
+        threadId: source.threadId,
+        ...(source.cwd ? { cwd: source.cwd } : {}),
+      }, 30_000),
+      effectiveSignal,
+    )
+    const newThreadId = typeof forked?.thread?.id === 'string' && forked.thread.id ? forked.thread.id : ''
+    if (!newThreadId) {
+      throw new Error('Codex app-server did not return a forked thread ID.')
+    }
+    const newSessionId = `codex:/${newThreadId}`
+    await this.store.upsert({
+      sessionId: newSessionId,
+      threadId: newThreadId,
+      cwd: source.cwd,
+      createdAt: now,
+      createdViaTc: true,
+      title: forkTitle,
+      mode: source.mode,
+      permissionsPreset: source.permissionsPreset,
+    })
+    await client.request('thread/name/set', { threadId: newThreadId, name: forkTitle }, 8_000).catch(() => undefined)
+    const hydrated = await abortable(this.ensureSessionLoaded(newSessionId), effectiveSignal)
+    return {
+      sessionId: newSessionId,
+      chatId: hydrated.chatId,
+      title: hydrated.chatState.title || forkTitle,
+      createdAt: hydrated.createdAt,
+      updatedAt: hydrated.chatState.modifiedAt || now,
+    }
+  }
+
   private async handleListSessions(params: Record<string, unknown>): Promise<{ items: Array<SessionSummary & Record<string, unknown>>; nextCursor?: string }> {
     await this.store.load()
     const client = await this.ensureClient()

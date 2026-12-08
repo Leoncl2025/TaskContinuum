@@ -84,6 +84,31 @@ export class AgentHostManager {
     return { sessionId: verified.sessionId, chatId: verified.chatId, owner: verified.owner }
   }
 
+  async forkSession(root: string, value: AgentHostTarget, taskId: string, title?: string) {
+    const target = agentHostTargetSchema.parse(value)
+    await this.authorize(root, target)
+    if (target.owner.clientId === (await this.owner()).clientId) {
+      return this.local.forkSession(target, title)
+    }
+    return this.devices.forkAgentHostSession(root, target, taskId, title)
+  }
+
+  async promoteChat(root: string, value: AgentHostTarget, taskId: string) {
+    const target = agentHostTargetSchema.parse(value)
+    if (target.owner.clientId === (await this.owner()).clientId) {
+      if (!await this.hasConsent(root)) throw new Error('Enable Agent Host access from the session picker before linking.')
+      return this.local.promoteChat(target)
+    }
+    const lease = await this.access.acquire(root)
+    const parentAuthorized = lease.targets.some(
+      (link) => link.owner.clientId === target.owner.clientId && link.sessionId === target.sessionId,
+    )
+    if (!parentAuthorized) {
+      throw new Error('The parent Agent Host session is not linked in this workspace.')
+    }
+    return this.devices.promoteAgentHostChat(root, target, taskId)
+  }
+
   async authorize(root: string, value: AgentHostTarget): Promise<void> {
     const target = agentHostTargetSchema.parse(value)
     let lease

@@ -917,8 +917,107 @@ describe('Group Sessions UI: right-click creation, visual distinction, and singl
     expect(within(titlebar).queryByText('QA Test Session')).not.toBeInTheDocument()
 
     await user.click(tab2)
+    expect(titlebar.querySelectorAll('.titlebar-chat-header')).toHaveLength(0)
     expect(titlebar.querySelectorAll('.ahp-chat-header')).toHaveLength(1)
     expect(within(titlebar).getByText('QA Test Session')).toBeInTheDocument()
     expect(Math.max(0, ...observedHeaderCounts)).toBeLessThanOrEqual(1)
+  })
+
+  it('offers non-blocking Fork Session -> target task in SessionContextMenu and enables independent Link for movable sub-chats', async () => {
+    const user = userEvent.setup()
+    const { owner, devBinding, bindings } = createMockBindings()
+    const bridge = installMinimalAgentHostBridge()
+
+    // 1. Right-click SessionContextMenu shows Fork Session with target task submenu and closes immediately on selection without blocking UI
+    const onForkSession = vi.fn()
+    const onClose = vi.fn()
+    render(
+      <SessionContextMenu
+        target={{
+          x: 100,
+          y: 100,
+          groupId: 'g1',
+          taskId: 'T-0002',
+          binding: devBinding,
+        }}
+        theme="dark"
+        splitActive={false}
+        splitOrientation="horizontal"
+        canSwap={false}
+        forkTasks={fixtureTasks}
+        onForkSession={onForkSession}
+        onClose={onClose}
+      />,
+    )
+
+    const forkMenuItem = screen.getByRole('menuitem', { name: 'Fork Session' })
+    fireEvent.mouseEnter(forkMenuItem.parentElement!)
+    const submenu = await screen.findByRole('menu', { name: 'Fork session to task' })
+    const otherTaskBtn = within(submenu).getByRole('menuitem', { name: new RegExp(fixtureTasks[0].id) })
+    await user.click(otherTaskBtn)
+
+    expect(onClose).toHaveBeenCalledOnce()
+    expect(onForkSession).toHaveBeenCalledExactlyOnceWith(fixtureTasks[0].id)
+
+    // 2. AgentHostSessionsSidebar distinguishes exact bound chat (`Linked to T-0002`) vs movable sibling sub-chat (`Sub-chat in T-0002 · Link as independent session`)
+    bridge.list = vi.fn(async () => ({
+      sessions: [
+        {
+          sessionId: devBinding.id,
+          chatId: devBinding.agentHost.chatId,
+          owner,
+          title: 'Guide',
+          provider: 'copilotcli',
+          updatedAt: new Date().toISOString(),
+          canSend: true,
+        },
+        {
+          sessionId: devBinding.id,
+          chatId: 'ahp-chat://sub-chat-1/parent',
+          owner,
+          title: '了解 agentproxy 模板',
+          provider: 'copilotcli',
+          updatedAt: new Date().toISOString(),
+          canSend: true,
+          movable: true,
+        },
+      ],
+      warnings: [],
+    }))
+    bridge.promoteChat = vi.fn(async (target) => ({
+      sessionId: 'ahp-session:/promoted-new-uuid',
+      chatId: target.chatId,
+      owner,
+      title: '了解 agentproxy 模板',
+      provider: 'copilotcli',
+      updatedAt: new Date().toISOString(),
+      canSend: true,
+    }))
+
+    const onLink = vi.fn(async () => {})
+    render(
+      <AgentHostSessionsSidebar
+        taskId="T-0001"
+        taskTitle="Another Task"
+        taskReady={true}
+        bindings={bindings}
+        initialView="link"
+        onLink={onLink}
+        onCreated={async () => {}}
+        onDevices={() => {}}
+        onClose={() => {}}
+      />,
+    )
+
+    const mainSection = await screen.findByLabelText('Host session Guide')
+    expect(within(mainSection).getByText('Linked to T-0002')).toBeInTheDocument()
+    expect(within(mainSection).getByRole('button', { name: 'Link Guide to T-0001' })).toBeDisabled()
+
+    const subSection = await screen.findByLabelText('Host session 了解 agentproxy 模板')
+    expect(within(subSection).getByText('Sub-chat in T-0002 · Link as independent session')).toBeInTheDocument()
+    const subLinkBtn = within(subSection).getByRole('button', { name: 'Link 了解 agentproxy 模板 to T-0001' })
+    expect(subLinkBtn).toBeEnabled()
+    await user.click(subLinkBtn)
+    expect(onLink).toHaveBeenCalledOnce()
   })
 })

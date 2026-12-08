@@ -20,19 +20,25 @@ export function useSessionLinks(workspace: WorkspaceSnapshot | null) {
   const [error, setError] = useState<string | null>(null)
   const mounted = useRef(false)
   const pending = useRef(Boolean(workspace))
+  const snapshotRef = useRef<SessionLinksSnapshot | null>(null)
+  const activeWorkspaceIdRef = useRef<string | null>(workspace?.id ?? null)
+  const backgroundQueue = useRef<Promise<void>>(Promise.resolve())
   const flushRefresh = useRef<(() => void) | undefined>(undefined)
   const lastRevision = useRef<string | null | undefined>(undefined)
   const readGeneration = useRef(0)
   const applySnapshot = useCallback((value: SessionLinksSnapshot) => {
     const next = uiBindings(value)
     lastRevision.current = value.revision
+    snapshotRef.current = value
     setSnapshot(value)
     setBindings(next)
   }, [])
 
   useEffect(() => {
     mounted.current = true
-    if (!workspace) return () => { mounted.current = false }
+    activeWorkspaceIdRef.current = workspace?.id ?? null
+    snapshotRef.current = null
+    if (!workspace) return () => { mounted.current = false; activeWorkspaceIdRef.current = null; snapshotRef.current = null }
     pending.current = true
     let cancelled = false
     let refreshing = false
@@ -107,6 +113,61 @@ export function useSessionLinks(workspace: WorkspaceSnapshot | null) {
     })
   }
 
+  async function attachBackground(taskId: string, binding: SessionBinding): Promise<SessionLinksSnapshot> {
+    if (!workspace || !bridge) {
+      throw new Error('Open a task workspace before linking an Agent Host session.')
+    }
+    const target = binding.agentHost
+    if (!target || 'hostId' in target || !target.sessionId || !target.chatId || !target.owner?.clientId || !target.owner.machineName || 'vscodeWorkspaceStorageId' in binding || 'remoteMachineName' in binding) {
+      throw new Error('Workspace session links require an owned logical Agent Host target.')
+    }
+    if (binding.id !== target.sessionId || binding.owner && (binding.owner.clientId !== target.owner.clientId || binding.owner.machineName !== target.owner.machineName)) {
+      throw new Error('The selected session and owner must match the Agent Host target.')
+    }
+    const wsId = workspace.id
+    let outcome!: SessionLinksSnapshot
+    const op = backgroundQueue.current.then(async () => {
+      for (let waitStep = 0; pending.current && waitStep < 50; waitStep++) {
+        await new Promise((resolve) => setTimeout(resolve, 40))
+      }
+      readGeneration.current += 1
+      pending.current = true
+      try {
+        let base = snapshotRef.current ?? await bridge.getSessionLinks(wsId)
+        try {
+          outcome = await bridge.updateSessionLink({
+            workspaceId: wsId,
+            taskId,
+            sessionId: target.sessionId,
+            agentHost: { chatId: target.chatId },
+            owner: target.owner,
+            expectedRevision: base.revision,
+          })
+        } catch {
+          base = await bridge.getSessionLinks(wsId)
+          outcome = await bridge.updateSessionLink({
+            workspaceId: wsId,
+            taskId,
+            sessionId: target.sessionId,
+            agentHost: { chatId: target.chatId },
+            owner: target.owner,
+            expectedRevision: base.revision,
+          })
+        }
+        if (mounted.current && activeWorkspaceIdRef.current === wsId) {
+          applySnapshot(outcome)
+          setError(null)
+        }
+      } finally {
+        pending.current = false
+        flushRefresh.current?.()
+      }
+    })
+    backgroundQueue.current = op.catch(() => undefined)
+    await op
+    return outcome
+  }
+
   async function detach(taskId: string, binding?: SessionBinding): Promise<void> {
     await run(({ workspace, bridge, snapshot }) => bridge.updateSessionLink({ workspaceId: workspace.id, taskId, sessionId: null, ...(binding ? { detachTarget: binding.agentHost } : {}), expectedRevision: snapshot.revision }))
   }
@@ -130,7 +191,7 @@ export function useSessionLinks(workspace: WorkspaceSnapshot | null) {
   }
 
   return {
-    bindings, busy, error, attach, detach, reload, localOwner: snapshot?.localOwner,
+    bindings, busy, error, attach, attachBackground, detach, reload, localOwner: snapshot?.localOwner,
     ready: !busy && !error && workspace !== null && snapshot !== null,
   }
 }

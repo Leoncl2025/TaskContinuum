@@ -13,10 +13,12 @@ import type { TaskContinuumAgentHostTools } from './taskContinuumAgentHostTools'
 import type { AgentHostAccess } from './agentHostGateway'
 import type { AgentHostSession, AgentHostTarget } from '../shared/agentHost'
 import type { AgentHostRegistry } from './agentHostRegistry'
-import { agentHostKey } from './agentHostProtocol'
+import { agentHostKey, agentHostSessionSchema, agentHostTargetSchema } from './agentHostProtocol'
 import { AgentHostCreationRequestError, AgentHostCreationService, agentHostCreationWorkspaceId, describeAgentHostCreationWorkspace } from './agentHostCreationService'
 import { agentHostCreateCommandSchema, agentHostCreationBindSchema, agentHostCreationLookupSchema, agentHostWorkerCatalogSchema, creationTaskIdSchema } from './agentHostCreationProtocol'
-import { canonicalPolicyRoot } from './linkedSessionPolicy'
+import { canonicalPolicyRoot, recordLocalLink } from './linkedSessionPolicy'
+import { bindRepositoryAgentHostCreation, readRepositorySessionLinks } from './repositorySessionLinks'
+import { taskSessionLinks } from '../shared/sessionBindings'
 import type { AgentHostCreationWorkspace } from '../shared/agentHostCreation'
 import type { FileTransferSource } from './fileTransferSource'
 import { chunkRequestSchema, exportRequestSchema, FileTransferError, transferFailure, transferLookupSchema } from '../shared/fileTransfer'
@@ -220,6 +222,61 @@ export class VSCodeDeviceHost {
     }))
     const sessions = described.filter((item): item is AgentHostSession => item !== undefined)
     return { ownerId: this.state!.ownerId, deviceId: pair.id, sessions }
+  }
+
+  private async forkOrPromoteForPair(
+    pair: Pairing,
+    mode: 'fork' | 'promote',
+    target: AgentHostTarget,
+    taskId: string,
+    title?: string,
+  ): Promise<AgentHostSession> {
+    if (!this.agentHosts) throw new DeviceRequestError(404)
+    const policySnapshot = JSON.stringify(pair.workspaces)
+    let authorizedRoot: string | undefined
+    for (const workspace of pair.workspaces) {
+      if (!workspace.canSend) continue
+      let linked: AgentHostTarget[]
+      try {
+        const lease = await this.agentHosts.access?.(workspace.root)
+        linked = lease ? lease.localTargets : await this.agentHosts.linked(workspace.root)
+      } catch {
+        continue
+      }
+      const matches = mode === 'fork'
+        ? linked.some((item) => agentHostKey(item) === agentHostKey(target))
+        : linked.some((item) => item.owner.clientId === target.owner.clientId && item.sessionId === target.sessionId)
+      if (!matches) continue
+      authorizedRoot = await canonicalPolicyRoot(workspace.root)
+      break
+    }
+    if (!authorizedRoot) {
+      throw new AgentHostCreationRequestError(403, 'The paired workspace does not grant send permission for this session.')
+    }
+
+    const created = mode === 'fork'
+      ? await this.agentHosts.registry.forkSession(target, title, AbortSignal.any([this.abort.signal, AbortSignal.timeout(30_000)]))
+      : await this.agentHosts.registry.promoteChat(target, AbortSignal.any([this.abort.signal, AbortSignal.timeout(20_000)]))
+
+    await this.load()
+    const current = this.state!.pairs.find((item) => item.id === pair.id)
+    if (this.closed || !current || !this.permitted(pair.id) || JSON.stringify(current.workspaces) !== policySnapshot) {
+      throw new AgentHostCreationRequestError(403, 'The device pairing or workspace policy changed.')
+    }
+
+    const createdTarget = agentHostTargetSchema.parse({
+      sessionId: created.sessionId,
+      chatId: created.chatId,
+      owner: created.owner,
+    })
+    const before = await readRepositorySessionLinks(authorizedRoot)
+    await bindRepositoryAgentHostCreation(authorizedRoot, taskId, createdTarget, before.revision)
+    const after = await readRepositorySessionLinks(authorizedRoot)
+    const boundLink = taskSessionLinks(after.document.bindings, taskId).find((item) => agentHostKey(item) === agentHostKey(createdTarget))
+    if (boundLink) {
+      await recordLocalLink(this.directory, authorizedRoot, taskId, boundLink, created.owner)
+    }
+    return agentHostSessionSchema.parse(created)
   }
 
   private async load(): Promise<void> {
@@ -473,6 +530,19 @@ export class VSCodeDeviceHost {
           } else if (request.url === '/device/agent-host/sessions') {
             z.object({}).strict().parse(body)
             result = await this.agentHostCatalog(pair, callerProviders)
+          } else if (request.url === '/device/agent-host/fork') {
+            const parsed = z.object({
+              target: agentHostTargetSchema,
+              taskId: creationTaskIdSchema,
+              title: z.string().trim().min(1).max(200).optional(),
+            }).strict().parse(body)
+            result = await this.forkOrPromoteForPair(pair, 'fork', parsed.target, parsed.taskId, parsed.title)
+          } else if (request.url === '/device/agent-host/promote-chat') {
+            const parsed = z.object({
+              target: agentHostTargetSchema,
+              taskId: creationTaskIdSchema,
+            }).strict().parse(body)
+            result = await this.forkOrPromoteForPair(pair, 'promote', parsed.target, parsed.taskId)
           } else if (request.url === '/device/group-sessions/messages') {
             const { groupId, afterMessageId, maxPageBytes } = z.object({
               groupId: groupSessionIdSchema,

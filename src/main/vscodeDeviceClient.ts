@@ -8,7 +8,7 @@ import type { DeviceInvitation } from './vscodeDeviceProtocol'
 import { deviceRequest, DeviceRequestError } from './vscodeDeviceHttp'
 import type { DeviceProtector } from './vscodeDeviceHost'
 import type { AgentHostSession, AgentHostTarget } from '../shared/agentHost'
-import { agentHostCatalogSchema, agentHostTargetSchema } from './agentHostProtocol'
+import { agentHostCatalogSchema, agentHostSessionSchema, agentHostTargetSchema } from './agentHostProtocol'
 import { AgentHostSizeLimitError } from './agentHostLimits'
 import { AgentHostUpgradeError, connectAgentHostWebSocket } from './agentHostTransport'
 import { AGENT_HOST_TRACE_HEADER, logAgentHostDiagnostic } from './agentHostDiagnostics'
@@ -302,6 +302,84 @@ export class VSCodeDeviceClient {
       if (result.warning) warnings.push(result.warning)
     }
     return { sessions, warnings }
+  }
+
+  async forkAgentHostSession(
+    root: string,
+    rawTarget: AgentHostTarget,
+    taskId: string,
+    title?: string,
+  ): Promise<AgentHostSession> {
+    return this.invokeRemoteSessionMutation(root, rawTarget, '/device/agent-host/fork', {
+      target: agentHostTargetSchema.parse(rawTarget),
+      taskId: creationTaskIdSchema.parse(taskId),
+      ...(title?.trim() ? { title: title.trim().slice(0, 200) } : {}),
+    })
+  }
+
+  async promoteAgentHostChat(
+    root: string,
+    rawTarget: AgentHostTarget,
+    taskId: string,
+  ): Promise<AgentHostSession> {
+    return this.invokeRemoteSessionMutation(root, rawTarget, '/device/agent-host/promote-chat', {
+      target: agentHostTargetSchema.parse(rawTarget),
+      taskId: creationTaskIdSchema.parse(taskId),
+    })
+  }
+
+  private async invokeRemoteSessionMutation(
+    root: string,
+    target: AgentHostTarget,
+    route: '/device/agent-host/fork' | '/device/agent-host/promote-chat',
+    payload: Record<string, unknown>,
+  ): Promise<AgentHostSession> {
+    await this.load()
+    const canonical = await this.root(root)
+    const peer = this.peers.find(
+      (item) => item.root === canonical && item.enabled && item.invitation.ownerClientId === target.owner.clientId,
+    )
+    if (!peer) {
+      throw new Error(`Device ${target.owner.machineName} is not connected for this workspace.`)
+    }
+    const connectDeadline = AbortSignal.timeout(REMOTE_SESSION_DISCOVERY_TIMEOUT_MS)
+    const pending = this.connecting.get(peer.id)
+    if (pending) await abortable(pending, connectDeadline)
+    if (!this.active.has(peer.id)) {
+      const warming = this.ensure(peer)
+      void warming.catch(() => undefined)
+      await abortable(warming, connectDeadline)
+    }
+    const active = this.active.get(peer.id)!
+    this.currentPeer(peer, active)
+    const signal = AbortSignal.any([active.abort.signal, AbortSignal.timeout(35_000)])
+    try {
+      const response = await deviceRequest(
+        active.tunnel.port,
+        peer.invitation.port,
+        peer.invitation.token,
+        route,
+        payload,
+        signal,
+      )
+      this.currentPeer(peer, active)
+      const parsed = agentHostSessionSchema.parse(response)
+      if (
+        parsed.owner.clientId !== peer.invitation.ownerClientId
+        || parsed.owner.machineName.toLowerCase() !== peer.invitation.machineName.toLowerCase()
+      ) {
+        throw new Error('Device identity changed.')
+      }
+      return parsed
+    } catch (error) {
+      if (error instanceof DeviceRequestError && error.status === 404) {
+        throw new Error(`Update Task Continuum on ${peer.invitation.machineName} to fork or promote remote sessions.`)
+      }
+      if (error instanceof DeviceRequestError && error.status === 403) {
+        throw new Error(`${peer.invitation.machineName} does not grant send permission for this session.`)
+      }
+      throw error
+    }
   }
 
   async fetchGroupSessionMessages(

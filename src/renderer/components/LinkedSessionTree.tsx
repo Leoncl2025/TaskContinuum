@@ -55,6 +55,8 @@ interface Props {
   onSplit?(binding: SessionBinding, direction?: 'right' | 'down'): void
   onPopOut?(binding: SessionBinding): void
   onCreateGroupSession?(seedBinding?: SessionBinding): void
+  forkTasks?: readonly { readonly id: string; readonly title: string }[]
+  onForkSession?(binding: SessionBinding, targetTaskId: string): void
   onSessionContextMenu?(binding: SessionBinding, anchor: SessionRowContextAnchor): void
   onGroupSessionContextMenu?(group: GroupSessionRecord, anchor: SessionRowContextAnchor & { readonly beginRename: () => void }): void
   onRenameSession?(binding: SessionBinding, nextName: string | null): void
@@ -120,6 +122,8 @@ export function LinkedSessionTree({
   onSelectGroupSession,
   onSplit,
   onCreateGroupSession,
+  forkTasks,
+  onForkSession,
   onSessionContextMenu,
   onGroupSessionContextMenu,
   onRenameSession,
@@ -674,6 +678,8 @@ export function LinkedSessionTree({
       splitOrientation="horizontal"
       canSwap={false}
       allowOpenWindow={false}
+      forkTasks={forkTasks}
+      onForkSession={localMenu.binding && onForkSession ? (destTaskId) => onForkSession(localMenu.binding!, destTaskId) : undefined}
       onCreateGroupSession={onCreateGroupSession ? () => onCreateGroupSession(localMenu.binding) : undefined}
       onManageGroupMembers={localMenu.manageMembers}
       onDeleteGroupSession={localMenu.deleteGroup}

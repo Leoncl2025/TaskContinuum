@@ -442,6 +442,27 @@ export function registerAgentHostBridge(
       await connection.setSessionConfig(patch, () => current(event, window, root, target))
     } finally { release() }
   })
+  handleDesktopOperation(ipcMain, 'agent-host:fork', async (event, value: unknown, taskIdValue: unknown, titleValue?: unknown) => {
+    const window = requireWindow(event)
+    const root = await currentRoot()
+    const target = agentHostTargetSchema.parse(value)
+    const taskId = creationTaskIdSchema.parse(taskIdValue)
+    const title = titleValue === undefined ? undefined : z.string().trim().min(1).max(200).parse(titleValue)
+    await current(event, window, root, target)
+    const forked = await manager.forkSession(root, target, taskId, title)
+    await current(event, window, root)
+    return forked
+  })
+  handleDesktopOperation(ipcMain, 'agent-host:promote-chat', async (event, value: unknown, taskIdValue: unknown) => {
+    const window = requireWindow(event)
+    const root = await currentRoot()
+    const target = agentHostTargetSchema.parse(value)
+    const taskId = creationTaskIdSchema.parse(taskIdValue)
+    await current(event, window, root)
+    const promoted = await manager.promoteChat(root, target, taskId)
+    await current(event, window, root)
+    return promoted
+  })
   return {
     close: () => {
       for (const watch of watches.values()) watch.close()

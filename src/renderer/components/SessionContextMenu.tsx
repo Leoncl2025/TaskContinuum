@@ -24,6 +24,11 @@ export interface SessionContextMenuTarget {
   readonly unlink?: () => void
 }
 
+export interface ForkTargetTaskOption {
+  readonly id: string
+  readonly title: string
+}
+
 interface Props {
   readonly target: SessionContextMenuTarget
   readonly theme: 'dark' | 'light'
@@ -31,6 +36,8 @@ interface Props {
   readonly splitOrientation: SplitOrientation
   readonly canSwap: boolean
   readonly allowOpenWindow?: boolean
+  readonly forkTasks?: readonly ForkTargetTaskOption[]
+  onForkSession?(targetTaskId: string): void
   onCreateGroupSession?(): void
   onManageGroupMembers?(): void
   onDeleteGroupSession?(): void
@@ -60,6 +67,8 @@ export function SessionContextMenu({
   splitOrientation,
   canSwap,
   allowOpenWindow = true,
+  forkTasks,
+  onForkSession,
   onCreateGroupSession,
   onManageGroupMembers,
   onDeleteGroupSession,
@@ -76,9 +85,20 @@ export function SessionContextMenu({
 }: Props) {
   const menuRef = useRef<HTMLDivElement>(null)
   const submenuRef = useRef<HTMLDivElement>(null)
-  const triggerRef = useRef<HTMLButtonElement>(null)
+  const forkTriggerRef = useRef<HTMLButtonElement>(null)
+  const splitTriggerRef = useRef<HTMLButtonElement>(null)
   const hoverTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
-  const [submenuOpen, setSubmenuOpen] = useState(false)
+  const [activeSubmenu, setActiveSubmenu] = useState<'fork' | 'split' | null>(null)
+  const [forkFilter, setForkFilter] = useState('')
+
+  const showForkAction = Boolean(target.binding && !target.groupSession && onForkSession)
+  const currentForkTask = forkTasks?.find((item) => item.id === target.taskId)
+  const otherForkTasks = (forkTasks ?? []).filter((item) => {
+    if (item.id === target.taskId) return false
+    if (!forkFilter.trim()) return true
+    const q = forkFilter.trim().toLowerCase()
+    return item.id.toLowerCase().includes(q) || item.title.toLowerCase().includes(q)
+  })
 
   useLayoutEffect(() => {
     const menu = menuRef.current
@@ -93,20 +113,20 @@ export function SessionContextMenu({
     const clampedY = Math.max(8, Math.min(viewportH - height - 8, target.y / zoom))
     menu.style.left = `${clampedX}px`
     menu.style.top = `${clampedY}px`
-  }, [target.x, target.y, splitActive, canSwap])
+  }, [target.x, target.y, splitActive, canSwap, showForkAction])
 
   useLayoutEffect(() => {
     const menu = menuRef.current
     const sub = submenuRef.current
-    const trigger = triggerRef.current
-    if (!submenuOpen || !menu || !sub || !trigger) return
+    const trigger = activeSubmenu === 'fork' ? forkTriggerRef.current : activeSubmenu === 'split' ? splitTriggerRef.current : null
+    if (!activeSubmenu || !menu || !sub || !trigger) return
     const zoom = Number.parseFloat(getComputedStyle(document.body).zoom) || 1
     const viewportW = window.innerWidth / zoom
     const viewportH = window.innerHeight / zoom
     const menuRect = menu.getBoundingClientRect()
     const triggerRect = trigger.getBoundingClientRect()
-    const subWidth = sub.offsetWidth || 184
-    const subHeight = sub.offsetHeight || 132
+    const subWidth = sub.offsetWidth || 220
+    const subHeight = sub.offsetHeight || 180
     const menuRight = menuRect.right / zoom
     const menuLeft = menuRect.left / zoom
     const flipLeft = menuRight + 3 + subWidth + 8 > viewportW && menuLeft - 3 - subWidth >= 8
@@ -117,7 +137,7 @@ export function SessionContextMenu({
     sub.dataset.side = flipLeft ? 'left' : 'right'
     sub.style.left = `${left}px`
     sub.style.top = `${top}px`
-  }, [submenuOpen])
+  }, [activeSubmenu, forkFilter])
 
   useEffect(() => {
     const first = menuRef.current?.querySelector<HTMLButtonElement>(':scope > [role="menuitem"]:not(:disabled)')
@@ -144,16 +164,16 @@ export function SessionContextMenu({
     }
   }, [onClose])
 
-  function scheduleSubmenu(open: boolean): void {
+  function scheduleSubmenu(next: 'fork' | 'split' | null): void {
     clearTimeout(hoverTimer.current)
-    if (open) setSubmenuOpen(true)
-    else hoverTimer.current = setTimeout(() => setSubmenuOpen(false), 120)
+    if (next) setActiveSubmenu(next)
+    else hoverTimer.current = setTimeout(() => setActiveSubmenu(null), 120)
   }
 
   function moveFocusInContainer(container: HTMLElement | null, step: number | 'first' | 'last'): void {
     if (!container) return
-    const items = Array.from(container.querySelectorAll<HTMLButtonElement>(':scope > [role="menuitem"], :scope > .session-context-submenu-anchor > [role="menuitem"]'))
-      .filter((item) => !item.disabled)
+    const items = Array.from(container.querySelectorAll<HTMLButtonElement>('[role="menuitem"]'))
+      .filter((item) => !item.disabled && (container !== menuRef.current || !submenuRef.current?.contains(item)))
     if (!items.length) return
     if (step === 'first') { items[0].focus(); return }
     if (step === 'last') { items.at(-1)!.focus(); return }
@@ -175,25 +195,33 @@ export function SessionContextMenu({
     if (event.key === 'ArrowUp') { event.preventDefault(); moveFocusInContainer(menuRef.current, -1); return }
     if (event.key === 'Home') { event.preventDefault(); moveFocusInContainer(menuRef.current, 'first'); return }
     if (event.key === 'End') { event.preventDefault(); moveFocusInContainer(menuRef.current, 'last'); return }
-    if (event.key === 'ArrowRight' && document.activeElement === triggerRef.current) {
+    if (event.key === 'ArrowRight' && document.activeElement === forkTriggerRef.current) {
       event.preventDefault()
-      setSubmenuOpen(true)
+      setActiveSubmenu('fork')
+      requestAnimationFrame(() => moveFocusInContainer(submenuRef.current, 'first'))
+      return
+    }
+    if (event.key === 'ArrowRight' && document.activeElement === splitTriggerRef.current) {
+      event.preventDefault()
+      setActiveSubmenu('split')
       requestAnimationFrame(() => moveFocusInContainer(submenuRef.current, 'first'))
     }
   }
 
   function onSubmenuKeyDown(event: ReactKeyboardEvent<HTMLDivElement>): void {
-    if (event.key === 'Escape' || event.key === 'ArrowLeft') {
+    const isFilterInput = event.target instanceof HTMLInputElement
+    if (event.key === 'Escape' || (event.key === 'ArrowLeft' && !isFilterInput)) {
       event.preventDefault()
       event.stopPropagation()
-      setSubmenuOpen(false)
-      triggerRef.current?.focus()
+      const restore = activeSubmenu === 'fork' ? forkTriggerRef.current : splitTriggerRef.current
+      setActiveSubmenu(null)
+      restore?.focus()
       return
     }
     if (event.key === 'ArrowDown') { event.preventDefault(); event.stopPropagation(); moveFocusInContainer(submenuRef.current, 1); return }
     if (event.key === 'ArrowUp') { event.preventDefault(); event.stopPropagation(); moveFocusInContainer(submenuRef.current, -1); return }
-    if (event.key === 'Home') { event.preventDefault(); event.stopPropagation(); moveFocusInContainer(submenuRef.current, 'first'); return }
-    if (event.key === 'End') { event.preventDefault(); event.stopPropagation(); moveFocusInContainer(submenuRef.current, 'last') }
+    if (!isFilterInput && event.key === 'Home') { event.preventDefault(); event.stopPropagation(); moveFocusInContainer(submenuRef.current, 'first'); return }
+    if (!isFilterInput && event.key === 'End') { event.preventDefault(); event.stopPropagation(); moveFocusInContainer(submenuRef.current, 'last') }
   }
 
   function run(action: () => void): void {
@@ -212,42 +240,63 @@ export function SessionContextMenu({
         onContextMenu={(event) => event.preventDefault()}
         onKeyDown={onRootKeyDown}
       >
-        {onCreateGroupSession && <>
-          <button
-            type="button"
-            role="menuitem"
-            className="session-context-item is-group-create-action"
-            onMouseEnter={() => scheduleSubmenu(false)}
-            onClick={() => run(onCreateGroupSession)}
-          >
-            <span className="session-context-item-label">
-              <Icon name="organization" />
-              <span>New Group Session...</span>
-            </span>
-          </button>
+        {(showForkAction || onCreateGroupSession) && <>
+          {showForkAction && onForkSession && (
+            <div className="session-context-submenu-anchor" onMouseEnter={() => scheduleSubmenu('fork')} onMouseLeave={() => scheduleSubmenu(null)}>
+              <button
+                ref={forkTriggerRef}
+                type="button"
+                role="menuitem"
+                className="session-context-item"
+                aria-haspopup="menu"
+                aria-expanded={activeSubmenu === 'fork'}
+                onClick={() => run(() => onForkSession(target.taskId))}
+              >
+                <span className="session-context-item-label">
+                  <Icon name="repo-forked" />
+                  <span>Fork Session</span>
+                </span>
+                <Icon name="chevron-right" className="session-context-chevron" />
+              </button>
+            </div>
+          )}
+          {onCreateGroupSession && (
+            <button
+              type="button"
+              role="menuitem"
+              className="session-context-item is-group-create-action"
+              onMouseEnter={() => scheduleSubmenu(null)}
+              onClick={() => run(onCreateGroupSession)}
+            >
+              <span className="session-context-item-label">
+                <Icon name="organization" />
+                <span>New Group Session...</span>
+              </span>
+            </button>
+          )}
           {(onManageGroupMembers || onRename || onResetName || onToggleDetails || onSplit || (allowOpenWindow && onOpenWindow) || onUnlink || onDeleteGroupSession) && (
             <div className="session-context-separator" role="separator" />
           )}
         </>}
         {(onManageGroupMembers || onRename || onResetName || onToggleDetails) && <>
           {onManageGroupMembers && (
-            <button type="button" role="menuitem" className="session-context-item" onMouseEnter={() => scheduleSubmenu(false)} onClick={() => run(onManageGroupMembers)}>
+            <button type="button" role="menuitem" className="session-context-item" onMouseEnter={() => scheduleSubmenu(null)} onClick={() => run(onManageGroupMembers)}>
               <span>Manage Group Members...</span>
             </button>
           )}
           {onRename && (
-            <button type="button" role="menuitem" className="session-context-item" onMouseEnter={() => scheduleSubmenu(false)} onClick={() => run(onRename)}>
+            <button type="button" role="menuitem" className="session-context-item" onMouseEnter={() => scheduleSubmenu(null)} onClick={() => run(onRename)}>
               <span>{target.groupSession ? 'Rename Group Session...' : 'Rename Session...'}</span>
               <span className="session-context-shortcut">F2</span>
             </button>
           )}
           {onResetName && (
-            <button type="button" role="menuitem" className="session-context-item" onMouseEnter={() => scheduleSubmenu(false)} onClick={() => run(onResetName)}>
+            <button type="button" role="menuitem" className="session-context-item" onMouseEnter={() => scheduleSubmenu(null)} onClick={() => run(onResetName)}>
               <span>Reset Session Name</span>
             </button>
           )}
           {onToggleDetails && (
-            <button type="button" role="menuitem" className="session-context-item" onMouseEnter={() => scheduleSubmenu(false)} onClick={() => run(onToggleDetails)}>
+            <button type="button" role="menuitem" className="session-context-item" onMouseEnter={() => scheduleSubmenu(null)} onClick={() => run(onToggleDetails)}>
               <span>{target.detailsOpen
                 ? (target.groupSession ? 'Hide Group Session Details' : 'Hide Session Details')
                 : (target.groupSession ? 'Group Session Details' : 'Session Details')}</span>
@@ -256,32 +305,32 @@ export function SessionContextMenu({
           {(onSplit || (allowOpenWindow && onOpenWindow) || onUnlink || onDeleteGroupSession) && <div className="session-context-separator" role="separator" />}
         </>}
         {onSplit && <>
-          <button type="button" role="menuitem" className="session-context-item" onMouseEnter={() => scheduleSubmenu(false)} onClick={() => run(() => onSplit('right', false))}>
+          <button type="button" role="menuitem" className="session-context-item" onMouseEnter={() => scheduleSubmenu(null)} onClick={() => run(() => onSplit('right', false))}>
             <span>Split Right</span>
             <span className="session-context-shortcut">Ctrl+\</span>
           </button>
-          <button type="button" role="menuitem" className="session-context-item" onMouseEnter={() => scheduleSubmenu(false)} onClick={() => run(() => onSplit('down', false))}>
+          <button type="button" role="menuitem" className="session-context-item" onMouseEnter={() => scheduleSubmenu(null)} onClick={() => run(() => onSplit('down', false))}>
             <span>Split Down</span>
             <span className="session-context-shortcut">Ctrl+K Ctrl+\</span>
           </button>
-          <button type="button" role="menuitem" className="session-context-item" onMouseEnter={() => scheduleSubmenu(false)} onClick={() => run(() => onSplit('up', false))}>
+          <button type="button" role="menuitem" className="session-context-item" onMouseEnter={() => scheduleSubmenu(null)} onClick={() => run(() => onSplit('up', false))}>
             <span>Split Up</span>
           </button>
-          <button type="button" role="menuitem" className="session-context-item" onMouseEnter={() => scheduleSubmenu(false)} onClick={() => run(() => onSplit('left', false))}>
+          <button type="button" role="menuitem" className="session-context-item" onMouseEnter={() => scheduleSubmenu(null)} onClick={() => run(() => onSplit('left', false))}>
             <span>Split Left</span>
           </button>
 
-          <div className="session-context-submenu-anchor" onMouseEnter={() => scheduleSubmenu(true)} onMouseLeave={() => scheduleSubmenu(false)}>
+          <div className="session-context-submenu-anchor" onMouseEnter={() => scheduleSubmenu('split')} onMouseLeave={() => scheduleSubmenu(null)}>
             <button
-              ref={triggerRef}
+              ref={splitTriggerRef}
               type="button"
               role="menuitem"
               className="session-context-item"
               aria-haspopup="menu"
-              aria-expanded={submenuOpen}
+              aria-expanded={activeSubmenu === 'split'}
               onClick={() => {
-                const next = !submenuOpen
-                setSubmenuOpen(next)
+                const next = activeSubmenu === 'split' ? null : 'split'
+                setActiveSubmenu(next)
                 if (next) requestAnimationFrame(() => moveFocusInContainer(submenuRef.current, 'first'))
               }}
             >
@@ -293,15 +342,15 @@ export function SessionContextMenu({
 
         {splitActive && onToggleOrientation && onCloseSplit && <>
           <div className="session-context-separator" role="separator" />
-          <button type="button" role="menuitem" className="session-context-item" onMouseEnter={() => scheduleSubmenu(false)} onClick={() => run(onToggleOrientation)}>
+          <button type="button" role="menuitem" className="session-context-item" onMouseEnter={() => scheduleSubmenu(null)} onClick={() => run(onToggleOrientation)}>
             <span>{splitOrientation === 'vertical' ? 'Switch to Left/Right Split' : 'Switch to Top/Bottom Split'}</span>
           </button>
           {canSwap && onSwap && (
-            <button type="button" role="menuitem" className="session-context-item" onMouseEnter={() => scheduleSubmenu(false)} onClick={() => run(onSwap)}>
+            <button type="button" role="menuitem" className="session-context-item" onMouseEnter={() => scheduleSubmenu(null)} onClick={() => run(onSwap)}>
               <span>Swap Split Panes</span>
             </button>
           )}
-          <button type="button" role="menuitem" className="session-context-item" onMouseEnter={() => scheduleSubmenu(false)} onClick={() => run(onCloseSplit)}>
+          <button type="button" role="menuitem" className="session-context-item" onMouseEnter={() => scheduleSubmenu(null)} onClick={() => run(onCloseSplit)}>
             <span>Close Split Pane</span>
             <span className="session-context-shortcut">Ctrl+Shift+\</span>
           </button>
@@ -309,10 +358,10 @@ export function SessionContextMenu({
 
         {allowOpenWindow && onOpenWindow && <>
           <div className="session-context-separator" role="separator" />
-          <button type="button" role="menuitem" className="session-context-item" onMouseEnter={() => scheduleSubmenu(false)} onClick={() => run(() => onOpenWindow('move'))}>
+          <button type="button" role="menuitem" className="session-context-item" onMouseEnter={() => scheduleSubmenu(null)} onClick={() => run(() => onOpenWindow('move'))}>
             <span>Move into New Window</span>
           </button>
-          <button type="button" role="menuitem" className="session-context-item" onMouseEnter={() => scheduleSubmenu(false)} onClick={() => run(() => onOpenWindow('copy'))}>
+          <button type="button" role="menuitem" className="session-context-item" onMouseEnter={() => scheduleSubmenu(null)} onClick={() => run(() => onOpenWindow('copy'))}>
             <span>Copy into New Window</span>
             <span className="session-context-shortcut">Ctrl+K O</span>
           </button>
@@ -321,19 +370,75 @@ export function SessionContextMenu({
         {(onUnlink || onDeleteGroupSession) && <>
           {(onSplit || (allowOpenWindow && onOpenWindow)) && <div className="session-context-separator" role="separator" />}
           {onUnlink && (
-            <button type="button" role="menuitem" className="session-context-item" onMouseEnter={() => scheduleSubmenu(false)} onClick={() => run(onUnlink)}>
+            <button type="button" role="menuitem" className="session-context-item" onMouseEnter={() => scheduleSubmenu(null)} onClick={() => run(onUnlink)}>
               <span>Unlink Session</span>
             </button>
           )}
           {onDeleteGroupSession && (
-            <button type="button" role="menuitem" className="session-context-item is-danger" onMouseEnter={() => scheduleSubmenu(false)} onClick={() => run(onDeleteGroupSession)}>
+            <button type="button" role="menuitem" className="session-context-item is-danger" onMouseEnter={() => scheduleSubmenu(null)} onClick={() => run(onDeleteGroupSession)}>
               <span>Delete Group Session...</span>
             </button>
           )}
         </>}
       </div>
 
-      {submenuOpen && onSplit && (
+      {activeSubmenu === 'fork' && showForkAction && onForkSession && (
+        <div
+          ref={submenuRef}
+          className="session-context-menu session-context-submenu session-context-fork-submenu"
+          data-side="right"
+          role="menu"
+          aria-label="Fork session to task"
+          onContextMenu={(event) => event.preventDefault()}
+          onMouseEnter={() => scheduleSubmenu('fork')}
+          onMouseLeave={() => scheduleSubmenu(null)}
+          onKeyDown={onSubmenuKeyDown}
+        >
+          {(forkTasks?.length ?? 0) > 6 && (
+            <div className="session-context-filter">
+              <input
+                type="text"
+                aria-label="Filter destination tasks"
+                placeholder="Filter tasks..."
+                value={forkFilter}
+                onChange={(event) => setForkFilter(event.target.value)}
+              />
+            </div>
+          )}
+          <button
+            type="button"
+            role="menuitem"
+            className="session-context-item session-context-fork-target"
+            onClick={() => run(() => onForkSession(target.taskId))}
+          >
+            <span className="session-context-item-label">
+              <Icon name="repo-forked" />
+              <span>{currentForkTask ? `${currentForkTask.id} · ${currentForkTask.title}` : target.taskId}</span>
+            </span>
+            <span className="session-context-shortcut">Current</span>
+          </button>
+          {otherForkTasks.length > 0 && <div className="session-context-separator" role="separator" />}
+          <div className="session-context-fork-list">
+            {otherForkTasks.map((taskOption) => (
+              <button
+                key={taskOption.id}
+                type="button"
+                role="menuitem"
+                className="session-context-item session-context-fork-target"
+                title={`${taskOption.id} · ${taskOption.title}`}
+                onClick={() => run(() => onForkSession(taskOption.id))}
+              >
+                <span className="session-context-fork-task-text">{taskOption.id} · {taskOption.title}</span>
+              </button>
+            ))}
+          </div>
+          {forkFilter.trim() && otherForkTasks.length === 0 && (
+            <div className="session-context-empty muted">No matching other tasks</div>
+          )}
+        </div>
+      )}
+
+      {activeSubmenu === 'split' && onSplit && (
         <div
           ref={submenuRef}
           className="session-context-menu session-context-submenu"
@@ -341,8 +446,8 @@ export function SessionContextMenu({
           role="menu"
           aria-label="Split and Move"
           onContextMenu={(event) => event.preventDefault()}
-          onMouseEnter={() => scheduleSubmenu(true)}
-          onMouseLeave={() => scheduleSubmenu(false)}
+          onMouseEnter={() => scheduleSubmenu('split')}
+          onMouseLeave={() => scheduleSubmenu(null)}
           onKeyDown={onSubmenuKeyDown}
         >
           {SUBMENU_DIRECTIONS.map((item) => (

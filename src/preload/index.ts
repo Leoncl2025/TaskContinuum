@@ -125,6 +125,10 @@ const agentHost: AgentHostBridge = {
   cancel: (target, turnId) => ipcRenderer.invoke('agent-host:cancel', target, turnId),
   rename: (target, title) => ipcRenderer.invoke('agent-host:rename', target, title),
   setSessionConfig: (target, patch) => ipcRenderer.invoke('agent-host:set-session-config', target, patch),
+  forkSession: (target, taskId, title) => title === undefined
+    ? ipcRenderer.invoke('agent-host:fork', target, taskId)
+    : ipcRenderer.invoke('agent-host:fork', target, taskId, title),
+  promoteChat: (target, taskId) => ipcRenderer.invoke('agent-host:promote-chat', target, taskId),
   onView: (listener) => {
     const receive = (_event: Electron.IpcRendererEvent, value: { id: string; view: AgentHostView }) => listener(value)
     ipcRenderer.on('agent-host:view', receive)
