@@ -17,6 +17,7 @@ type Publication = z.infer<typeof publicationSchema>
 
 export class ManagedDevTunnels {
   private operation?: { abort: AbortController; promise: Promise<void> }
+  private refreshing?: Promise<void>
   private failedOperation?: 'signing-in' | 'starting'
   private publication?: Publication
   private host?: Awaited<ReturnType<typeof startSessionSshHost>>
@@ -36,17 +37,28 @@ export class ManagedDevTunnels {
 
   async status(refresh = false): Promise<DevTunnelStatus> {
     if (refresh && !this.operation) {
-      try {
-        const login = await this.cli.status()
-        this.state.installed = login.installed
-        this.state.account = login.account
-        if (login.accountId && this.failedOperation === 'signing-in') {
-          this.failedOperation = undefined
-          this.state.state = 'idle'
-          this.state.error = undefined
+      this.refreshing ??= (async () => {
+        try {
+          const login = await this.cli.status()
+          this.state.installed = login.installed
+          this.state.account = login.account
+          if (login.accountId && this.failedOperation === 'signing-in') {
+            this.failedOperation = undefined
+            this.state.state = 'idle'
+            this.state.error = undefined
+          } else if (!this.failedOperation && (!this.cloudHost || this.cloudHost.connected())) {
+            this.state.error = undefined
+          }
+          if (this.cloudHost && this.publication?.accountId !== login.accountId) await this.stop()
+        } catch (error) {
+          if ((error as { installed?: boolean })?.installed === true) {
+            this.state.installed = true
+            this.state.account = undefined
+          }
+          this.state.error = error instanceof Error ? error.message : 'Dev Tunnel status unavailable.'
         }
-        if (this.cloudHost && this.publication?.accountId !== login.accountId) await this.stop()
-      } catch (error) { this.state.error = error instanceof Error ? error.message : 'Dev Tunnel status unavailable.' }
+      })().finally(() => { this.refreshing = undefined })
+      await this.refreshing
     }
     if (this.cloudHost && !this.cloudHost.connected()) { this.state.state = 'offline'; this.state.error = 'The private publication disconnected. Waiting to reconnect; no message will be replayed.' }
     return structuredClone(this.state)

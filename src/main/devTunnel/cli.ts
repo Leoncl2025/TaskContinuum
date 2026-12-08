@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process'
-import { access } from 'node:fs/promises'
+import * as fsPromises from 'node:fs/promises'
+import { homedir } from 'node:os'
 import { delimiter, join, win32 } from 'node:path'
 import { z } from 'zod'
 import { devTunnelIdSchema } from './protocol'
@@ -11,20 +12,174 @@ const signInFailure = 'Microsoft sign-in did not complete. Complete the account 
 
 export function parseDevTunnelJson(output: string): unknown {
   let value = output.trim()
-  if (value.startsWith('Welcome to dev tunnels!')) {
-    const start = value.indexOf('\n{')
-    if (start < 0) throw new Error('No structured CLI response.')
-    value = value.slice(start + 1)
+  if (
+    value.startsWith('Welcome to dev tunnels!')
+    || value.startsWith('You are using an older version of the devtunnel CLI.')
+  ) {
+    const match = /\r?\n(\{[\s\S]*)$/.exec(value)
+    if (!match) throw new Error('No structured CLI response.')
+    value = match[1]
   }
   return JSON.parse(value) as unknown
 }
 
-async function executable(): Promise<string> {
+function splitPathDirectories(rawPath: string | undefined): string[] {
+  if (!rawPath) return []
+  return rawPath
+    .split(delimiter)
+    .map((entry) => entry.trim().replace(/^"(.*)"$/, '$1'))
+    .filter(Boolean)
+}
+
+function expandWindowsEnvVars(raw: string, env: NodeJS.ProcessEnv = process.env): string {
+  const envByLower = new Map<string, string>()
+  for (const [k, v] of Object.entries(env)) {
+    if (typeof v === 'string') envByLower.set(k.toLowerCase(), v)
+  }
+  return raw.replace(/%([^%]+)%/g, (match, varName: string) => envByLower.get(varName.toLowerCase()) ?? match)
+}
+
+async function queryWindowsRegistryPath(regKey: string): Promise<string | undefined> {
+  const regExe = join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'reg.exe')
+  return new Promise<string | undefined>((resolve) => {
+    let child: ReturnType<typeof spawn>
+    try {
+      child = spawn(regExe, ['query', regKey, '/v', 'Path'], {
+        windowsHide: true,
+        shell: false,
+        stdio: ['ignore', 'pipe', 'ignore'],
+        signal: AbortSignal.timeout(1500),
+      })
+    } catch {
+      resolve(undefined)
+      return
+    }
+    if (!child?.stdout) {
+      resolve(undefined)
+      return
+    }
+    const chunks: Buffer[] = []
+    let bytes = 0
+    child.stdout.on('data', (chunk: Buffer) => {
+      bytes += chunk.byteLength
+      if (bytes <= 65536) chunks.push(chunk)
+    })
+    child.once('error', () => resolve(undefined))
+    child.once('close', (code) => {
+      if (code !== 0) { resolve(undefined); return }
+      const text = Buffer.concat(chunks).toString('utf8')
+      const match = /\bPath\s+REG_(?:EXPAND_)?SZ\s+([^\r\n]+)/i.exec(text)
+      resolve(match?.[1]?.trim())
+    })
+  })
+}
+
+async function wingetPackageCandidates(localAppData: string, name: string): Promise<string[]> {
+  let entries: Array<{ name: string; isDirectory(): boolean }>
+  const packagesRoot = join(localAppData, 'Microsoft', 'WinGet', 'Packages')
+  try {
+    if (typeof fsPromises.readdir !== 'function') return []
+    entries = await fsPromises.readdir(packagesRoot, { withFileTypes: true })
+  } catch {
+    return []
+  }
+  const results: string[] = []
+  for (const entry of entries) {
+    if (!entry.isDirectory() || !/^Microsoft\.devtunnel/i.test(entry.name)) continue
+    const pkgDir = join(packagesRoot, entry.name)
+    results.push(join(pkgDir, name))
+    try {
+      const subEntries = await fsPromises.readdir(pkgDir, { withFileTypes: true })
+      for (const sub of subEntries) {
+        if (sub.isDirectory()) results.push(join(pkgDir, sub.name, name))
+      }
+    } catch {
+      // Ignore unreadable package subdirectories.
+    }
+  }
+  return results
+}
+
+export async function resolveDevTunnelExecutable(): Promise<string> {
   const name = process.platform === 'win32' ? 'devtunnel.exe' : 'devtunnel'
-  const paths = [...process.platform === 'win32' && process.env.LOCALAPPDATA ? [join(process.env.LOCALAPPDATA, 'Microsoft', 'WinGet', 'Links', name)] : [],
-    ...(process.env.PATH ?? '').split(delimiter).filter(Boolean).map((directory) => join(directory, name))]
-  for (const file of paths) { try { await access(file); return file } catch { continue } }
+  const checked = new Set<string>()
+  const tryCandidates = async (candidates: readonly string[]): Promise<string | undefined> => {
+    for (const file of candidates) {
+      const key = process.platform === 'win32' ? file.toLowerCase() : file
+      if (!file || checked.has(key)) continue
+      checked.add(key)
+      try {
+        await fsPromises.access(file)
+        return file
+      } catch {
+        continue
+      }
+    }
+    return undefined
+  }
+
+  const envPathDirs = splitPathDirectories(process.env.PATH ?? process.env.Path)
+  const initialCandidates: string[] = []
+  if (process.platform === 'win32') {
+    const localAppData = process.env.LOCALAPPDATA
+    const userProfile = process.env.USERPROFILE
+    const programFiles = process.env.ProgramFiles
+    const programData = process.env.ProgramData
+    if (localAppData) initialCandidates.push(join(localAppData, 'Microsoft', 'WinGet', 'Links', name))
+    if (programFiles) initialCandidates.push(join(programFiles, 'WinGet', 'Links', name))
+    for (const dir of envPathDirs) initialCandidates.push(join(dir, name))
+    if (userProfile) {
+      initialCandidates.push(
+        join(userProfile, 'bin', name),
+        join(userProfile, 'scoop', 'shims', name),
+      )
+    }
+    if (localAppData) {
+      initialCandidates.push(
+        join(localAppData, 'Programs', 'devtunnel', name),
+        join(localAppData, 'Microsoft', 'DevTunnels', name),
+        join(localAppData, 'Microsoft', 'WindowsApps', name),
+      )
+    }
+    if (programData) initialCandidates.push(join(programData, 'chocolatey', 'bin', name))
+  } else {
+    for (const dir of envPathDirs) initialCandidates.push(join(dir, name))
+    const home = process.env.HOME || homedir()
+    initialCandidates.push(
+      join(home, '.local', 'bin', name),
+      join(home, 'bin', name),
+      join('/opt/homebrew/bin', name),
+      join('/usr/local/bin', name),
+      join('/snap/bin', name),
+    )
+  }
+
+  const fastHit = await tryCandidates(initialCandidates)
+  if (fastHit) return fastHit
+
+  if (process.platform === 'win32') {
+    if (process.env.LOCALAPPDATA) {
+      const pkgHit = await tryCandidates(await wingetPackageCandidates(process.env.LOCALAPPDATA, name))
+      if (pkgHit) return pkgHit
+    }
+    // Query live User and Machine PATH from Windows Registry so a CLI installed after TC launched is found on Refresh.
+    const [userRegPath, machineRegPath] = await Promise.all([
+      queryWindowsRegistryPath('HKCU\\Environment'),
+      queryWindowsRegistryPath('HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment'),
+    ])
+    const regDirs = [
+      ...splitPathDirectories(userRegPath ? expandWindowsEnvVars(userRegPath) : undefined),
+      ...splitPathDirectories(machineRegPath ? expandWindowsEnvVars(machineRegPath) : undefined),
+    ]
+    const regHit = await tryCandidates(regDirs.map((dir) => join(dir, name)))
+    if (regHit) return regHit
+  }
+
   throw new Error('Install the Microsoft Dev Tunnel CLI, then refresh. No system SSH Server is needed for this mode.')
+}
+
+async function executable(): Promise<string> {
+  return resolveDevTunnelExecutable()
 }
 
 async function windowsSignIn(file: string, signal: AbortSignal): Promise<void> {
@@ -83,7 +238,7 @@ export async function runDevTunnelJson(args: string[], signal: AbortSignal): Pro
       if (exceeded) { reject(new Error('The Dev Tunnel CLI response exceeds its limit.')); return }
       const output = Buffer.concat(chunks).toString('utf8').trim()
       if (code !== 0) {
-        if (args[0] === 'user' && args[1] === 'show' && /not logged in|not signed in|no user/i.test(output + diagnostic)) { resolve({ status: 'Signed out' }); return }
+        if (args[0] === 'user' && args[1] === 'show' && /not logged in|not signed in|signed out|no user|login required/i.test(output + diagnostic)) { resolve({ status: 'Signed out' }); return }
         reject(new Error(signingIn ? signInFailure : `Dev Tunnel ${args[0]} failed. Check company sign-in, tunnel ownership, quota and approved network access.`))
         return
       }
@@ -99,10 +254,15 @@ export class DevTunnelCli {
   constructor(private readonly run: CliRunner = runDevTunnelJson) {}
   async status(signal: AbortSignal = AbortSignal.timeout(15000)): Promise<TunnelLogin> {
     if (this.run === runDevTunnelJson) { try { await executable() } catch { return { installed: false } } }
-    const result = z.object({ status: z.string(), provider: z.string().optional(), username: z.string().max(300).optional(), tenantId: z.string().optional(), objectId: z.string().optional() }).parse(await this.run(['user', 'show', '--json'], signal))
-    if (result.status !== 'Logged in') return { installed: true }
-    if (result.provider !== 'microsoft' || !result.username || !result.tenantId || !result.objectId) throw new Error('Sign in to Dev Tunnel with your company Microsoft account.')
-    return { installed: true, account: result.username, accountId: `${result.tenantId}:${result.objectId}` }
+    try {
+      const result = z.object({ status: z.string(), provider: z.string().optional(), username: z.string().max(300).optional(), tenantId: z.string().optional(), objectId: z.string().optional() }).parse(await this.run(['user', 'show', '--json'], signal))
+      if (result.status !== 'Logged in') return { installed: true }
+      if (result.provider !== 'microsoft' || !result.username || !result.tenantId || !result.objectId) throw new Error('Sign in to Dev Tunnel with your company Microsoft account.')
+      return { installed: true, account: result.username, accountId: `${result.tenantId}:${result.objectId}` }
+    } catch (error) {
+      const wrapped = error instanceof Error ? error : new Error('Dev Tunnel status unavailable.')
+      throw Object.assign(wrapped, { installed: true })
+    }
   }
   async login(signal: AbortSignal): Promise<void> { await this.run(['user', 'login', '--entra', '--use-browser-auth', '--json'], signal) }
   async create(name: string, signal: AbortSignal): Promise<string> {

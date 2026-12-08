@@ -252,4 +252,28 @@ describe('native Agent Host remote device controls', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Sync now' }))
     await waitFor(() => expect(api.syncNow).toHaveBeenCalledTimes(2))
   })
+
+  it('detects newly installed Dev Tunnel CLI on Refresh or window focus without stale poll overwrites', async () => {
+    const { devTunnels } = fixture()
+    let cliInstalledOnDisk = false
+    let cachedState: DevTunnelStatus = { installed: false, state: 'idle' }
+    vi.mocked(devTunnels.status).mockImplementation(async (refresh) => {
+      if (refresh) {
+        cachedState = { installed: cliInstalledOnDisk, state: 'idle' }
+      }
+      return { ...cachedState }
+    })
+
+    render(<RemoteDevicesDialog onClose={vi.fn()} />)
+    expect(await screen.findByRole('button', { name: 'Install Dev Tunnel CLI' })).toBeInTheDocument()
+    expect(screen.getByText('Not installed')).toBeInTheDocument()
+
+    // User installs Dev Tunnel CLI externally while TC is already open, then clicks Refresh!
+    cliInstalledOnDisk = true
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh Dev Tunnel status' }))
+
+    expect(await screen.findByRole('button', { name: 'Sign in with Microsoft' })).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Install Dev Tunnel CLI' })).not.toBeInTheDocument()
+    expect(screen.getByText('Signed out')).toBeInTheDocument()
+  })
 })

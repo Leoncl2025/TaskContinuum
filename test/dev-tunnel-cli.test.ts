@@ -2,8 +2,9 @@
 import { spawn } from 'node:child_process'
 import { EventEmitter } from 'node:events'
 import { PassThrough } from 'node:stream'
+import { access } from 'node:fs/promises'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { DevTunnelCli, runDevTunnelJson } from '../src/main/devTunnel/cli'
+import { DevTunnelCli, parseDevTunnelJson, resolveDevTunnelExecutable, runDevTunnelJson } from '../src/main/devTunnel/cli'
 
 vi.mock('node:child_process', () => ({ spawn: vi.fn() }))
 vi.mock('node:fs/promises', () => ({ access: vi.fn(async () => {}) }))
@@ -69,5 +70,48 @@ describe('Dev Tunnel CLI process policy', () => {
       await expect(new DevTunnelCli().login(new AbortController().signal)).rejects.toThrow('standard location')
       expect(spawn).not.toHaveBeenCalled()
     } finally { vi.unstubAllEnvs() }
+  })
+
+  it('parses structured JSON preceded by arbitrary CLI banners (welcome, version upgrade warnings, CRLF)', () => {
+    const banner = [
+      'You are using an older version of the devtunnel CLI. Please upgrade to the latest version.',
+      '- Direct download: https://aka.ms/TunnelsCliDownload/win-x64',
+      '{\r',
+      '  "status": "Logged in",\r',
+      '  "provider": "microsoft"\r',
+      '}',
+    ].join('\r\n')
+    expect(parseDevTunnelJson(banner)).toEqual({ status: 'Logged in', provider: 'microsoft' })
+  })
+
+  it.runIf(process.platform === 'win32')('discovers a newly installed devtunnel.exe from live Windows Registry Path when stale process.env.PATH lacks it', async () => {
+    vi.stubEnv('PATH', 'C:\\Windows\\System32')
+    vi.stubEnv('USERPROFILE', 'C:\\Users\\tester')
+    vi.stubEnv('LOCALAPPDATA', 'C:\\Users\\tester\\AppData\\Local')
+    const expectedExe = 'C:\\Users\\tester\\custom-devtunnel-dir\\devtunnel.exe'
+    vi.mocked(access).mockImplementation(async (candidate) => {
+      if (String(candidate).toLowerCase() === expectedExe.toLowerCase()) return
+      throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' })
+    })
+    // Mock HKCU and HKLM reg.exe queries: HKCU returns newly added %USERPROFILE%\custom-devtunnel-dir!
+    vi.mocked(spawn).mockImplementation((_cmd, args) => {
+      const child = Object.assign(new EventEmitter(), { stdout: new PassThrough(), stderr: new PassThrough(), kill: vi.fn() })
+      const regKey = Array.isArray(args) ? String(args[1] ?? '') : ''
+      queueMicrotask(() => {
+        if (regKey === 'HKCU\\Environment') {
+          child.stdout.end('\r\nHKEY_CURRENT_USER\\Environment\r\n    Path    REG_EXPAND_SZ    %USERPROFILE%\\custom-devtunnel-dir;C:\\Other\r\n\r\n')
+          child.emit('close', 0)
+        } else {
+          child.stdout.end('')
+          child.emit('close', 1)
+        }
+      })
+      return child as unknown as ReturnType<typeof spawn>
+    })
+    try {
+      await expect(resolveDevTunnelExecutable()).resolves.toBe(expectedExe)
+    } finally {
+      vi.unstubAllEnvs()
+    }
   })
 })

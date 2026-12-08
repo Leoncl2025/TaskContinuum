@@ -196,4 +196,30 @@ describe('managed Dev Tunnel lifecycle', () => {
       expect(cloud.connect).not.toHaveBeenCalled()
     } finally { await manager.close(); await rm(root, { recursive: true, force: true }) }
   })
+
+  it('transitions installed from false to true on refresh even when signed in with a non-Microsoft provider, and clears stale errors after sign-out/sign-in', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'continuum-install-refresh-'))
+    const protector = { available: () => true, encrypt: (value: string) => Buffer.from(value), decrypt: (value: Buffer) => value.toString() }
+    let mode: 'wrong-provider' | 'signed-out' = 'wrong-provider'
+    const cli = new DevTunnelCli(async () => mode === 'wrong-provider'
+      ? { status: 'Logged in', provider: 'github', username: 'octocat' }
+      : { status: 'Signed out' })
+    const manager = new ManagedDevTunnels(root, new DeviceSshKeys(root, protector), cli, { host: vi.fn(), connect: vi.fn() })
+    try {
+      // Initially cached state starts with installed: false before probing
+      expect((await manager.status(false)).installed).toBe(false)
+      // Refresh probes CLI -> sees wrong provider error, STILL marks installed: true!
+      const afterInstall = await manager.status(true)
+      expect(afterInstall.installed).toBe(true)
+      expect(afterInstall.error).toContain('Microsoft account')
+      // User logs out of GitHub -> Refresh clears stale error while keeping installed: true!
+      mode = 'signed-out'
+      const afterLogout = await manager.status(true)
+      expect(afterLogout).toMatchObject({ installed: true, state: 'idle' })
+      expect(afterLogout.error).toBeUndefined()
+    } finally {
+      await manager.close()
+      await rm(root, { recursive: true, force: true })
+    }
+  })
 })
