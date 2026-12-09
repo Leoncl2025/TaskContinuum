@@ -460,13 +460,6 @@ export function registerAgentHostBridge<W extends BackendWindowHandle = BackendW
     await current(event, window, root)
     return promoted
   })
-  handleDesktopOperation(ipc, 'agent-host:dispose', async (event: E, value: unknown) => {
-    const window = requireWindow(event)
-    const root = await currentRoot()
-    const target = agentHostTargetSchema.parse(value)
-    await current(event, window, root, target)
-    await manager.disposeSession(root, target)
-  })
   return {
     close: () => {
       for (const watch of watches.values()) watch.close()

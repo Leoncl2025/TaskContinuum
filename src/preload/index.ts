@@ -4,7 +4,7 @@ import type { BackendToRendererPortMessage, RendererToBackendPortMessage } from 
 import type { DesktopBridge, DesktopInfo, SessionWindowActivatedEvent, SessionWindowFocusSyncEvent, SessionWindowHandoffEvent, SessionWindowNavigateEvent, SessionWindowSummary } from '../shared/desktop'
 import type { WorkspaceBridge } from '../shared/workspace'
 import type { RemoteVSCodeBridge } from '../shared/remoteVSCode'
-import type { AgentHostBridge, AgentHostView } from '../shared/agentHost'
+import type { AgentHostBridge, AgentHostTarget, AgentHostView } from '../shared/agentHost'
 import type { GroupSessionBridge } from '../shared/groupSessions'
 import type { UpdateBridge, UpdateState } from '../shared/updates'
 
@@ -19,9 +19,21 @@ interface PreloadMessagePort {
   close(): void
 }
 
+interface ManagedWatchEntry {
+  readonly clientWatchId: string
+  readonly target: AgentHostTarget
+  backendWatchId?: string
+  lastView?: AgentHostView
+  closed: boolean
+  readonly terminals: Map<string, { readonly resource: string; readonly leaseId: string }>
+}
+
 const directPortAvailable = typeof ipcRenderer.send === 'function'
 let activePort: PreloadMessagePort | undefined
+let hadConnectedPort = false
+let portGeneration = 0
 let nextRequestId = 1
+let nextClientWatchSeq = 1
 let overriddenChannels = new Set<string>()
 const pendingRequests = new Map<number, {
   resolve(value: unknown): void
@@ -29,6 +41,9 @@ const pendingRequests = new Map<number, {
 }>()
 const portEventListeners = new Map<string, Set<(...args: unknown[]) => void>>()
 let waitingPortResolvers: Array<(port: PreloadMessagePort) => void> = []
+const managedWatches = new Map<string, ManagedWatchEntry>()
+const backendToClientWatchId = new Map<string, string>()
+const earlyBackendViews = new Map<string, AgentHostView>()
 
 function dispatchPortEvent(channel: string, args: readonly unknown[]): void {
   const set = portEventListeners.get(channel)
@@ -42,12 +57,112 @@ function dispatchPortEvent(channel: string, args: readonly unknown[]): void {
   }
 }
 
+function markManagedWatchesOffline(reason: string): void {
+  backendToClientWatchId.clear()
+  earlyBackendViews.clear()
+  for (const entry of managedWatches.values()) {
+    if (entry.closed) continue
+    entry.backendWatchId = undefined
+    const baseView: AgentHostView = entry.lastView ?? {
+      target: entry.target,
+      state: 'offline',
+      canSend: false,
+      readOnly: false,
+      terminals: {},
+    }
+    const offlineView: AgentHostView = {
+      ...baseView,
+      state: 'offline',
+      canSend: false,
+      error: reason,
+    }
+    entry.lastView = offlineView
+    dispatchPortEvent('agent-host:view', [{ id: entry.clientWatchId, view: offlineView }])
+  }
+}
+
+function handleBackendDisconnected(): void {
+  const previous = activePort
+  activePort = undefined
+  if (previous) {
+    try { previous.close() } catch { /* Ignore */ }
+  }
+  const err = new Error('Backend service restarted; retry your action.')
+  for (const pending of pendingRequests.values()) {
+    pending.reject(err)
+  }
+  pendingRequests.clear()
+  markManagedWatchesOffline('Backend service disconnected; reconnecting...')
+}
+
+function rebindManagedWatch(entry: ManagedWatchEntry, generation: number): void {
+  if (entry.closed || portGeneration !== generation) return
+  void invokeBackend<string>('agent-host:watch', entry.target).then(
+    (newBackendId) => {
+      if (entry.closed || portGeneration !== generation) {
+        void invokeBackend('agent-host:unwatch', newBackendId).catch(() => undefined)
+        return
+      }
+      entry.backendWatchId = newBackendId
+      backendToClientWatchId.set(newBackendId, entry.clientWatchId)
+      const buffered = earlyBackendViews.get(newBackendId)
+      if (buffered) {
+        earlyBackendViews.delete(newBackendId)
+        entry.lastView = buffered
+        dispatchPortEvent('agent-host:view', [{ id: entry.clientWatchId, view: buffered }])
+      }
+      for (const lease of entry.terminals.values()) {
+        void invokeBackend('agent-host:terminal', newBackendId, lease.resource, lease.leaseId, false).catch(() => undefined)
+      }
+    },
+    (error: unknown) => {
+      if (entry.closed || portGeneration !== generation) return
+      const offlineView: AgentHostView = {
+        ...(entry.lastView ?? { target: entry.target, state: 'offline', canSend: false, readOnly: false, terminals: {} }),
+        state: 'offline',
+        canSend: false,
+        error: error instanceof Error ? error.message : 'Agent Host access is unavailable.',
+      }
+      entry.lastView = offlineView
+      dispatchPortEvent('agent-host:view', [{ id: entry.clientWatchId, view: offlineView }])
+    },
+  )
+}
+
+function routeBackendEvent(channel: string, args: readonly unknown[]): void {
+  if (channel === 'agent-host:view' && args.length > 0) {
+    const payload = args[0] as { id?: string; view?: AgentHostView } | undefined
+    if (payload && typeof payload.id === 'string' && payload.view) {
+      const clientId = backendToClientWatchId.get(payload.id)
+      if (clientId) {
+        const entry = managedWatches.get(clientId)
+        if (entry && !entry.closed) {
+          entry.lastView = payload.view
+          dispatchPortEvent(channel, [{ id: clientId, view: payload.view }])
+        }
+        return
+      }
+      if (managedWatches.size > 0) {
+        if (earlyBackendViews.size >= 64) {
+          const oldest = earlyBackendViews.keys().next().value
+          if (oldest) earlyBackendViews.delete(oldest)
+        }
+        earlyBackendViews.set(payload.id, payload.view)
+        return
+      }
+    }
+  }
+  dispatchPortEvent(channel, args)
+}
+
 function attachDirectBackendPort(port: PreloadMessagePort, overrides?: readonly string[]): void {
   if (overrides) {
     overriddenChannels = new Set(overrides)
   }
+  const isReconnect = hadConnectedPort
+  hadConnectedPort = true
+  const generation = ++portGeneration
   const previous = activePort
-  activePort = port
   if (previous && previous !== port) {
     try { previous.close() } catch { /* Ignore */ }
     const restartErr = new Error('Backend service restarted; retry your action.')
@@ -55,7 +170,9 @@ function attachDirectBackendPort(port: PreloadMessagePort, overrides?: readonly 
       pending.reject(restartErr)
     }
     pendingRequests.clear()
+    markManagedWatchesOffline('Backend service restarted; reconnecting...')
   }
+  activePort = port
 
   port.onmessage = (event: PreloadPortMessageEvent) => {
     const msg = event.data
@@ -69,7 +186,7 @@ function attachDirectBackendPort(port: PreloadMessagePort, overrides?: readonly 
       return
     }
     if (msg.type === 'event') {
-      dispatchPortEvent(msg.channel, msg.args)
+      routeBackendEvent(msg.channel, msg.args)
     }
   }
   port.start()
@@ -80,11 +197,15 @@ function attachDirectBackendPort(port: PreloadMessagePort, overrides?: readonly 
     resolve(port)
   }
 
-  // Trigger state resynchronization if this port replaced a crashed backend host.
-  if (previous && previous !== port) {
+  if (isReconnect) {
     dispatchPortEvent('remote-vscode:git-status-changed', [])
     dispatchPortEvent('remote-vscode:git-bindings-changed', [])
     dispatchPortEvent('group-sessions:changed', [])
+    for (const entry of managedWatches.values()) {
+      if (!entry.closed) {
+        rebindManagedWatch(entry, generation)
+      }
+    }
   }
 }
 
@@ -93,6 +214,9 @@ if (directPortAvailable) {
     if (Array.isArray(channels)) {
       overriddenChannels = new Set(channels.filter((item): item is string => typeof item === 'string'))
     }
+  })
+  ipcRenderer.on('backend-port:disconnected', () => {
+    handleBackendDisconnected()
   })
   ipcRenderer.on('backend-port:connect', (event, meta: { overrides?: readonly string[] } | undefined) => {
     const transferred = event.ports?.[0] as unknown as PreloadMessagePort | undefined
@@ -248,11 +372,88 @@ const agentHost: AgentHostBridge = {
   bindCreation: (operationId) => invokeBackend('agent-host:bind-creation', operationId),
   abandonCreation: (operationId) => invokeBackend('agent-host:abandon-creation', operationId),
   models: (target) => invokeBackend('agent-host:models', target),
-  watch: (target) => invokeBackend('agent-host:watch', target),
-  unwatch: (id) => invokeBackend('agent-host:unwatch', id),
-  loadHistory: (watchId) => invokeBackend('agent-host:load-history', watchId),
-  terminal: (watchId, resource, leaseId, retry) => invokeBackend('agent-host:terminal', watchId, resource, leaseId, retry),
-  releaseTerminal: (watchId, resource, leaseId) => invokeBackend('agent-host:release-terminal', watchId, resource, leaseId),
+  watch: async (target) => {
+    if (!directPortAvailable || overriddenChannels.has('agent-host:watch')) {
+      return invokeBackend<string>('agent-host:watch', target)
+    }
+    const clientWatchId = `cw-${nextClientWatchSeq++}-${Math.random().toString(36).slice(2, 10)}`
+    const entry: ManagedWatchEntry = {
+      clientWatchId,
+      target,
+      closed: false,
+      terminals: new Map(),
+    }
+    managedWatches.set(clientWatchId, entry)
+    try {
+      const backendId = await invokeBackend<string>('agent-host:watch', target)
+      if (entry.closed) {
+        void invokeBackend('agent-host:unwatch', backendId).catch(() => undefined)
+        return clientWatchId
+      }
+      entry.backendWatchId = backendId
+      backendToClientWatchId.set(backendId, clientWatchId)
+      const buffered = earlyBackendViews.get(backendId)
+      if (buffered) {
+        earlyBackendViews.delete(backendId)
+        entry.lastView = buffered
+        dispatchPortEvent('agent-host:view', [{ id: clientWatchId, view: buffered }])
+      }
+      return clientWatchId
+    } catch (error) {
+      managedWatches.delete(clientWatchId)
+      throw error
+    }
+  },
+  unwatch: async (id) => {
+    const entry = managedWatches.get(id)
+    if (!entry) {
+      await invokeBackend('agent-host:unwatch', id)
+      return
+    }
+    entry.closed = true
+    managedWatches.delete(id)
+    const backendId = entry.backendWatchId
+    entry.backendWatchId = undefined
+    if (backendId) {
+      backendToClientWatchId.delete(backendId)
+      earlyBackendViews.delete(backendId)
+      await invokeBackend('agent-host:unwatch', backendId)
+    }
+  },
+  loadHistory: (watchId) => {
+    const entry = managedWatches.get(watchId)
+    if (entry) {
+      if (!entry.backendWatchId) return Promise.reject(new Error('Agent Host connection is reconnecting. Retry in a moment.'))
+      return invokeBackend('agent-host:load-history', entry.backendWatchId)
+    }
+    return invokeBackend('agent-host:load-history', watchId)
+  },
+  terminal: async (watchId, resource, leaseId, retry) => {
+    const entry = managedWatches.get(watchId)
+    if (entry) {
+      if (!entry.backendWatchId) throw new Error('Agent Host connection is reconnecting. Retry manually.')
+      const leaseKey = `${resource}:${leaseId}`
+      entry.terminals.set(leaseKey, { resource, leaseId })
+      try {
+        await invokeBackend('agent-host:terminal', entry.backendWatchId, resource, leaseId, retry)
+      } catch (error) {
+        entry.terminals.delete(leaseKey)
+        throw error
+      }
+      return
+    }
+    await invokeBackend('agent-host:terminal', watchId, resource, leaseId, retry)
+  },
+  releaseTerminal: async (watchId, resource, leaseId) => {
+    const entry = managedWatches.get(watchId)
+    if (entry) {
+      entry.terminals.delete(`${resource}:${leaseId}`)
+      if (!entry.backendWatchId) return
+      await invokeBackend('agent-host:release-terminal', entry.backendWatchId, resource, leaseId)
+      return
+    }
+    await invokeBackend('agent-host:release-terminal', watchId, resource, leaseId)
+  },
   send: (target, id, text, images, model) => invokeBackend('agent-host:send', target, id, text, images, model),
   queue: (target, id, text, images, model) => invokeBackend('agent-host:queue', target, id, text, images, model),
   removeQueued: (target, id) => invokeBackend('agent-host:remove-queued', target, id),
@@ -269,7 +470,6 @@ const agentHost: AgentHostBridge = {
     ? invokeBackend('agent-host:fork', target, taskId)
     : invokeBackend('agent-host:fork', target, taskId, title),
   promoteChat: (target, taskId) => invokeBackend('agent-host:promote-chat', target, taskId),
-  disposeSession: (target) => invokeBackend('agent-host:dispose', target),
   onView: (listener) => onBackendEvent('agent-host:view', (value) => listener(value as { id: string; view: AgentHostView })),
   onHistoryTransfer: (listener) => onBackendEvent('agent-host:history-transfer', (value) => listener(value as Parameters<typeof listener>[0])),
 }

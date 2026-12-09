@@ -358,6 +358,7 @@ describe('native-only preload boundary', () => {
       await import('../src/preload/index')
       expect(send).toHaveBeenCalledWith('backend-port:request')
       const onConnect = ipc.on.mock.calls.find(([channel]) => channel === 'backend-port:connect')![1]
+      const onDisconnected = ipc.on.mock.calls.find(([channel]) => channel === 'backend-port:disconnected')![1]
       const onOverrides = ipc.on.mock.calls.find(([channel]) => channel === 'backend-port:overrides')![1]
 
       const channel1 = new MessageChannel()
@@ -368,6 +369,10 @@ describe('native-only preload boundary', () => {
           receivedOnBackend.push({ id: msg.id, channel: msg.channel, args: msg.args })
           if (msg.channel === 'workspace:state') {
             channel1.port2.postMessage({ type: 'result', id: msg.id, ok: true, value: { current: null, recent: [] } })
+          } else if (msg.channel === 'agent-host:watch') {
+            channel1.port2.postMessage({ type: 'result', id: msg.id, ok: true, value: 'backend-watch-1' })
+          } else if (msg.channel === 'agent-host:terminal') {
+            channel1.port2.postMessage({ type: 'result', id: msg.id, ok: true, value: undefined })
           }
           // Leave 'agent-host:list' pending to verify crash-restart rejection on port swap!
         }
@@ -380,35 +385,61 @@ describe('native-only preload boundary', () => {
       const state = await window.workspace!.getState()
       expect(state).toEqual({ current: null, recent: [] })
       expect(ipc.invoke).not.toHaveBeenCalled()
-      expect(receivedOnBackend).toEqual([{ id: 1, channel: 'workspace:state', args: [] }])
 
-      // 2. Direct MessagePort streaming event push — zero CrBrowserMain involvement!
-      const viewListener = vi.fn()
-      const unlistenView = window.agentHost!.onView(viewListener)
+      // 2. Managed watch + terminal lease recovery across utilityProcess crash!
+      const viewEvents: Array<{ id: string; view: { state: string } }> = []
+      const unlistenView = window.agentHost!.onView((ev) => viewEvents.push(ev as { id: string; view: { state: string } }))
       const target = agentHostTargetFixture('direct-port')
+      const clientWatchId = await window.agentHost!.watch(target)
+      await window.agentHost!.terminal(clientWatchId, 'ahp-terminal:/t1', 'lease-1')
+
       channel1.port2.postMessage({
         type: 'event',
         channel: 'agent-host:view',
-        args: [{ id: 'watch-1', view: { target, state: 'connected', canSend: true, readOnly: false, terminals: {} } }],
+        args: [{ id: 'backend-watch-1', view: { target, state: 'connected', canSend: true, readOnly: false, terminals: {} } }],
       })
-      await vi.waitFor(() => expect(viewListener).toHaveBeenCalledOnce())
-      unlistenView()
+      await vi.waitFor(() => expect(viewEvents).toHaveLength(1))
+      expect(viewEvents[0]).toMatchObject({ id: clientWatchId, view: { state: 'connected' } })
 
-      // 3. Crash-isolation port replacement rejects stale in-flight requests cleanly and routes new requests to new port!
+      // Crash notification immediately marks watch offline (never stuck showing fake Connected)!
       const pendingList = window.agentHost!.list('local')
-      await vi.waitFor(() => expect(receivedOnBackend).toHaveLength(2))
+      await vi.waitFor(() => expect(receivedOnBackend.some((c) => c.channel === 'agent-host:list')).toBe(true))
+      onDisconnected({})
+      await expect(pendingList).rejects.toThrow('Backend service restarted')
+      expect(viewEvents.at(-1)).toMatchObject({ id: clientWatchId, view: { state: 'offline' } })
+
+      // Replacement utilityProcess port automatically rebinds watch & terminal lease under same clientWatchId!
       const channel2 = new MessageChannel()
+      const receivedOnBackend2: Array<{ channel: string; args: unknown[] }> = []
       channel2.port2.onmessage = (ev) => {
-        const msg = ev.data as { type: string; id: number; channel: string }
-        if (msg.type === 'invoke' && msg.channel === 'agent-host:list') {
-          channel2.port2.postMessage({ type: 'result', id: msg.id, ok: true, value: { sessions: [], warnings: [] } })
+        const msg = ev.data as { type: string; id: number; channel: string; args: unknown[] }
+        if (msg.type === 'invoke') {
+          receivedOnBackend2.push({ channel: msg.channel, args: msg.args })
+          if (msg.channel === 'agent-host:watch') {
+            channel2.port2.postMessage({ type: 'result', id: msg.id, ok: true, value: 'backend-watch-2' })
+            channel2.port2.postMessage({
+              type: 'event',
+              channel: 'agent-host:view',
+              args: [{ id: 'backend-watch-2', view: { target, state: 'connected', canSend: true, readOnly: false, terminals: {} } }],
+            })
+          } else if (msg.channel === 'agent-host:terminal') {
+            channel2.port2.postMessage({ type: 'result', id: msg.id, ok: true, value: undefined })
+          } else if (msg.channel === 'agent-host:list') {
+            channel2.port2.postMessage({ type: 'result', id: msg.id, ok: true, value: { sessions: [], warnings: [] } })
+          }
         }
       }
       channel2.port2.start()
       onConnect({ ports: [channel2.port1] }, { overrides: [] })
-      await expect(pendingList).rejects.toThrow('Backend service restarted')
+
+      await vi.waitFor(() => expect(viewEvents.at(-1)).toMatchObject({ id: clientWatchId, view: { state: 'connected' } }))
+      await vi.waitFor(() => expect(receivedOnBackend2).toContainEqual({
+        channel: 'agent-host:terminal',
+        args: ['backend-watch-2', 'ahp-terminal:/t1', 'lease-1', false],
+      }))
       expect(await window.agentHost!.list('local')).toEqual({ sessions: [], warnings: [] })
       expect(ipc.invoke).not.toHaveBeenCalled()
+      unlistenView()
 
       // 4. Overridden ipcMain channel seamlessly delegates only that channel to ipcRenderer.invoke!
       onOverrides({}, ['agent-host:list'])

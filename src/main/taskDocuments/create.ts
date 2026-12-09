@@ -463,35 +463,53 @@ export function createTaskDocuments(
   }
 }
 
-function collectDirectoryFiles(files: SafeWorkspaceFiles, rootDir: string, currentDir: string, acc: string[]): void {
+function collectDirectoryDeletionPlan(
+  files: SafeWorkspaceFiles,
+  rootDir: string,
+  currentDir: string,
+  fileEntries: OwnedEntry[],
+  dirEntries: OwnedEntry[],
+  relativeFiles: string[],
+): void {
   const checkedDir = files.contained(currentDir)
   const dirStat = fs.lstatSync(checkedDir)
   if (!dirStat.isDirectory() || dirStat.isSymbolicLink()) {
     throw new Error(`Refusing to delete linked or non-directory task path: ${currentDir}`)
   }
   for (const entry of fs.readdirSync(checkedDir, { withFileTypes: true })) {
+    if (entry.name.toLowerCase() === '.git') {
+      throw new Error(`Refusing to delete task directory containing nested Git metadata (.git): ${path.join(checkedDir, entry.name)}`)
+    }
     const childPath = files.contained(path.join(checkedDir, entry.name))
     const childStat = fs.lstatSync(childPath)
     if (childStat.isSymbolicLink()) {
       throw new Error(`Refusing to delete symbolic link inside task directory: ${childPath}`)
     }
     if (childStat.isDirectory()) {
-      collectDirectoryFiles(files, rootDir, childPath, acc)
+      collectDirectoryDeletionPlan(files, rootDir, childPath, fileEntries, dirEntries, relativeFiles)
     } else if (childStat.isFile()) {
       if (childStat.nlink !== 1) {
         throw new Error(`Refusing to delete hard-linked task file: ${childPath}`)
       }
-      acc.push(path.relative(rootDir, childPath).split(path.sep).join('/'))
+      fileEntries.push({ file: childPath, stat: childStat })
+      relativeFiles.push(path.relative(rootDir, childPath).split(path.sep).join('/'))
     } else {
       throw new Error(`Refusing to delete special file inside task directory: ${childPath}`)
     }
   }
+  // Bottom-up order: child directories are pushed before their parent directory.
+  dirEntries.push({ file: checkedDir, stat: dirStat })
 }
 
-export function deleteTaskDocuments(
-  root: string,
-  rawTaskId: string,
-): { deletedTaskIds: string[]; directories: string[]; files: string[] } {
+export interface PreparedTaskDeletion {
+  readonly deletedTaskIds: string[]
+  readonly directories: string[]
+  readonly files: string[]
+  commit(): void
+  release(): void
+}
+
+export function prepareTaskDeletion(root: string, rawTaskId: string): PreparedTaskDeletion {
   const targetTaskId = canonicalTaskIdSchema.parse(rawTaskId)
   const files = openFiles(root)
   const initialConfig = readConfig(files)
@@ -508,6 +526,18 @@ export function deleteTaskDocuments(
     throw error
   }
   const lockEntry = { file: lockPath, stat: fs.fstatSync(lock) }
+  let released = false
+  const release = () => {
+    if (released) return
+    released = true
+    try {
+      assertOwned(files, lockEntry)
+      fs.unlinkSync(files.contained(lockPath))
+    } finally {
+      fs.closeSync(lock)
+    }
+  }
+
   try {
     fs.writeFileSync(lock, `${JSON.stringify({ token: randomUUID(), pid: process.pid, at: new Date().toISOString(), action: 'delete', taskId: targetTaskId })}\n`)
     const currentFiles = openFiles(root)
@@ -569,29 +599,57 @@ export function deleteTaskDocuments(
     }
 
     const orderedTargets = [...seen].map((id) => byId.get(id)!).reverse()
+    const fileEntries: OwnedEntry[] = []
+    const dirEntries: OwnedEntry[] = []
     const allFiles: string[] = []
     const allDirs: string[] = []
     for (const item of orderedTargets) {
-      collectDirectoryFiles(currentFiles, currentFiles.root, item.absoluteDir, allFiles)
+      collectDirectoryDeletionPlan(currentFiles, currentFiles.root, item.absoluteDir, fileEntries, dirEntries, allFiles)
       allDirs.push(item.relativeDir)
     }
 
-    assertOwned(files, lockEntry)
-    for (const item of orderedTargets) {
-      fs.rmSync(currentFiles.contained(item.absoluteDir), { recursive: true, force: false })
-    }
-
+    let committed = false
     return {
       deletedTaskIds: [...seen],
       directories: allDirs,
       files: allFiles,
+      commit: () => {
+        if (released || committed) throw new Error('Task deletion plan is no longer active.')
+        assertOwned(files, lockEntry)
+        // Verify exact (dev, ino) identity of every approved file & directory before mutating disk!
+        for (const fEntry of fileEntries) assertOwned(currentFiles, fEntry)
+        for (const dEntry of dirEntries) assertOwned(currentFiles, dEntry)
+        for (const fEntry of fileEntries) {
+          assertOwned(currentFiles, fEntry)
+          fs.unlinkSync(currentFiles.contained(fEntry.file))
+        }
+        for (const dEntry of dirEntries) {
+          assertOwned(currentFiles, dEntry)
+          fs.rmdirSync(currentFiles.contained(dEntry.file))
+        }
+        committed = true
+      },
+      release,
+    }
+  } catch (error) {
+    release()
+    throw error
+  }
+}
+
+export function deleteTaskDocuments(
+  root: string,
+  rawTaskId: string,
+): { deletedTaskIds: string[]; directories: string[]; files: string[] } {
+  const plan = prepareTaskDeletion(root, rawTaskId)
+  try {
+    plan.commit()
+    return {
+      deletedTaskIds: plan.deletedTaskIds,
+      directories: plan.directories,
+      files: plan.files,
     }
   } finally {
-    try {
-      assertOwned(files, lockEntry)
-      fs.unlinkSync(files.contained(lockPath))
-    } finally {
-      fs.closeSync(lock)
-    }
+    plan.release()
   }
 }

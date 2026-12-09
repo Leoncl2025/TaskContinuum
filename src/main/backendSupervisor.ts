@@ -35,6 +35,10 @@ import type { WorkspaceState } from '../shared/workspace'
 
 type LocalUserProfile = DesktopInfo['userProfile']
 
+const BACKEND_STARTUP_TIMEOUT_MS = 15_000
+const BACKEND_SHUTDOWN_RPC_TIMEOUT_MS = 5_000
+const BACKEND_EXIT_TIMEOUT_MS = 1_500
+
 export interface BackendSupervisorOptions {
   readonly requireTrustedWindow: (event: IpcMainInvokeEvent) => BrowserWindow
   readonly isMainWindow: (window: BrowserWindow) => boolean
@@ -44,11 +48,14 @@ export interface BackendSupervisorOptions {
 export class BackendSupervisor {
   private child?: UtilityProcess
   private starting?: Promise<void>
+  private closing?: Promise<void>
   private stopping = false
   private nextCallId = 1
   private backendPid?: number
   private cachedUserProfile?: { expiresAt: number; value: LocalUserProfile | undefined }
+  private readonly expectedExitChildren = new WeakSet<UtilityProcess>()
   private readonly pendingCalls = new Map<number, {
+    readonly child: UtilityProcess
     resolve(value: unknown): void
     reject(error: Error): void
   }>()
@@ -144,12 +151,25 @@ export class BackendSupervisor {
   private spawnBackend(): Promise<void> {
     const entryPath = join(__dirname, 'backendHost.cjs')
     return new Promise<void>((resolve, reject) => {
-      let ready = false
+      let settled = false
       const child = utilityProcess.fork(entryPath, [], {
         serviceName: 'Task Continuum Backend Host',
         env: { ...process.env } as Record<string, string>,
       })
       this.child = child
+
+      const startupTimer = setTimeout(() => {
+        if (settled) return
+        settled = true
+        this.expectedExitChildren.add(child)
+        if (this.child === child) {
+          this.child = undefined
+          this.backendPid = undefined
+        }
+        try { child.kill() } catch { /* Ignore */ }
+        reject(new Error('Task Continuum Backend Host timed out during startup.'))
+      }, BACKEND_STARTUP_TIMEOUT_MS)
+      startupTimer.unref?.()
 
       child.on('message', (raw: unknown) => {
         const msg = raw as BackendToMainControlMessage | undefined
@@ -157,14 +177,16 @@ export class BackendSupervisor {
 
         switch (msg.type) {
           case 'ready': {
-            ready = true
+            if (settled) return
+            settled = true
+            clearTimeout(startupTimer)
             this.backendPid = msg.pid
             resolve()
             return
           }
           case 'main-reply': {
             const pending = this.pendingCalls.get(msg.id)
-            if (!pending) return
+            if (!pending || pending.child !== child) return
             this.pendingCalls.delete(msg.id)
             if (msg.ok) pending.resolve(msg.value)
             else pending.reject(deserializeBackendError(msg.error))
@@ -172,8 +194,8 @@ export class BackendSupervisor {
           }
           case 'platform-call': {
             void this.executePlatformCall(msg).then(
-              (value) => this.postToBackend({ type: 'platform-reply', id: msg.id, ok: true, value }),
-              (error: unknown) => this.postToBackend({
+              (value) => this.postToSpecificBackend(child, { type: 'platform-reply', id: msg.id, ok: true, value }),
+              (error: unknown) => this.postToSpecificBackend(child, {
                 type: 'platform-reply',
                 id: msg.id,
                 ok: false,
@@ -183,6 +205,7 @@ export class BackendSupervisor {
             return
           }
           case 'workspace-root-changed': {
+            if (this.child !== child) return
             this.cachedUserProfile = undefined
             this.options.onWorkspaceRootChanged(msg.root)
             return
@@ -191,29 +214,49 @@ export class BackendSupervisor {
       })
 
       child.once('exit', (code) => {
+        clearTimeout(startupTimer)
         if (this.child === child) {
           this.child = undefined
           this.backendPid = undefined
         }
-        const err = new Error(`Task Continuum Backend Host exited unexpectedly (code ${String(code)}).`)
-        for (const pending of this.pendingCalls.values()) {
-          pending.reject(err)
+        const expected = this.stopping || this.expectedExitChildren.has(child)
+        const err = new Error(
+          expected
+            ? 'Task Continuum Backend Host stopped.'
+            : `Task Continuum Backend Host exited unexpectedly (code ${String(code)}).`,
+        )
+        for (const [callId, pending] of [...this.pendingCalls.entries()]) {
+          if (pending.child === child) {
+            this.pendingCalls.delete(callId)
+            pending.reject(err)
+          }
         }
-        this.pendingCalls.clear()
-        if (!ready) {
+        if (!settled) {
+          settled = true
           reject(err)
           return
         }
-        if (!this.stopping) {
+        if (!expected) {
+          this.notifyWindowsBackendDisconnected()
           void this.recoverAfterCrash()
         }
       })
 
-      this.postToBackend({
+      this.postToSpecificBackend(child, {
         type: 'init',
         config: this.buildInitConfig(),
       })
     })
+  }
+
+  private notifyWindowsBackendDisconnected(): void {
+    for (const [windowId, entry] of [...this.attachedWindows.entries()]) {
+      if (entry.window.isDestroyed() || entry.window.webContents.isDestroyed()) {
+        this.attachedWindows.delete(windowId)
+        continue
+      }
+      entry.window.webContents.send('backend-port:disconnected')
+    }
   }
 
   private async recoverAfterCrash(): Promise<void> {
@@ -232,12 +275,28 @@ export class BackendSupervisor {
     }
   }
 
+  private postToSpecificBackend(
+    targetChild: UtilityProcess,
+    message: MainToBackendControlMessage,
+    transfer?: Electron.MessagePortMain[],
+  ): boolean {
+    if (this.child !== targetChild) return false
+    try {
+      if (transfer && transfer.length > 0) {
+        targetChild.postMessage(message, transfer)
+      } else {
+        targetChild.postMessage(message)
+      }
+      return true
+    } catch {
+      return false
+    }
+  }
+
   private postToBackend(message: MainToBackendControlMessage, transfer?: Electron.MessagePortMain[]): void {
     if (!this.child) throw new Error('Backend Host is not running.')
-    if (transfer && transfer.length > 0) {
-      this.child.postMessage(message, transfer)
-    } else {
-      this.child.postMessage(message)
+    if (!this.postToSpecificBackend(this.child, message, transfer)) {
+      throw new Error('Backend Host is not running.')
     }
   }
 
@@ -273,13 +332,18 @@ export class BackendSupervisor {
     }
   }
 
-  private resolveWindowForDialog(windowId?: number): BrowserWindow | undefined {
+  private resolveRequiredDialogWindow(windowId?: number): BrowserWindow | undefined {
     if (windowId !== undefined) {
       const entry = this.attachedWindows.get(windowId)
-      if (entry && !entry.window.isDestroyed()) return entry.window
+      if (!entry || entry.window.isDestroyed() || entry.window.webContents.isDestroyed()) {
+        throw new Error('The target window closed before completing this action.')
+      }
+      return entry.window
     }
     for (const entry of this.attachedWindows.values()) {
-      if (entry.isMain && !entry.window.isDestroyed()) return entry.window
+      if (entry.isMain && !entry.window.isDestroyed() && !entry.window.webContents.isDestroyed()) {
+        return entry.window
+      }
     }
     return undefined
   }
@@ -302,17 +366,17 @@ export class BackendSupervisor {
       }
       case 'showOpenDialog': {
         const [options] = msg.args as [OpenDialogOptions]
-        const win = this.resolveWindowForDialog(msg.windowId)
+        const win = this.resolveRequiredDialogWindow(msg.windowId)
         return win ? dialog.showOpenDialog(win, options) : dialog.showOpenDialog(options)
       }
       case 'showSaveDialog': {
         const [options] = msg.args as [SaveDialogOptions]
-        const win = this.resolveWindowForDialog(msg.windowId)
+        const win = this.resolveRequiredDialogWindow(msg.windowId)
         return win ? dialog.showSaveDialog(win, options) : dialog.showSaveDialog(options)
       }
       case 'showMessageBox': {
         const [options] = msg.args as [MessageBoxOptions]
-        const win = this.resolveWindowForDialog(msg.windowId)
+        const win = this.resolveRequiredDialogWindow(msg.windowId)
         return win ? dialog.showMessageBox(win, options) : dialog.showMessageBox(options)
       }
       case 'openExternal': {
@@ -331,7 +395,7 @@ export class BackendSupervisor {
       }
       case 'popupLinkContextMenu': {
         const [href] = msg.args as [string]
-        const win = this.resolveWindowForDialog(msg.windowId)
+        const win = this.resolveRequiredDialogWindow(msg.windowId)
         if (!win || win.isDestroyed()) {
           throw new Error('The link window closed.')
         }
@@ -359,18 +423,18 @@ export class BackendSupervisor {
     args: readonly unknown[] = [],
   ): Promise<T> {
     if (!this.stopping) await this.start()
-    if (!this.child) throw new Error('Backend Host is not running.')
+    const targetChild = this.child
+    if (!targetChild) throw new Error('Backend Host is not running.')
     const id = this.nextCallId++
     return new Promise<T>((resolve, reject) => {
       this.pendingCalls.set(id, {
+        child: targetChild,
         resolve: (value) => resolve(value as T),
         reject,
       })
-      try {
-        this.postToBackend({ type: 'main-call', id, method, args })
-      } catch (error) {
+      if (!this.postToSpecificBackend(targetChild, { type: 'main-call', id, method, args })) {
         this.pendingCalls.delete(id)
-        reject(error instanceof Error ? error : new Error(String(error)))
+        reject(new Error('Backend Host is not running.'))
       }
     })
   }
@@ -399,42 +463,66 @@ export class BackendSupervisor {
 
   requireRestart = (): Promise<void> => this.callBackend<void>('requireRestart')
 
-  async close(): Promise<void> {
+  close(): Promise<void> {
+    if (this.closing) return this.closing
     this.stopping = true
     this.restoreIpcHooks?.()
     this.restoreIpcHooks = undefined
-    await this.starting?.catch(() => undefined)
-    const child = this.child
-    if (!child) return
-    let exited = false
-    const exitPromise = new Promise<void>((resolve) => {
-      child.once('exit', () => {
-        exited = true
-        resolve()
+    this.closing = (async () => {
+      await this.starting?.catch(() => undefined)
+      const child = this.child
+      if (!child) return
+      this.expectedExitChildren.add(child)
+      let exited = false
+      const exitPromise = new Promise<void>((resolve) => {
+        child.once('exit', () => {
+          exited = true
+          resolve()
+        })
       })
-    })
-    try {
-      await this.callBackend<void>('shutdown')
-    } finally {
-      if (this.child === child) {
-        this.child = undefined
-        this.backendPid = undefined
-      }
-      if (!exited) {
-        const killTimer = setTimeout(() => {
-          try { child.kill() } catch { /* Already exited */ }
-        }, 1500)
-        killTimer.unref?.()
-        try { child.kill() } catch { /* Already exited */ }
+
+      let shutdownFailure: unknown
+      let shutdownTimedOut = false
+      let shutdownTimer: ReturnType<typeof setTimeout> | undefined
+      try {
         await Promise.race([
-          exitPromise,
-          new Promise<void>((resolve) => {
-            const fallback = setTimeout(resolve, 1600)
-            fallback.unref?.()
+          this.callBackend<void>('shutdown'),
+          new Promise<never>((_resolve, reject) => {
+            shutdownTimer = setTimeout(() => {
+              shutdownTimedOut = true
+              reject(new Error('Task Continuum Backend Host shutdown timed out.'))
+            }, BACKEND_SHUTDOWN_RPC_TIMEOUT_MS)
+            shutdownTimer.unref?.()
           }),
         ])
-        clearTimeout(killTimer)
+      } catch (error) {
+        // If child already exited cleanly immediately after replying, ignore synthetic stop rejection; keep real persistence errors or timeouts.
+        if (shutdownTimedOut || !exited) {
+          shutdownFailure = error
+        }
+      } finally {
+        if (shutdownTimer !== undefined) clearTimeout(shutdownTimer)
+        if (this.child === child) {
+          this.child = undefined
+          this.backendPid = undefined
+        }
+        if (!exited) {
+          try { child.kill() } catch { /* Already exited */ }
+          let exitTimer: ReturnType<typeof setTimeout> | undefined
+          await Promise.race([
+            exitPromise,
+            new Promise<void>((resolve) => {
+              exitTimer = setTimeout(resolve, BACKEND_EXIT_TIMEOUT_MS)
+              exitTimer.unref?.()
+            }),
+          ])
+          if (exitTimer !== undefined) clearTimeout(exitTimer)
+        }
       }
-    }
+      if (shutdownFailure) {
+        throw shutdownFailure
+      }
+    })()
+    return this.closing
   }
 }

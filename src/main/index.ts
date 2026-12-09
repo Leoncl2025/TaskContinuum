@@ -269,9 +269,6 @@ async function createWindow(): Promise<void> {
   const closeConnections = () => {
     updateRestart?.abort()
     backend?.detachWindow(window.id)
-    if (!quitting && !cleanupComplete) {
-      void backend?.close().catch((error: unknown) => console.error('Backend service shutdown failed:', error))
-    }
   }
   window.webContents.on('render-process-gone', closeConnections)
   window.webContents.on('destroyed', closeConnections)

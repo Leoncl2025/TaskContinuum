@@ -960,15 +960,22 @@ export class AgentHostRegistry {
     }
   }
 
-  async disposeSession(rawTarget: AgentHostTarget, signal = AbortSignal.timeout(15_000)): Promise<void> {
+  async disposeSession(
+    rawTarget: AgentHostTarget,
+    signal = AbortSignal.timeout(15_000),
+    beforeCommit?: () => Promise<void>,
+  ): Promise<void> {
+    if (this.closed) throw new Error('Agent Host registry is closed.')
     const target = agentHostTargetSchema.parse(rawTarget)
     const owner = await this.owner()
     if (target.owner.clientId !== owner.clientId) {
       throw new Error('The Agent Host belongs to a different execution device.')
     }
+    await beforeCommit?.()
     const key = agentHostKey(target)
-    const existing = this.connections.get(key)
-    if (existing) {
+    const closeCached = async () => {
+      const existing = this.connections.get(key)
+      if (!existing) return
       this.connections.delete(key)
       const closingOp = existing.close().catch(() => undefined).finally(() => {
         if (this.closing.get(key) === closingOp) this.closing.delete(key)
@@ -977,7 +984,10 @@ export class AgentHostRegistry {
       await closingOp
     }
     if (target.sessionId.startsWith('codex:/')) {
-      if (this.codexHost) await this.codexHost.disposeSession(target.sessionId, signal)
+      if (!this.codexHost) throw new Error('Codex Agent Host is unavailable.')
+      await beforeCommit?.()
+      await closeCached()
+      await this.codexHost.disposeSession(target.sessionId, signal)
       return
     }
     const endpoints = await discoverAgentHosts(this.discovery)
@@ -986,21 +996,22 @@ export class AgentHostRegistry {
     try {
       const sessionSub = await probe.client.request('subscribe', { channel: target.sessionId })
       const state = sessionSub.snapshot?.state as SessionState | undefined
-      const visibleChats = Array.isArray(state?.chats)
-        ? state.chats.filter((item) => item.interactivity !== 'hidden')
-        : []
-      if (visibleChats.length > 1) {
-        try {
-          await probe.client.request('disposeChat', { channel: target.chatId })
-        } catch {
-          probe.client.dispatch(target.chatId, { type: 'chat/isArchivedChanged', archived: true } as never)
-        }
+      if (
+        sessionSub.snapshot?.resource !== target.sessionId
+        || !isSupportedAgentHostProvider(state?.provider)
+        || !Array.isArray(state?.chats)
+        || !state.chats.some((item) => item.resource === target.chatId)
+      ) {
+        throw new Error('The Agent Host session snapshot is incomplete; refusing to dispose session.')
+      }
+      // Only dispose the entire session when a fresh snapshot proves target.chatId is the sole chat (including hidden chats).
+      const isSoleChatInSession = state.chats.length === 1 && state.chats[0].resource === target.chatId
+      await beforeCommit?.()
+      await closeCached()
+      if (isSoleChatInSession) {
+        await probe.client.request('disposeSession', { channel: target.sessionId })
       } else {
-        try {
-          await probe.client.request('disposeSession', { channel: target.sessionId })
-        } catch {
-          probe.client.dispatch(target.sessionId, { type: 'session/isArchivedChanged', archived: true } as never)
-        }
+        await probe.client.request('disposeChat', { channel: target.chatId })
       }
     } finally {
       await probe.close()

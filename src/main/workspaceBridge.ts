@@ -1,6 +1,7 @@
 import { dirname, join } from 'node:path'
 import type { WorkspaceState } from '../shared/workspace'
 import { WorkspaceStore } from './workspaceStore'
+import type { DeleteWorkspaceTaskHooks } from './workspaceStore'
 import type { AgentHostTarget } from '../shared/agentHost'
 import { defaultElectronBackendRuntime } from './backendRuntime'
 import type { BackendInvokeEvent, BackendPlatformRuntime, BackendWindowHandle } from './backendRuntime'
@@ -13,7 +14,7 @@ export function registerWorkspaceBridge<W extends BackendWindowHandle = BackendW
   onWorkspaceRootChanged?: (root: string | undefined) => void,
   requireReadWindow: (event: E) => W = requireWindow,
   onBindingsMutated?: () => void,
-  onTasksDeleted?: (root: string, deletedTaskIds: readonly string[]) => Promise<void>,
+  onTasksDeleted?: DeleteWorkspaceTaskHooks | ((root: string, deletedTaskIds: readonly string[]) => Promise<void>),
   runtime: BackendPlatformRuntime = defaultElectronBackendRuntime(),
 ) {
   const store = new WorkspaceStore(runtime.getPath('userData'), process.env.TASKCONTINUUM_WORKSPACE, verifyAgentHost)
@@ -78,5 +79,5 @@ export function registerWorkspaceBridge<W extends BackendWindowHandle = BackendW
     onBindingsMutated?.()
     return updated
   })
-  return { currentRoot: () => store.getCurrentRoot(), getState: () => store.getState() }
+  return { currentRoot: () => store.getCurrentRoot(), getState: () => store.getState(), flush: () => store.flush() }
 }

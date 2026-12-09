@@ -848,44 +848,17 @@ function Workbench({ workspaces, updates, updateSafetyError, repositorySetupOpen
     const scope = creationLifetime.current
     const subtreeIds = collectSubtreeTaskIds(rootTaskId)
     const subtreeSet = new Set(subtreeIds)
-
-    const outsideKeys = new Set<string>()
-    for (const [tid, list] of Object.entries(bindings)) {
-      if (subtreeSet.has(tid)) continue
-      for (const item of list) outsideKeys.add(agentHostKey(item.agentHost))
-    }
-    const uniqueTargets = new Map<string, AgentHostTarget>()
+    const previousPaneTree = paneTree
+    const bindingKeysByTask = new Map<string, string[]>()
+    const groupIdsByTask = new Map<string, GroupSessionId[]>()
     for (const tid of subtreeIds) {
-      for (const item of bindings[tid] ?? []) {
-        const key = agentHostKey(item.agentHost)
-        if (!outsideKeys.has(key) && !uniqueTargets.has(key)) {
-          uniqueTargets.set(key, item.agentHost)
-        }
-      }
-    }
-    const groupsToRemove: GroupSessionId[] = []
-    for (const tid of subtreeIds) {
-      for (const grp of groupSessions.groupsByTask[tid] ?? []) {
-        groupsToRemove.push(grp.id)
-      }
+      bindingKeysByTask.set(tid, (bindings[tid] ?? []).map((item) => sessionBindingKey(item)))
+      groupIdsByTask.set(tid, (groupSessions.groupsByTask[tid] ?? []).map((grp) => grp.id))
     }
 
-    // 0ms non-blocking UI update: close dialog, close tabs/popouts, forget drafts, and optimistically hide deleted tasks.
+    // 0ms non-blocking UI update: close dialog & tabs optimistically while keeping drafts recoverable until backend confirms.
     setDeleteTaskPrompt(null)
     setActionError(null)
-    for (const tid of subtreeIds) {
-      for (const item of bindings[tid] ?? []) {
-        draftStore.forgetSession(tid, sessionBindingKey(item))
-      }
-      for (const grp of groupSessions.groupsByTask[tid] ?? []) {
-        draftStore.forgetSession(tid, grp.id)
-      }
-      for (const win of popoutWindows) {
-        if (win.taskId === tid) {
-          void window.desktop?.windows?.dock({ taskId: tid, target: win.target }).catch(() => undefined)
-        }
-      }
-    }
     applyTreeChange((current) => {
       let next = current
       for (const grp of listPaneGroups(next.root)) {
@@ -901,21 +874,38 @@ function Workbench({ workspaces, updates, updateSafetyError, repositorySetupOpen
 
     void (async () => {
       try {
-        if (shouldDeleteBoundSessions && uniqueTargets.size > 0 && window.agentHost?.disposeSession) {
-          await Promise.allSettled(
-            [...uniqueTargets.values()].map((target) => window.agentHost!.disposeSession!(target)),
-          )
+        const result = await workspaces.deleteTaskBackground({
+          workspaceId: wsId,
+          taskId: rootTaskId,
+          deleteBoundSessions: shouldDeleteBoundSessions,
+        })
+        for (const tid of result.deletedTaskIds) {
+          for (const sKey of bindingKeysByTask.get(tid) ?? []) {
+            draftStore.forgetSession(tid, sKey)
+          }
+          for (const gId of groupIdsByTask.get(tid) ?? []) {
+            draftStore.forgetSession(tid, gId)
+          }
+          for (const win of popoutWindows) {
+            if (win.taskId === tid) {
+              void window.desktop?.windows?.dock({ taskId: tid, target: win.target }).catch(() => undefined)
+            }
+          }
         }
-        if (groupsToRemove.length > 0 && groupSessions.available) {
-          await Promise.allSettled(groupsToRemove.map((gid) => groupSessions.remove(gid)))
-        }
-        await workspaces.deleteTaskBackground({ workspaceId: wsId, taskId: rootTaskId })
         if (scope.active && currentWorkspaceIdRef.current === wsId) {
-          await links.reloadBackground().catch(() => undefined)
+          await Promise.allSettled([
+            links.reloadBackground(),
+            groupSessions.available ? groupSessions.reload() : Promise.resolve(),
+          ])
         }
       } catch (failure) {
         rollbackOptimistic()
         if (scope.active && currentWorkspaceIdRef.current === wsId) {
+          applyTreeChange(() => previousPaneTree)
+          void Promise.allSettled([
+            links.reloadBackground(),
+            groupSessions.available ? groupSessions.reload() : Promise.resolve(),
+          ])
           setActionError(failure instanceof Error ? failure.message : `Failed to delete ${rootTaskId}.`)
         }
       }

@@ -58,6 +58,7 @@ export interface WorkspaceRepositoryStatus {
 export interface DeleteWorkspaceTaskRequest {
   workspaceId: string
   taskId: string
+  deleteBoundSessions?: boolean
 }
 
 export interface DeleteWorkspaceTaskResult {

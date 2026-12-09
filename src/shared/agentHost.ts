@@ -187,7 +187,6 @@ export interface AgentHostBridge {
   setSessionConfig?(target: AgentHostTarget, patch: AgentHostSessionConfigPatch): Promise<void>
   forkSession?(target: AgentHostTarget, taskId: string, title?: string): Promise<AgentHostSession>
   promoteChat?(target: AgentHostTarget, taskId: string): Promise<AgentHostSession>
-  disposeSession?(target: AgentHostTarget): Promise<void>
   onView(listener: (event: { id: string; view: AgentHostView }) => void): () => void
   onHistoryTransfer(listener: (event: AgentHostHistoryTransferEvent) => void): () => void
 }

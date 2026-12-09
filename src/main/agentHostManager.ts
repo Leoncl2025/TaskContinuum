@@ -109,13 +109,27 @@ export class AgentHostManager {
     return this.devices.promoteAgentHostChat(root, target, taskId)
   }
 
-  async disposeSession(root: string, value: AgentHostTarget): Promise<void> {
+  async disposeSession(root: string, value: AgentHostTarget, beforeCommit?: () => Promise<void>): Promise<void> {
     const target = agentHostTargetSchema.parse(value)
-    await this.authorize(root, target)
+    const reverify = async () => {
+      if (this.closed) throw new Error('Agent Host manager is closed.')
+      await this.authorize(root, target)
+      await beforeCommit?.()
+    }
+    await reverify()
     if (target.owner.clientId === (await this.owner()).clientId) {
-      await this.local.disposeSession(target)
+      await this.local.disposeSession(target, undefined, reverify)
       return
     }
+    const workspace = await canonicalPolicyRoot(root)
+    const scope = createHash('sha256').update(workspace).digest('hex')
+    const key = `${scope}:${agentHostKey(target)}`
+    const existingRemote = this.remote.get(key)
+    if (existingRemote) {
+      this.evictEntry(key, existingRemote)
+      await this.closing.get(key)
+    }
+    await reverify()
     await this.devices.disposeAgentHostSession(root, target)
   }
 

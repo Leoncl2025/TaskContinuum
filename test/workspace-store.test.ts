@@ -332,4 +332,75 @@ describe('selected and recent workspaces', () => {
       await backend.close()
     }
   }, 30000)
+
+  it('rejects nested .git metadata before touching bound sessions and retains recoverable state on partial session disposal failure', async () => {
+    const setup = await repositoryFixture()
+    const profile = join(setup.root, 'profile')
+    const store = new WorkspaceStore(profile, undefined, async (_root, target) => target, setup.service)
+    const opened = await store.createRepository({ parentPath: setup.root, name: 'task-deletion-safety' })
+    const workspace = opened.current!
+    const backend = await createImmutableBindingsFixture(workspace.root)
+    try {
+      const owner = { clientId: randomUUID(), machineName: 'Local-machine' }
+      const parent = await store.createTask({ workspaceId: workspace.id, draft: { title: 'Guarded epic', level: 'epic' } })
+      const child = await store.createTask({ workspaceId: workspace.id, draft: { title: 'Guarded child', level: 'task', parentId: parent.taskId } })
+
+      const initialLinks = await store.getSessionLinks(workspace.id)
+      const linked1 = await store.updateSessionLink({
+        workspaceId: workspace.id,
+        taskId: parent.taskId,
+        sessionId: 'ahp-session:/sess-ok',
+        agentHost: { chatId: 'ahp-chat:/sess-ok/main' },
+        owner,
+        expectedRevision: initialLinks.revision,
+      })
+      await store.updateSessionLink({
+        workspaceId: workspace.id,
+        taskId: child.taskId,
+        sessionId: 'ahp-session:/sess-fail',
+        agentHost: { chatId: 'ahp-chat:/sess-fail/main' },
+        owner,
+        expectedRevision: linked1.revision,
+      })
+
+      // 1. Nested .git directory inside child task must fail preflight BEFORE disposing any bound session!
+      const childDirName = `tasks/${child.taskId}-guarded-child`
+      const nestedGitDir = join(workspace.root, ...childDirName.split('/'), 'subrepo', '.git')
+      await mkdir(nestedGitDir, { recursive: true })
+      await writeFile(join(nestedGitDir, 'HEAD'), 'ref: refs/heads/main\n')
+
+      const disposeSpy = vi.fn(async () => {})
+      await expect(
+        store.deleteTask(
+          { workspaceId: workspace.id, taskId: parent.taskId, deleteBoundSessions: true },
+          { disposeBoundSession: disposeSpy },
+        ),
+      ).rejects.toThrow('nested Git metadata')
+      expect(disposeSpy).not.toHaveBeenCalled()
+      expect((await readTaskWorkspace(workspace.root)).tasks).toHaveLength(2)
+
+      // Remove the nested .git folder, then simulate partial session disposal failure on 2nd session:
+      await rm(join(workspace.root, ...childDirName.split('/'), 'subrepo'), { recursive: true, force: true })
+      await expect(
+        store.deleteTask(
+          { workspaceId: workspace.id, taskId: parent.taskId, deleteBoundSessions: true },
+          {
+            disposeBoundSession: async (_root, target) => {
+              if (target.sessionId === 'ahp-session:/sess-fail') {
+                throw new Error('Remote worker offline')
+              }
+            },
+          },
+        ),
+      ).rejects.toThrow('Remote worker offline')
+
+      // Task files and the undisposed child session binding remain intact & recoverable; only the disposed parent session was unlinked!
+      expect((await readTaskWorkspace(workspace.root)).tasks.map((t) => t.id).sort()).toEqual([parent.taskId, child.taskId].sort())
+      const afterPartial = await store.getSessionLinks(workspace.id)
+      expect(afterPartial.document.bindings[parent.taskId] ?? []).toEqual([])
+      expect(afterPartial.document.bindings[child.taskId]).toHaveLength(1)
+    } finally {
+      await backend.close()
+    }
+  }, 30000)
 })

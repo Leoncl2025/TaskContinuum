@@ -285,25 +285,30 @@ export class VSCodeDeviceHost {
 
   private async disposeForPair(pair: Pairing, target: AgentHostTarget): Promise<{ ok: true }> {
     if (!this.agentHosts) throw new DeviceRequestError(404)
-    let authorized = false
-    for (const workspace of pair.workspaces) {
-      if (!workspace.canSend) continue
-      let linked: AgentHostTarget[]
-      try {
-        const lease = await this.agentHosts.access?.(workspace.root)
-        linked = lease ? lease.localTargets : await this.agentHosts.linked(workspace.root)
-      } catch {
-        continue
-      }
-      if (linked.some((item) => agentHostKey(item) === agentHostKey(target))) {
-        authorized = true
-        break
-      }
-    }
-    if (!authorized) {
+    let access: Awaited<ReturnType<typeof this.authorizedAgentHost>>
+    try {
+      access = await this.authorizedAgentHost(pair.token, target, true)
+    } catch {
       throw new AgentHostCreationRequestError(403, 'The paired workspace does not grant send permission for this session.')
     }
-    await this.agentHosts.registry.disposeSession(target, AbortSignal.any([this.abort.signal, AbortSignal.timeout(15_000)]))
+    const reverifyBeforeCommit = async () => {
+      if (access.current && !access.current()) {
+        throw new AgentHostCreationRequestError(403, 'Session disposal authorization was revoked before completion.')
+      }
+      try {
+        const fresh = await this.authorizedAgentHost(pair.token, target, true)
+        if (fresh.current && !fresh.current()) {
+          throw new Error('Authorization revoked.')
+        }
+      } catch {
+        throw new AgentHostCreationRequestError(403, 'Session disposal authorization was revoked before completion.')
+      }
+    }
+    await this.agentHosts.registry.disposeSession(
+      target,
+      AbortSignal.any([this.abort.signal, AbortSignal.timeout(15_000)]),
+      reverifyBeforeCommit,
+    )
     return { ok: true }
   }
 

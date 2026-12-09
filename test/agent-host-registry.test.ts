@@ -217,16 +217,22 @@ describe('AgentHostRegistry session listing', () => {
     expect(client.unsubscribe).not.toHaveBeenCalled()
   })
 
-  it('disposes a single-chat Copilot session via disposeSession and preserves sibling chats via disposeChat', async () => {
+  it('disposes a single-chat Copilot session via disposeSession, preserves hidden/visible sibling chats via disposeChat, and enforces beforeCommit authorization', async () => {
     const { registry, client, snapshots } = fixture()
     snapshots.set('copilotcli:/single', snapshot('copilotcli:/single', [chat('only')]))
     snapshots.set('ahp-chat:/only', { snapshot: { resource: 'ahp-chat:/only', state: {} } })
     snapshots.set('copilotcli:/multi', snapshot('copilotcli:/multi', [chat('first'), chat('second')]))
     snapshots.set('ahp-chat:/second', { snapshot: { resource: 'ahp-chat:/second', state: {} } })
+    snapshots.set('copilotcli:/with-hidden', snapshot('copilotcli:/with-hidden', [
+      chat('visible-target'),
+      { ...chat('hidden-sibling'), interactivity: 'hidden' },
+    ]))
+    snapshots.set('ahp-chat:/visible-target', { snapshot: { resource: 'ahp-chat:/visible-target', state: {} } })
+
     const disposedSessions: string[] = []
     const disposedChats: string[] = []
     client.request.mockImplementation(async (method: string, params: { channel: string }) => {
-      if (method === 'listSessions') return { items: [item('single'), item('multi')] }
+      if (method === 'listSessions') return { items: [item('single'), item('multi'), item('with-hidden')] }
       if (method === 'subscribe' && snapshots.has(params.channel)) return snapshots.get(params.channel)
       if (method === 'disposeSession') {
         disposedSessions.push(params.channel)
@@ -243,8 +249,28 @@ describe('AgentHostRegistry session listing', () => {
     expect(disposedSessions).toEqual(['copilotcli:/single'])
     expect(disposedChats).toEqual([])
 
+    // Multi-chat visible sibling -> disposeChat only
     await registry.disposeSession({ sessionId: 'copilotcli:/multi', chatId: 'ahp-chat:/second', owner })
     expect(disposedSessions).toEqual(['copilotcli:/single'])
     expect(disposedChats).toEqual(['ahp-chat:/second'])
+
+    // Visible chat + hidden sibling chat -> MUST NOT wipe whole session, uses disposeChat!
+    await registry.disposeSession({ sessionId: 'copilotcli:/with-hidden', chatId: 'ahp-chat:/visible-target', owner })
+    expect(disposedSessions).toEqual(['copilotcli:/single'])
+    expect(disposedChats).toEqual(['ahp-chat:/second', 'ahp-chat:/visible-target'])
+
+    // Revoked beforeCommit check after discovery blocks native disposal!
+    let checkCalls = 0
+    await expect(
+      registry.disposeSession(
+        { sessionId: 'copilotcli:/single', chatId: 'ahp-chat:/only', owner },
+        undefined,
+        async () => {
+          checkCalls++
+          if (checkCalls >= 2) throw new Error('Authorization revoked mid-flight')
+        },
+      ),
+    ).rejects.toThrow('Authorization revoked mid-flight')
+    expect(disposedSessions).toEqual(['copilotcli:/single'])
   })
 })

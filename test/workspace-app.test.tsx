@@ -1720,8 +1720,8 @@ describe('workspace switching in the desktop workbench', () => {
     }))
   })
 
-  it('selects a task on right-click and deletes the task, child tasks, and bound sessions non-blockingly in authorization order', async () => {
-    const { first, repository, bridge, agentHost, target } = creationFixture()
+  it('selects a task on right-click, delegates atomic task+session deletion to workspace.deleteTask, and restores tabs on failure', async () => {
+    const { first, repository, bridge, target } = creationFixture()
     const childTarget: AgentHostTarget = {
       sessionId: 'ahp-session:/child-bound',
       chatId: 'ahp-chat:/child-bound/main',
@@ -1743,13 +1743,8 @@ describe('workspace switching in the desktop workbench', () => {
       localOwner: target.owner,
     }
 
-    const callOrder: string[] = []
     let resolveDeleteTask!: () => void
-    agentHost.disposeSession = vi.fn(async (disposedTarget) => {
-      callOrder.push(`dispose:${disposedTarget.sessionId}`)
-    })
-    bridge.deleteTask = vi.fn(async ({ taskId }) => {
-      callOrder.push(`deleteTask:${taskId}`)
+    bridge.deleteTask = vi.fn(async () => {
       await new Promise<void>((resolve) => { resolveDeleteTask = resolve })
       delete repository[first.id].document.bindings['T-0003']
       delete repository[first.id].document.bindings['T-0004']
@@ -1788,13 +1783,11 @@ describe('workspace switching in the desktop workbench', () => {
     expect(screen.queryByRole('treeitem', { name: /T-0004/ })).not.toBeInTheDocument()
     expect(screen.queryByRole('tab', { name: 'Target parent task' })).not.toBeInTheDocument()
 
-    // Bound sessions are disposed BEFORE workspace.deleteTask revokes authorization!
-    await waitFor(() => expect(bridge.deleteTask).toHaveBeenCalledWith({ workspaceId: first.id, taskId: 'T-0003' }))
-    expect(callOrder).toEqual([
-      `dispose:${target.sessionId}`,
-      `dispose:${childTarget.sessionId}`,
-      'deleteTask:T-0003',
-    ])
+    await waitFor(() => expect(bridge.deleteTask).toHaveBeenCalledWith({
+      workspaceId: first.id,
+      taskId: 'T-0003',
+      deleteBoundSessions: true,
+    }))
 
     await act(async () => {
       resolveDeleteTask()

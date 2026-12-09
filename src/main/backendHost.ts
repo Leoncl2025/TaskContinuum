@@ -257,15 +257,20 @@ async function initializeBackend(config: BackendInitConfig): Promise<void> {
     () => {
       broadcastToWindows('remote-vscode:git-bindings-changed')
     },
-    async (root, deletedTaskIds) => {
-      if (remoteVSCode?.groupSessions) {
+    {
+      disposeBoundSession: async (root, target, beforeCommit) => {
+        if (!remoteVSCode) throw new Error('Agent Host access is not ready.')
+        await remoteVSCode.agentHosts.disposeSession(root, target, beforeCommit)
+      },
+      deleteTaskGroups: async (root, deletedTaskIds) => {
+        if (!remoteVSCode?.groupSessions) return
         for (const id of deletedTaskIds) {
           const groups = await remoteVSCode.groupSessions.list(root, id).catch(() => [])
           for (const group of groups) {
-            await remoteVSCode.groupSessions.delete(root, group.id).catch(() => undefined)
+            await remoteVSCode.groupSessions.delete(root, group.id)
           }
         }
-      }
+      },
     },
     runtime,
   )
@@ -295,6 +300,7 @@ function shutdownBackend(): Promise<void> {
       detachWindow(windowId)
     }
     const results = await Promise.allSettled([
+      Promise.resolve().then(() => workspaces?.flush()),
       Promise.resolve().then(() => agentHost?.close()),
       Promise.resolve().then(() => remoteVSCode?.close()),
     ])
@@ -311,6 +317,25 @@ function shutdownBackend(): Promise<void> {
   })().catch((error: unknown) => {
     shuttingDown = undefined
     throw error
+  })
+}
+
+function withBoundedDeadline<T>(work: Promise<T>, timeoutMs: number, timeoutMessage: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      reject(new Error(timeoutMessage))
+    }, timeoutMs)
+    timer.unref?.()
+    work.then(
+      (value) => {
+        clearTimeout(timer)
+        resolve(value)
+      },
+      (error: unknown) => {
+        clearTimeout(timer)
+        reject(error)
+      },
+    )
   })
 }
 
@@ -343,6 +368,18 @@ async function handleMainCall(
       const [drainTimeoutMs] = args as [number | undefined]
       if (!desktopOperations.tryLock()) {
         await desktopOperations.acquireInstallLock(drainTimeoutMs ?? 300, true)
+      }
+      if (workspaces) {
+        try {
+          await withBoundedDeadline(
+            workspaces.flush(),
+            10_000,
+            'Workspace mutations are still writing to disk. Wait for them to finish before installing the update.',
+          )
+        } catch (error) {
+          desktopOperations.unlock()
+          throw error
+        }
       }
       return undefined
     }
