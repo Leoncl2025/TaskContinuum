@@ -455,15 +455,19 @@ export class AgentHostRegistry {
                 if (Array.isArray(summaryChats) && typeof summaryModifiedAt === 'string' && summaryModifiedAt) {
                   try {
                     const converted: AgentHostSession[] = []
-                    for (let chatIndex = 0; chatIndex < summaryChats.length; chatIndex++) {
-                      const rawChat = summaryChats[chatIndex]
+                    const visibleChats: { resource?: unknown; title?: unknown; interactivity?: unknown; modifiedAt?: unknown; movable?: unknown }[] = []
+                    for (const rawChat of summaryChats) {
                       if (!rawChat || typeof rawChat !== 'object') throw new Error('Invalid summary chat entry.')
                       const chat = rawChat as { resource?: unknown; title?: unknown; interactivity?: unknown; modifiedAt?: unknown; movable?: unknown }
                       if (chat.interactivity === 'hidden') continue
+                      visibleChats.push(chat)
+                    }
+                    for (let visibleIndex = 0; visibleIndex < visibleChats.length; visibleIndex++) {
+                      const chat = visibleChats[visibleIndex]
                       const updatedAt = typeof chat.modifiedAt === 'string' && chat.modifiedAt ? chat.modifiedAt : summaryModifiedAt
                       const inferredMovable = typeof chat.movable === 'boolean'
                         ? chat.movable
-                        : (summaryChats.length > 1 && chatIndex > 0 && typeof chat.resource === 'string' && !chat.resource.startsWith('ahp-chat://default/'))
+                        : (visibleChats.length > 1 && visibleIndex > 0 && typeof chat.resource === 'string' && !chat.resource.startsWith('ahp-chat://default/'))
                       converted.push(agentHostSessionSchema.parse({
                         sessionId: item.resource,
                         chatId: chat.resource,

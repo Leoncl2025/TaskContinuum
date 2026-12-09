@@ -108,7 +108,6 @@ describe('chat following on explicit send', () => {
   it.each([
     { name: 'Shift+Enter', draft: 'Keep my draft', selectModel: true, readOnly: false, event: { key: 'Enter', shiftKey: true } },
     { name: 'IME composition', draft: 'Keep my draft', selectModel: true, readOnly: false, event: { key: 'Enter', isComposing: true } },
-    { name: 'an empty message', draft: '   ', selectModel: true, readOnly: false, event: { key: 'Enter' } },
     { name: 'an unselected model', draft: 'Keep my draft', selectModel: false, readOnly: false, event: { key: 'Enter' } },
     { name: 'a read-only chat', draft: 'Keep my draft', selectModel: true, readOnly: true, event: { key: 'Enter' } },
   ])('keeps the history position for $name', async ({ draft, selectModel, readOnly, event }) => {

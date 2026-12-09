@@ -102,7 +102,7 @@ test('switches recent folders with the same task ID and retains the workspace on
   await selectFolder(null)
   await expect(page.getByRole('heading', { level: 1 })).toHaveText('Real workspace task')
   await selectFolder(join(secondRoot, 'tasks'))
-  await expect(page.getByRole('alert').filter({ hasText: 'AgentDesk workspace' })).toContainText('AgentDesk workspace')
+  await expect(page.getByRole('alert').filter({ hasText: 'Task Continuum workspace' })).toContainText('Task Continuum workspace')
   await expect(page.getByRole('heading', { level: 1 })).toHaveText('Real workspace task')
   await page.getByRole('button', { name: 'Dismiss workspace error' }).click()
   await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setSize(420, 760))
