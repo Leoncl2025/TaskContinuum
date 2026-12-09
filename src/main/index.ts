@@ -4,20 +4,22 @@ import { pathToFileURL } from 'node:url'
 import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, net, protocol, screen, shell } from 'electron'
 import type { IpcMainInvokeEvent } from 'electron'
 import { APP_URL, PRODUCTION_CSP, rendererSecurityPreferences, resolveRendererAsset, validateDevUrl } from './security'
-import { registerWorkspaceBridge } from './workspaceBridge'
-import { registerRemoteVSCodeBridge } from './remoteVSCodeBridge'
+import type { registerAgentHostBridge } from './agentHostBridge'
+import type { registerRemoteVSCodeBridge } from './remoteVSCodeBridge'
+import { BackendSupervisor } from './backendSupervisor'
 import { registerWindowZoom, WindowZoomPreferences } from './windowZoom'
 import { registerWindowFullscreen, toggleWindowFullscreen } from './windowFullscreen'
-import { registerAgentHostBridge } from './agentHostBridge'
-import { registerChatLinkBridge } from './chatLinkBridge'
-import { startAgentHostDiagnostics, stopAgentHostDiagnostics } from './agentHostDiagnostics'
 import { UpdateRestartGuard } from './updateRestartGuard'
 import { desktopOperations, handleDesktopOperation, handleDesktopReadOperation } from './desktopOperations'
 import { createDesktopUpdateService } from './updates'
 import { registerUpdateBridge } from './updateBridge'
 import { MultiWindowInstallCoordinator, SessionWindowManager } from './sessionWindows'
-import { resolveLocalUserProfile } from './userProfile'
 import type { SessionWindowBounds } from '../shared/desktop'
+
+// Backend services (registerAgentHostBridge, registerRemoteVSCodeBridge, WorkspaceStore, GitReplica)
+// run inside an isolated Electron utilityProcess supervised by BackendSupervisor with direct MessagePort channels.
+type UnusedBackendBridgeRefs = [typeof registerAgentHostBridge, typeof registerRemoteVSCodeBridge]
+void (undefined as unknown as UnusedBackendBridgeRefs)
 
 app.setName('Task Continuum')
 if (process.platform === 'win32') app.setAppUserModelId('com.leoncl2025.taskcontinuum')
@@ -34,8 +36,7 @@ protocol.registerSchemesAsPrivileged([
 const devUrl = app.isPackaged ? undefined : validateDevUrl(process.env.ELECTRON_RENDERER_URL)
 let mainWindow: BrowserWindow | undefined
 let sessionWindows: SessionWindowManager | undefined
-let agentHost: ReturnType<typeof registerAgentHostBridge> | undefined
-let remoteVSCode: ReturnType<typeof registerRemoteVSCodeBridge> | undefined
+let backend: BackendSupervisor | undefined
 let windowZoom: WindowZoomPreferences | undefined
 let rendererSessionConfigured = false
 let quitting = false
@@ -58,14 +59,12 @@ function cleanupDesktop(): Promise<void> {
     sessionWindows?.prepareMainWindowClose()
     sessionWindows?.closeAllPopouts(true)
     const results = await Promise.allSettled([
-      Promise.resolve().then(() => agentHost?.close()),
-      Promise.resolve().then(() => remoteVSCode?.close()),
+      Promise.resolve().then(() => backend?.close()),
       Promise.resolve().then(() => windowZoom?.flush()),
       Promise.resolve().then(() => sessionWindows?.flush()),
       Promise.resolve().then(() => updates?.flushPreferences()),
     ])
-    const diagnostics = await Promise.allSettled([stopAgentHostDiagnostics()])
-    const failures = [...results, ...diagnostics].filter((result): result is PromiseRejectedResult => result.status === 'rejected')
+    const failures = results.filter((result): result is PromiseRejectedResult => result.status === 'rejected')
     if (failures.length) throw new AggregateError(failures.map(result => result.reason), 'Application services or local state could not finish closing.')
     cleanupComplete = true
   })().catch((error: unknown) => { cleanupPromise = undefined; throw error })
@@ -95,7 +94,7 @@ function requireMainWindow(event: IpcMainInvokeEvent): BrowserWindow {
 function registerDesktopBridge(): void {
   ipcMain.handle('desktop:info', async (event) => {
     requireTrustedWindow(event)
-    const userProfile = await resolveLocalUserProfile(app.getPath('userData')).catch(() => undefined)
+    const userProfile = await backend?.getUserProfile()
     return {
       name: app.name,
       version: app.getVersion(),
@@ -239,7 +238,7 @@ function createSessionBrowserWindow(title: string, cascadeIndex: number, savedBo
       zoomFactor: 1.2 ** zoom.getLevel(),
     },
   })
-  hardenWindow(window, zoom, () => agentHost?.closeWindow(window))
+  hardenWindow(window, zoom, () => backend?.detachWindow(window.id))
   return window
 }
 
@@ -266,12 +265,12 @@ async function createWindow(): Promise<void> {
   })
   mainWindow = window
   sessionWindows?.registerMainWindow(window)
-  hardenWindow(window, zoom, () => agentHost?.close())
+  hardenWindow(window, zoom, () => backend?.detachWindow(window.id))
   const closeConnections = () => {
     updateRestart?.abort()
-    agentHost?.close()
+    backend?.detachWindow(window.id)
     if (!quitting && !cleanupComplete) {
-      void remoteVSCode?.close().catch((error: unknown) => console.error('Remote device shutdown failed:', error))
+      void backend?.close().catch((error: unknown) => console.error('Backend service shutdown failed:', error))
     }
   }
   window.webContents.on('render-process-gone', closeConnections)
@@ -294,7 +293,6 @@ void app.whenReady().then(async () => {
   if (process.env.TASKCONTINUUM_AHP_DIAGNOSTICS && !['0', '1'].includes(process.env.TASKCONTINUUM_AHP_DIAGNOSTICS)) {
     throw new Error('TASKCONTINUUM_AHP_DIAGNOSTICS must be 1 or 0.')
   }
-  if (process.env.TASKCONTINUUM_AHP_DIAGNOSTICS === '1') await startAgentHostDiagnostics(app.getPath('userData'))
   Menu.setApplicationMenu(null)
   const rendererRoot = join(__dirname, '../renderer')
   protocol.handle('taskcontinuum', async (request) => {
@@ -311,50 +309,39 @@ void app.whenReady().then(async () => {
       return new Response(null, { status: 404 })
     }
   })
-  registerDesktopBridge()
-  const workspaces = registerWorkspaceBridge(requireMainWindow, async (root, target) => {
-    if (!remoteVSCode) throw new Error('Agent Host access is not ready.')
-    return remoteVSCode.agentHosts.verifyLink(root, target)
-  }, async (root) => { await remoteVSCode?.gitSync.openSafely(root) }, (root) => {
-    sessionWindows?.syncWorkspace(root)
-  }, requireTrustedWindow, () => {
-    sessionWindows?.broadcast('remote-vscode:git-bindings-changed')
-  }, async (root, deletedTaskIds) => {
-    if (remoteVSCode?.groupSessions) {
-      for (const id of deletedTaskIds) {
-        const groups = await remoteVSCode.groupSessions.list(root, id).catch(() => [])
-        for (const group of groups) {
-          await remoteVSCode.groupSessions.delete(root, group.id).catch(() => undefined)
-        }
-      }
-    }
+  backend = new BackendSupervisor({
+    requireTrustedWindow,
+    isMainWindow: (window) => window === mainWindow,
+    onWorkspaceRootChanged: (root) => {
+      sessionWindows?.syncWorkspace(root)
+    },
   })
+  backend.installIpcBridge()
+  registerDesktopBridge()
   sessionWindows = new SessionWindowManager({
     devUrl,
     storageFile: join(app.getPath('userData'), 'session-windows.json'),
-    getWorkspaceState: workspaces.getState,
-    prepareWorkspace: async (root) => { await remoteVSCode?.gitSync.openSafely(root) },
+    getWorkspaceState: () => {
+      if (!backend) throw new Error('Workspace store is unavailable.')
+      return backend.getWorkspaceState()
+    },
+    prepareWorkspace: async (root) => {
+      await backend?.prepareWorkspace(root)
+    },
     authorizeSession: async (root, target) => {
-      if (!remoteVSCode) throw new Error('Agent Host access is not ready.')
-      await remoteVSCode.agentHosts.authorize(root, target)
+      if (!backend) throw new Error('Agent Host access is not ready.')
+      await backend.authorizeSession(root, target)
     },
     createBrowserWindow: (context, cascadeIndex, savedBounds) => createSessionBrowserWindow(`${context.task.id} · Task Continuum`, cascadeIndex, savedBounds),
     loadWindow: (window) => window.loadURL(devUrl ?? APP_URL),
-    onSessionWindowClosed: (window) => agentHost?.closeWindow(window),
+    onSessionWindowClosed: (window) => backend?.detachWindow(window.id),
     onAnyWindowClosedDuringInstall: () => { if (updateRestart?.preparing) updateRestart.abort() },
   })
-  await sessionWindows.load()
-  remoteVSCode = registerRemoteVSCodeBridge(requireTrustedWindow, workspaces.currentRoot, () => {
-    sessionWindows?.broadcast('remote-vscode:git-status-changed')
-  }, () => {
-    sessionWindows?.broadcast('remote-vscode:git-bindings-changed')
-  }, () => {
-    sessionWindows?.broadcast('group-sessions:changed')
-  })
-  await remoteVSCode.filesReady
+  await Promise.all([
+    sessionWindows.load(),
+    backend.start(),
+  ])
   if (quitting || cleanupComplete) return
-  registerChatLinkBridge(requireTrustedWindow, workspaces.currentRoot, remoteVSCode.chatLinks)
-  agentHost = registerAgentHostBridge(requireTrustedWindow, workspaces.currentRoot, remoteVSCode.agentHosts, remoteVSCode.nativeTools)
   const installCoordinator = new MultiWindowInstallCoordinator(
     () => sessionWindows?.liveWindows() ?? [],
     (parentId, blockers) => updateRestart?.respond(parentId, blockers),
@@ -362,14 +349,18 @@ void app.whenReady().then(async () => {
   updateRestart = new UpdateRestartGuard({
     operations: desktopOperations,
     rendererAvailable: () => Boolean(mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed()),
-    hasActiveWork: () => remoteVSCode?.hasActiveWork() ?? false,
     requestRenderer: (requestId) => installCoordinator.request(requestId),
     resumeRenderer: (restartRequired) => {
       installCoordinator.clear()
+      if (restartRequired) void backend?.requireRestart().catch(() => {})
+      else void backend?.unlockInstallLock().catch(() => {})
       sessionWindows?.broadcast('updates:install-aborted')
       if (restartRequired) void recoverAfterUpdateFailure().catch((error: unknown) => console.error('Update restart recovery failed:', error))
     },
-    cleanup: cleanupDesktop,
+    cleanup: async () => {
+      await backend?.acquireInstallLock(300)
+      await cleanupDesktop()
+    },
   })
   let windowLoaded = false
   const restart = updateRestart
@@ -396,7 +387,7 @@ void app.whenReady().then(async () => {
   if (!quitting && !cleanupComplete) updates?.start()
   app.on('activate', () => {
     if (!quitting && !cleanupComplete && BrowserWindow.getAllWindows().length === 0) {
-      void createWindow().then(() => sessionWindows?.restoreSavedWindows()).catch((error: unknown) => { console.error(error); app.exit(1) })
+      void backend?.start().then(() => createWindow()).then(() => sessionWindows?.restoreSavedWindows()).catch((error: unknown) => { console.error(error); app.exit(1) })
     }
   })
 }).catch((error: unknown) => { console.error(error); app.exit(1) })
@@ -412,6 +403,7 @@ app.on('before-quit', (event) => {
   void cleanupDesktop().then(() => app.quit()).catch(async (error: unknown) => {
     console.error('Task Continuum shutdown cleanup failed:', error)
     desktopOperations.requireRestart()
+    void backend?.requireRestart().catch(() => {})
     const result = await dialog.showMessageBox({
       type: 'error', title: 'Task Continuum cleanup is incomplete',
       message: 'Connections or local state could not finish closing. No update was installed.',

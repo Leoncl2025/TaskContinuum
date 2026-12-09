@@ -920,6 +920,21 @@ export class GitReplica {
     }
   }
 
+  async hasChangesSince(expectedHead: string, signal?: AbortSignal): Promise<boolean> {
+    if (this.closed || !OID.test(expectedHead)) return true
+    const localHead = await this.ref('HEAD', signal)
+    if (localHead !== expectedHead) return true
+    const remoteResult = await this.git(
+      this.repositoryRoot,
+      ['ls-remote', '--quiet', '--refs', '--', this.upstream.fetchUrl, this.upstreamRef],
+      { signal, allowFailure: true },
+    )
+    if (remoteResult.code !== 0) return true
+    const firstLine = remoteResult.stdout.toString('utf8').trim().split(/\r?\n/)[0] ?? ''
+    const remoteOid = firstLine.split(/\s+/)[0] ?? ''
+    return remoteOid !== expectedHead
+  }
+
   async sync(files: readonly GitPublication[] = [], options: GitSyncOptions = {}): Promise<GitSyncResult> {
     const requested = publications(files)
     return this.lock(async () => {

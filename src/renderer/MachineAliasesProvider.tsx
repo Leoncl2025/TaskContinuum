@@ -1,9 +1,11 @@
+import { useEffect, useState } from 'react'
 import type { ReactNode } from 'react'
-import { MachineAliasesContext, useGitSyncStatus } from './machineAliases'
+import { createGitSyncExternalStore, GitSyncStoreContext } from './machineAliases'
 
 function WorkspaceMachineAliases({ enabled, children }: { enabled: boolean; children: ReactNode }) {
-  const value = useGitSyncStatus(enabled)
-  return <MachineAliasesContext.Provider value={value}>{children}</MachineAliasesContext.Provider>
+  const [store] = useState(() => createGitSyncExternalStore(enabled))
+  useEffect(() => store.start(), [store])
+  return <GitSyncStoreContext.Provider value={store}>{children}</GitSyncStoreContext.Provider>
 }
 
 export function MachineAliasesProvider({ workspaceId, children }: { workspaceId: string | null; children: ReactNode }) {

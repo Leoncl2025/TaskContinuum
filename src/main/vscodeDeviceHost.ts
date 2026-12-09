@@ -40,7 +40,11 @@ const pairingSchema = z.object({ id: z.uuid(), participant: remoteClientSchema, 
 const stateSchema = z.object({ ownerId: z.uuid(), port: z.number().int().min(1024).max(65535).optional(), pairs: z.array(pairingSchema).max(DEVICE_TRUST_LIMITS.devices) }).strict()
 export { stateSchema as deviceHostStateSchema }
 type Pairing = z.infer<typeof pairingSchema>
-export interface DeviceProtector { available(): boolean; encrypt(value: string): Buffer; decrypt(value: Buffer): string }
+export interface DeviceProtector {
+  available(): boolean | Promise<boolean>
+  encrypt(value: string): Buffer | Promise<Buffer>
+  decrypt(value: Buffer): string | Promise<string>
+}
 
 export class VSCodeDeviceHost {
   private state?: z.infer<typeof stateSchema>
@@ -305,10 +309,10 @@ export class VSCodeDeviceHost {
 
   private async load(): Promise<void> {
     this.loading ??= (async () => {
-      if (!this.protector.available()) throw new Error('Secure storage is required for device pairing.')
+      if (!await this.protector.available()) throw new Error('Secure storage is required for device pairing.')
       try {
         const encrypted = z.object({ encrypted: z.string().max(4 * 1024 * 1024) }).strict().parse(await readJsonBounded(join(this.directory, 'remote-vscode-device-host.json'), 5 * 1024 * 1024))
-        this.state = stateSchema.parse(JSON.parse(this.protector.decrypt(Buffer.from(encrypted.encrypted, 'base64'))))
+        this.state = stateSchema.parse(JSON.parse(await this.protector.decrypt(Buffer.from(encrypted.encrypted, 'base64'))))
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw new Error('Device pairing storage is unreadable. It was not replaced.')
         this.state = { ownerId: randomUUID(), pairs: [] }
@@ -324,7 +328,7 @@ export class VSCodeDeviceHost {
       const next = structuredClone(this.state!)
       const result = action(next)
       stateSchema.parse(next)
-      await writeJsonAtomic(join(this.directory, 'remote-vscode-device-host.json'), { encrypted: this.protector.encrypt(JSON.stringify(next)).toString('base64') })
+      await writeJsonAtomic(join(this.directory, 'remote-vscode-device-host.json'), { encrypted: (await this.protector.encrypt(JSON.stringify(next))).toString('base64') })
       this.state = next
       return result
     })

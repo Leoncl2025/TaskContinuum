@@ -99,3 +99,22 @@ it('restores cached configuration without contacting an unavailable remote', asy
   await restored.assertUpstream()
   await expect(restored.sync()).rejects.toThrow()
 }, 30000)
+
+it('short-circuits idle checks via hasChangesSince until either local HEAD or remote ref advances', async () => {
+  const { root, replica, remote } = await fixture()
+  const synced = await replica.sync(descriptor())
+  expect(await replica.hasChangesSince(synced.head)).toBe(false)
+
+  const peerCheckout = join(root, 'peer-checkout')
+  await git(root, 'clone', remote, peerCheckout)
+  await git(peerCheckout, 'config', 'core.autocrlf', 'false')
+  await git(peerCheckout, 'config', 'user.name', 'Peer')
+  await git(peerCheckout, 'config', 'user.email', 'peer@example.invalid')
+  await mkdir(join(peerCheckout, '.taskcontinuum', 'records', 'v1', 'aliases', 'peer-1'), { recursive: true })
+  await writeFile(join(peerCheckout, '.taskcontinuum', 'records', 'v1', 'aliases', 'peer-1', 'dummy.txt'), 'note')
+  await git(peerCheckout, 'add', '.')
+  await git(peerCheckout, 'commit', '-m', 'Peer commit')
+  await git(peerCheckout, 'push', 'origin', 'main')
+
+  expect(await replica.hasChangesSince(synced.head)).toBe(true)
+}, 30000)

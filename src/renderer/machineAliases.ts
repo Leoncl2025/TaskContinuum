@@ -1,6 +1,8 @@
-import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react'
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import type { WorkspaceGitSyncStatus } from '../shared/gitSync'
 import { machineDisplayName } from '../shared/machineAliases'
+
+type AwaitingSyncList = ReadonlyArray<NonNullable<WorkspaceGitSyncStatus['awaitingSync']>[number]>
 
 interface GitSyncState {
   status?: WorkspaceGitSyncStatus
@@ -11,14 +13,35 @@ interface GitSyncContext extends GitSyncState {
   refresh(): Promise<WorkspaceGitSyncStatus | undefined>
 }
 
+export interface WorkbenchGitSyncSlice {
+  readonly awaitingSync: AwaitingSyncList
+  readonly provisionalTasks: readonly string[]
+  readonly statusError?: string
+  readonly rpcError?: string
+  refresh(): Promise<WorkspaceGitSyncStatus | undefined>
+}
+
 interface RefreshScope {
   active: boolean
   pending?: Promise<WorkspaceGitSyncStatus | undefined>
   requested: boolean
 }
 
+export interface GitSyncExternalStore {
+  subscribe(listener: () => void): () => void
+  getFullSnapshot(): GitSyncContext
+  getAliasesSnapshot(): Readonly<Record<string, string>>
+  getLocalDeviceSnapshot(): { deviceId: string; machineName: string } | undefined
+  getWorkbenchSnapshot(): WorkbenchGitSyncSlice
+  start(): () => void
+}
+
 export const MachineAliasesContext = createContext<GitSyncContext | undefined>(undefined)
+export const GitSyncStoreContext = createContext<GitSyncExternalStore | undefined>(undefined)
 const noAliases: Readonly<Record<string, string>> = Object.freeze({})
+const emptyAwaitingSync: AwaitingSyncList = Object.freeze([])
+const emptyProvisionalTasks: readonly string[] = Object.freeze([])
+const noopSubscribe = () => () => {}
 
 function sameAliases(
   left: Readonly<Record<string, string>> | undefined,
@@ -85,6 +108,127 @@ function stabilizeGitSyncState(previous: GitSyncState, incoming: WorkspaceGitSyn
   return { status: nextStatus }
 }
 
+export function createGitSyncExternalStore(enabled: boolean): GitSyncExternalStore {
+  const listeners = new Set<() => void>()
+  const scope: RefreshScope = { active: false, requested: false }
+  let state: GitSyncState = {}
+  let aliasesSnapshot: Readonly<Record<string, string>> = noAliases
+  let localDeviceSnapshot: { deviceId: string; machineName: string } | undefined
+
+  const notify = () => {
+    for (const listener of [...listeners]) listener()
+  }
+
+  const refresh = (): Promise<WorkspaceGitSyncStatus | undefined> => {
+    const api = window.remoteVSCode?.gitSync
+    if (!enabled || !api || !scope.active) return Promise.resolve(undefined)
+    if (scope.pending) { scope.requested = true; return scope.pending }
+    scope.requested = false
+    const work = Promise.resolve().then(async () => {
+      let latest: WorkspaceGitSyncStatus | undefined
+      do {
+        if (!scope.active) return
+        try {
+          const status = await api.status()
+          if (!scope.active) return
+          latest = status
+          if (!scope.requested) {
+            const nextState = stabilizeGitSyncState(state, status)
+            if (nextState !== state) {
+              state = nextState
+              aliasesSnapshot = nextState.status?.machineAliases ?? noAliases
+              localDeviceSnapshot = nextState.status?.localDevice
+              updateFullAndWorkbenchSnapshots()
+              notify()
+            }
+          }
+        } catch (failure) {
+          latest = undefined
+          if (scope.active && !scope.requested) {
+            const errMsg = failure instanceof Error ? failure.message : 'Workspace machine names and Git synchronization status are unavailable.'
+            if (state.error !== errMsg) {
+              state = { ...state, error: errMsg }
+              updateFullAndWorkbenchSnapshots()
+              notify()
+            }
+          }
+        }
+        if (!scope.requested) return latest
+        scope.requested = false
+      } while (scope.active)
+      return latest
+    }).finally(() => {
+      if (scope.pending === work) scope.pending = undefined
+    })
+    scope.pending = work
+    return work
+  }
+
+  let fullSnapshot: GitSyncContext = { refresh }
+  let workbenchSnapshot: WorkbenchGitSyncSlice = {
+    awaitingSync: emptyAwaitingSync,
+    provisionalTasks: emptyProvisionalTasks,
+    refresh,
+  }
+
+  function updateFullAndWorkbenchSnapshots(): void {
+    const effective = enabled && window.remoteVSCode?.gitSync ? state : {}
+    fullSnapshot = { ...effective, refresh }
+
+    const nextAwaiting = effective.status?.awaitingSync?.length
+      ? (plainEqual(workbenchSnapshot.awaitingSync, effective.status.awaitingSync) ? workbenchSnapshot.awaitingSync : effective.status.awaitingSync)
+      : emptyAwaitingSync
+    const nextProvisional = effective.status?.provisionalTasks?.length
+      ? (plainEqual(workbenchSnapshot.provisionalTasks, effective.status.provisionalTasks) ? workbenchSnapshot.provisionalTasks : effective.status.provisionalTasks)
+      : emptyProvisionalTasks
+    const nextStatusError = effective.status?.error
+    const nextRpcError = effective.error
+
+    if (
+      nextAwaiting !== workbenchSnapshot.awaitingSync
+      || nextProvisional !== workbenchSnapshot.provisionalTasks
+      || nextStatusError !== workbenchSnapshot.statusError
+      || nextRpcError !== workbenchSnapshot.rpcError
+    ) {
+      workbenchSnapshot = {
+        awaitingSync: nextAwaiting,
+        provisionalTasks: nextProvisional,
+        ...(nextStatusError !== undefined ? { statusError: nextStatusError } : {}),
+        ...(nextRpcError !== undefined ? { rpcError: nextRpcError } : {}),
+        refresh,
+      }
+    }
+  }
+
+  return {
+    subscribe: (listener) => {
+      listeners.add(listener)
+      return () => { listeners.delete(listener) }
+    },
+    getFullSnapshot: () => fullSnapshot,
+    getAliasesSnapshot: () => aliasesSnapshot,
+    getLocalDeviceSnapshot: () => localDeviceSnapshot,
+    getWorkbenchSnapshot: () => workbenchSnapshot,
+    start: () => {
+      const api = window.remoteVSCode?.gitSync
+      scope.active = true
+      scope.requested = false
+      if (!enabled || !api) {
+        return () => { scope.active = false }
+      }
+      const update = () => { void refresh() }
+      update()
+      const timer = setInterval(() => { if (!scope.pending) update() }, 2000)
+      const unlisten = api.onStatusChanged(update)
+      return () => {
+        scope.active = false
+        clearInterval(timer)
+        unlisten()
+      }
+    },
+  }
+}
+
 export function useGitSyncStatus(enabled: boolean): GitSyncContext {
   const api = window.remoteVSCode?.gitSync
   const [state, setState] = useState<GitSyncState>({})
@@ -135,17 +279,56 @@ export function useGitSyncStatus(enabled: boolean): GitSyncContext {
 }
 
 export function useMachineAliases(): Readonly<Record<string, string>> {
-  return useContext(MachineAliasesContext)?.status?.machineAliases ?? noAliases
+  const store = useContext(GitSyncStoreContext)
+  const legacy = useContext(MachineAliasesContext)
+  const fallback = legacy?.status?.machineAliases ?? noAliases
+  return useSyncExternalStore(
+    store ? store.subscribe : noopSubscribe,
+    store ? store.getAliasesSnapshot : () => fallback,
+    () => fallback,
+  )
 }
 
 export function useLocalMachineDevice(): { deviceId: string; machineName: string } | undefined {
-  return useContext(MachineAliasesContext)?.status?.localDevice
+  const store = useContext(GitSyncStoreContext)
+  const legacy = useContext(MachineAliasesContext)
+  const fallback = legacy?.status?.localDevice
+  return useSyncExternalStore(
+    store ? store.subscribe : noopSubscribe,
+    store ? store.getLocalDeviceSnapshot : () => fallback,
+    () => fallback,
+  )
+}
+
+export function useWorkbenchGitSync(): WorkbenchGitSyncSlice {
+  const store = useContext(GitSyncStoreContext)
+  const legacy = useContext(MachineAliasesContext)
+  const standalone = useGitSyncStatus(store === undefined && legacy === undefined)
+  const fallbackSource = legacy ?? standalone
+  const fallback = useMemo<WorkbenchGitSyncSlice>(() => ({
+    awaitingSync: fallbackSource.status?.awaitingSync ?? emptyAwaitingSync,
+    provisionalTasks: fallbackSource.status?.provisionalTasks ?? emptyProvisionalTasks,
+    ...(fallbackSource.status?.error !== undefined ? { statusError: fallbackSource.status.error } : {}),
+    ...(fallbackSource.error !== undefined ? { rpcError: fallbackSource.error } : {}),
+    refresh: fallbackSource.refresh,
+  }), [fallbackSource])
+  return useSyncExternalStore(
+    store ? store.subscribe : noopSubscribe,
+    store ? store.getWorkbenchSnapshot : () => fallback,
+    () => fallback,
+  )
 }
 
 export function useWorkspaceGitSync(): GitSyncContext {
-  const shared = useContext(MachineAliasesContext)
-  const standalone = useGitSyncStatus(shared === undefined)
-  return shared ?? standalone
+  const store = useContext(GitSyncStoreContext)
+  const legacy = useContext(MachineAliasesContext)
+  const standalone = useGitSyncStatus(store === undefined && legacy === undefined)
+  const fallback = legacy ?? standalone
+  return useSyncExternalStore(
+    store ? store.subscribe : noopSubscribe,
+    store ? store.getFullSnapshot : () => fallback,
+    () => fallback,
+  )
 }
 
 export function machineLabel(owner: { clientId?: string; machineName: string }, aliases: Readonly<Record<string, string>>): string {

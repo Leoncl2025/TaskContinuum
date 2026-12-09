@@ -17,6 +17,7 @@ export class RemoteSyncScheduler {
   private work?: Promise<void>
   private readonly due = new Set<string>()
   private enabled = false
+  private intervalActive = true
   private stopping?: Promise<void>
 
   constructor(private readonly options: RemoteSyncSchedulerOptions) {}
@@ -24,9 +25,27 @@ export class RemoteSyncScheduler {
   start(): void {
     if (this.enabled || this.stopping) return
     this.enabled = true
-    this.timer = setInterval(() => this.request('interval'), REMOTE_SYNC_INTERVAL_MS)
-    this.timer.unref?.()
+    if (this.intervalActive) {
+      this.timer = setInterval(() => this.request('interval'), REMOTE_SYNC_INTERVAL_MS)
+      this.timer.unref?.()
+    }
     this.request('start')
+  }
+
+  setIntervalActive(active: boolean): void {
+    if (this.intervalActive === active) return
+    this.intervalActive = active
+    if (!active) {
+      if (this.timer) {
+        clearInterval(this.timer)
+        this.timer = undefined
+      }
+      return
+    }
+    if (this.enabled && !this.stopping && !this.timer) {
+      this.timer = setInterval(() => this.request('interval'), REMOTE_SYNC_INTERVAL_MS)
+      this.timer.unref?.()
+    }
   }
 
   request(reason = 'change'): void {

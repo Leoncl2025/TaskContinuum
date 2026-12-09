@@ -1,8 +1,8 @@
-import { dialog, ipcMain, shell } from 'electron'
-import type { BrowserWindow, IpcMainInvokeEvent } from 'electron'
 import { z } from 'zod'
 import type { WorkspaceGitSyncStatus } from '../../shared/gitSync'
 import { remoteConfigLimits } from '../../shared/remoteConfig'
+import { defaultElectronBackendRuntime } from '../backendRuntime'
+import type { BackendInvokeEvent, BackendPlatformRuntime, BackendWindowHandle } from '../backendRuntime'
 import type { RemoteSettingChanges } from './settingsFile'
 import { machineAliasChangeSchema } from './machineAlias'
 import { handleDesktopOperation, handleDesktopReadOperation } from '../desktopOperations'
@@ -19,12 +19,17 @@ export interface GitSyncActions {
   setMachineAlias(root: string, deviceId: string, alias: string | null, expectedRevision: string | null): Promise<void>
 }
 
-export function registerGitSyncBridge(requireWindow: (event: IpcMainInvokeEvent) => BrowserWindow, currentRoot: () => Promise<string>, service: GitSyncActions): void {
-  function handle(name: string, action: (window: BrowserWindow, value: unknown) => Promise<unknown>) {
-    handleDesktopOperation(ipcMain, `remote-vscode:git-${name}`, async (event, value: unknown) => action(requireWindow(event), value))
+export function registerGitSyncBridge<W extends BackendWindowHandle = BackendWindowHandle, E extends BackendInvokeEvent = BackendInvokeEvent>(
+  requireWindow: (event: E) => W,
+  currentRoot: () => Promise<string>,
+  service: GitSyncActions,
+  runtime: BackendPlatformRuntime = defaultElectronBackendRuntime(),
+): void {
+  function handle(name: string, action: (window: W, value: unknown) => Promise<unknown>) {
+    handleDesktopOperation(runtime.ipc, `remote-vscode:git-${name}`, async (event: E, value: unknown) => action(requireWindow(event), value))
   }
-  function handleRead(name: string, action: (window: BrowserWindow, value: unknown) => Promise<unknown>) {
-    handleDesktopReadOperation(ipcMain, `remote-vscode:git-${name}`, async (event, value: unknown) => action(requireWindow(event), value))
+  function handleRead(name: string, action: (window: W, value: unknown) => Promise<unknown>) {
+    handleDesktopReadOperation(runtime.ipc, `remote-vscode:git-${name}`, async (event: E, value: unknown) => action(requireWindow(event), value))
   }
   async function unchanged(root: string) {
     if (await currentRoot() !== root) throw new Error('The active workspace changed. Repeat this action in the intended workspace.')
@@ -52,7 +57,7 @@ export function registerGitSyncBridge(requireWindow: (event: IpcMainInvokeEvent)
     }).strict().parse(value)
     if (!service.cancelPendingBinding) throw new Error('Pending binding cancellation is unavailable in this build.')
     const root = await currentRoot()
-    const consent = await dialog.showMessageBox(window, {
+    const consent = await runtime.showMessageBox(window, {
       type: 'warning', title: 'Cancel pending remote binding change',
       message: `Cancel ${request.operationIds.length} unresolved pending binding change(s) for ${request.taskId}?`,
       detail: `Workspace: ${root}\nThis removes only local pending markers on this device. Signed binding history and original chats are not deleted or modified. If the publishing device pushes that operation to Git later, it will still be validated and applied.`,
@@ -66,7 +71,7 @@ export function registerGitSyncBridge(requireWindow: (event: IpcMainInvokeEvent)
   handle('revoke', async (window, value) => {
     const root = await currentRoot()
     const deviceId = z.uuid().parse(value)
-    const consent = await dialog.showMessageBox(window, {
+    const consent = await runtime.showMessageBox(window, {
       type: 'warning', message: 'Revoke this device from automatic workspace links?',
       detail: 'This blocks future automatic admission and closes the workspace connection. Original sessions and other workspaces are not deleted.',
       buttons: ['Cancel', 'Revoke'], defaultId: 0, cancelId: 0,
@@ -102,7 +107,7 @@ export function registerGitSyncBridge(requireWindow: (event: IpcMainInvokeEvent)
     const root = await currentRoot()
     const file = (await service.status(root)).settingsFile
     if (!file) throw new Error('Enable workspace synchronization before opening its local configuration editor.')
-    const error = await shell.openPath(file)
+    const error = await runtime.openPath(file)
     if (error) throw new Error(error)
   })
 }

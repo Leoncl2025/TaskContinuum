@@ -2,7 +2,7 @@ import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, expect, it, vi } from 'vitest'
 import type { WorkspaceGitSyncStatus } from '../src/shared/gitSync'
 import { MachineAliasesProvider } from '../src/renderer/MachineAliasesProvider'
-import { machineLabel, useMachineAliases, useWorkspaceGitSync } from '../src/renderer/machineAliases'
+import { machineLabel, useLocalMachineDevice, useMachineAliases, useWorkbenchGitSync, useWorkspaceGitSync } from '../src/renderer/machineAliases'
 import { WorkspaceGitSyncControls } from '../src/renderer/components/WorkspaceGitSyncControls'
 import { gitSyncUiFixture } from './remote-config-ui-fixture'
 
@@ -169,4 +169,63 @@ it('does not report unavailable configuration when no workspace or desktop bridg
   await act(async () => {})
   expect(screen.queryByRole('alert')).not.toBeInTheDocument()
   expect(screen.getByText(owner.machineName)).toBeInTheDocument()
+})
+
+it('triggers zero React re-renders on alias, local-device, and workbench consumers during background syncing/timestamp transitions', async () => {
+  const fixture = gitSyncUiFixture()
+  window.remoteVSCode = fixture.remote
+  fixture.setStatus({
+    ...fixture.getStatus(),
+    state: 'idle',
+    machineAliases: { [owner.clientId]: 'Studio' },
+    localDevice: { deviceId: owner.clientId, machineName: owner.machineName },
+  })
+
+  let aliasRenders = 0
+  let workbenchRenders = 0
+  function TrackedConsumers() {
+    const aliases = useMachineAliases()
+    const local = useLocalMachineDevice()
+    aliasRenders++
+    return <span>{machineLabel(owner, aliases)}:{local?.machineName ?? 'none'}</span>
+  }
+  function TrackedWorkbench() {
+    const slice = useWorkbenchGitSync()
+    workbenchRenders++
+    return <span>awaiting:{slice.awaitingSync.length}</span>
+  }
+
+  render(
+    <MachineAliasesProvider workspaceId="workspace-one">
+      <TrackedConsumers />
+      <TrackedWorkbench />
+      <WorkspaceGitSyncControls />
+    </MachineAliasesProvider>,
+  )
+  await screen.findByText('Studio:Actual-host')
+  const baselineAliasRenders = aliasRenders
+  const baselineWorkbenchRenders = workbenchRenders
+
+  // Simulate background Git sync flipping idle -> syncing -> idle with new lastSyncedAt & pending counts:
+  fixture.setStatus({
+    ...fixture.getStatus(),
+    state: 'syncing',
+    pending: 2,
+    machineAliases: { [owner.clientId]: 'Studio' },
+    localDevice: { deviceId: owner.clientId, machineName: owner.machineName },
+  })
+  await act(async () => fixture.notify())
+
+  fixture.setStatus({
+    ...fixture.getStatus(),
+    state: 'idle',
+    pending: 0,
+    lastSyncedAt: '2026-12-09T06:30:00.000Z',
+    machineAliases: { [owner.clientId]: 'Studio' },
+    localDevice: { deviceId: owner.clientId, machineName: owner.machineName },
+  })
+  await act(async () => fixture.notify())
+
+  expect(aliasRenders).toBe(baselineAliasRenders)
+  expect(workbenchRenders).toBe(baselineWorkbenchRenders)
 })

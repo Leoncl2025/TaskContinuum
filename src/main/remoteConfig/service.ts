@@ -88,6 +88,7 @@ interface Runtime {
   replica?: Replica
   disposeBackend(): void
   snapshot?: RemoteConfigSnapshot
+  lastSyncedHead?: string
   refreshWork?: Promise<RemoteConfigSnapshot>
   refreshGeneration: number
   statusKey?: string
@@ -112,7 +113,7 @@ interface Runtime {
   baseline?: BaselinePin
   baselineInvalid: boolean
 }
-type Replica = Pick<GitReplica, 'root' | 'workspaceRelativePath' | 'remote' | 'branch' | 'upstreamUrl' | 'sync' | 'close' | 'assertUpstream'>
+type Replica = Pick<GitReplica, 'root' | 'workspaceRelativePath' | 'remote' | 'branch' | 'upstreamUrl' | 'sync' | 'close' | 'assertUpstream'> & Partial<Pick<GitReplica, 'hasChangesSince'>>
 export interface GroupSessionSyncBridge {
   collectConfigMutationsForSync(root: string, knownGroupIds: ReadonlySet<GroupSessionId>): Promise<PendingGroupConfigMutation[]>
   acknowledgeConfigMutations(root: string, mutationIds: readonly string[]): Promise<void>
@@ -150,10 +151,31 @@ export class WorkspaceSyncService {
   private readonly connectionChanges = new Map<string, Set<() => void>>()
   private readonly ownerRecoveries = new Map<string, { abort: AbortController; work: Promise<void>; users: number }>()
   private readonly lifetime = new AbortController()
+  private activeWorkspaceRoot?: string | null
   private restoring = false
   private closed = false
 
   constructor(private readonly options: WorkspaceSyncOptions) { this.enrollments = new LocalEnrollments(options.directory) }
+
+  private applyActiveWorkspaceScope(): void {
+    if (this.activeWorkspaceRoot === undefined) return
+    for (const runtime of this.runtimes.values()) {
+      runtime.scheduler.setIntervalActive(this.activeWorkspaceRoot !== null && runtime.root === this.activeWorkspaceRoot)
+    }
+  }
+
+  setActiveWorkspace(root: string | undefined): void {
+    if (!root) {
+      this.activeWorkspaceRoot = null
+      this.applyActiveWorkspaceScope()
+      return
+    }
+    void canonicalPolicyRoot(root).then((canonical) => {
+      if (this.closed) return
+      this.activeWorkspaceRoot = canonical
+      this.applyActiveWorkspaceScope()
+    }).catch(() => {})
+  }
 
   private connectionsChanged(root: string): void {
     for (const notify of this.connectionChanges.get(root) ?? []) notify()
@@ -570,6 +592,7 @@ export class WorkspaceSyncService {
   }
 
   startRestored(): void {
+    this.applyActiveWorkspaceScope()
     for (const runtime of this.runtimes.values()) if (runtime.enrollment.enabled) {
       this.reconcilePeers(runtime)
       runtime.scheduler.start()
@@ -846,8 +869,11 @@ export class WorkspaceSyncService {
       },
     }
     const scheduler = new RemoteSyncScheduler({
-      cycle: ({ signal }) => this.cycle(runtime, signal),
+      cycle: ({ signal, reasons }) => this.cycle(runtime, signal, reasons),
       onStatus: (status) => {
+        if (status.state === 'running' && status.reasons.length === 1 && status.reasons[0] === 'interval' && !runtime.status.error) {
+          return
+        }
         runtime.status.state = status.state === 'running' ? 'syncing' : status.state === 'stopped' ? 'disabled' : status.state === 'error' ? 'error' : runtime.status.error ? 'error' : 'idle'
         if (status.error) runtime.status.error = status.error
         this.publishStatus(runtime)
@@ -991,6 +1017,7 @@ export class WorkspaceSyncService {
       })
       this.watchRecords(runtime)
       this.runtimes.set(root, runtime)
+      this.applyActiveWorkspaceScope()
       await this.refresh(runtime)
       if (this.options.groupSessions) {
         this.track(runtime, this.reconcileGroupState(runtime).then((hasPending) => {
@@ -1077,7 +1104,7 @@ export class WorkspaceSyncService {
     this.publishStatus(runtime)
   }
 
-  private async cycle(runtime: Runtime, signal: AbortSignal): Promise<void> {
+  private async cycle(runtime: Runtime, signal: AbortSignal, reasons: readonly string[] = []): Promise<void> {
     if (!runtime.enrollment.enabled || runtime.closed) return
     for (const [id, pin] of Object.entries(runtime.enrollment.pins)) if (pin.blocked) await this.enrollments.revoke(runtime.root, id, pin.acceptedOperations ?? [])
     runtime.replica ??= await (this.options.createReplica ?? GitReplica.open)({ workspaceRoot: runtime.root, stateDirectory: runtime.directory })
@@ -1085,6 +1112,23 @@ export class WorkspaceSyncService {
     if (this.options.groupSessions) {
       await this.drainGroupMutations(runtime)
     }
+
+    const isPureIntervalTick = reasons.length === 1 && reasons[0] === 'interval' && !runtime.status.error && Boolean(runtime.lastSyncedHead)
+    if (isPureIntervalTick && runtime.replica.hasChangesSince) {
+      const [pendingFast, pendingGroupsFast] = await Promise.all([
+        runtime.store.getPendingRecords(),
+        readGroupSessionConfigRecords(runtime.groupOutboxRoot),
+      ])
+      if (pendingFast.length === 0 && pendingGroupsFast.length === 0) {
+        const changed = await runtime.replica.hasChangesSince(runtime.lastSyncedHead!, signal).catch(() => true)
+        if (!changed) {
+          return
+        }
+      }
+      runtime.status.state = 'syncing'
+      this.publishStatus(runtime)
+    }
+
     const [canonical, pending, canonicalGroups, pendingGroups] = await Promise.all([
       readRecords(runtime.metadata.recordsRoot),
       runtime.store.getPendingRecords(),
@@ -1110,7 +1154,7 @@ export class WorkspaceSyncService {
     publication.unshift({ path: '.taskcontinuum/workspace.json', content: `${JSON.stringify(descriptor, null, 2)}\n` })
     let publishedRecords: RemoteRecord[] | undefined
     let publishedGroupRecords: GroupSessionConfigRecord[] | undefined
-    await runtime.replica.sync(publication, {
+    const syncOutcome = await runtime.replica.sync(publication, {
       signal,
       validateReplica: async (root) => {
         const descriptor = await this.descriptor(root)
@@ -1125,6 +1169,9 @@ export class WorkspaceSyncService {
     })
     signal.throwIfAborted()
     if (!publishedRecords) throw new Error('Git synchronization completed without validating its records. No configuration was accepted.')
+    runtime.lastSyncedHead = pending.length === publishable.length && pendingGroups.length === publishableGroups.length
+      ? syncOutcome.head
+      : undefined
     await this.cacheRecords(publishedRecords, runtime.metadata.recordsRoot)
     const syncedGroupRecords = publishedGroupRecords ?? []
     await this.cacheGroupRecords(syncedGroupRecords, runtime.groupRecordsRoot)

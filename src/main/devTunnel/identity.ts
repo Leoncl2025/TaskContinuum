@@ -7,9 +7,9 @@ import type { SshKeyPair } from './sessionSsh'
 import { sshPublicKeySchema } from './protocol'
 
 export interface KeyProtector {
-  available(): boolean
-  encrypt(value: string): Buffer
-  decrypt(value: Buffer): string
+  available(): boolean | Promise<boolean>
+  encrypt(value: string): Buffer | Promise<Buffer>
+  decrypt(value: Buffer): string | Promise<string>
 }
 
 const keySchema = z.object({ schemaVersion: z.literal(1), publicKey: sshPublicKeySchema, encryptedPrivateKey: z.string().min(1).max(16384) }).strict()
@@ -28,20 +28,20 @@ export class DeviceSshKeys {
   }
 
   private async load(purpose: 'host' | 'client'): Promise<SshKeyPair> {
-    if (!this.protector.available()) throw new Error('System secure storage is unavailable. Device keys were not created or stored in plaintext.')
+    if (!await this.protector.available()) throw new Error('System secure storage is unavailable. Device keys were not created or stored in plaintext.')
     const file = join(this.directory, `dev-tunnel-${purpose}-identity.json`)
     let stored: z.infer<typeof keySchema>
     try { stored = keySchema.parse(await readJsonBounded(file, 20000)) } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw new Error('The saved SSH device identity is invalid. It was not replaced.')
       const pair = newSshKeyPair()
-      stored = { schemaVersion: 1, publicKey: pair.publicKey, encryptedPrivateKey: this.protector.encrypt(pair.privateKey).toString('base64') }
+      stored = { schemaVersion: 1, publicKey: pair.publicKey, encryptedPrivateKey: (await this.protector.encrypt(pair.privateKey)).toString('base64') }
       try { await writeJsonAtomic(file, stored, true) } catch (failure) {
         if ((failure as NodeJS.ErrnoException).code !== 'EEXIST') throw failure
         stored = keySchema.parse(await readJsonBounded(file, 20000))
       }
     }
     try {
-      const privateKey = this.protector.decrypt(Buffer.from(stored.encryptedPrivateKey, 'base64'))
+      const privateKey = await this.protector.decrypt(Buffer.from(stored.encryptedPrivateKey, 'base64'))
       const parsed = ssh2.utils.parseKey(privateKey)
       if (parsed instanceof Error || Array.isArray(parsed) || parsed.type !== 'ssh-ed25519' || parsed.getPublicSSH().toString('base64') !== stored.publicKey.split(' ')[1]) throw new Error('Key mismatch')
       return { publicKey: stored.publicKey, privateKey }

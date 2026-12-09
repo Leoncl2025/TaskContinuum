@@ -1,24 +1,25 @@
-import { app, dialog, ipcMain, shell } from 'electron'
 import { dirname, join } from 'node:path'
-import type { BrowserWindow, IpcMainInvokeEvent } from 'electron'
 import type { WorkspaceState } from '../shared/workspace'
 import { WorkspaceStore } from './workspaceStore'
 import type { AgentHostTarget } from '../shared/agentHost'
+import { defaultElectronBackendRuntime } from './backendRuntime'
+import type { BackendInvokeEvent, BackendPlatformRuntime, BackendWindowHandle } from './backendRuntime'
 import { handleDesktopOperation, handleDesktopReadOperation } from './desktopOperations'
 
-export function registerWorkspaceBridge(
-  requireWindow: (event: IpcMainInvokeEvent) => BrowserWindow,
+export function registerWorkspaceBridge<W extends BackendWindowHandle = BackendWindowHandle, E extends BackendInvokeEvent = BackendInvokeEvent>(
+  requireWindow: (event: E) => W,
   verifyAgentHost?: (root: string, target: AgentHostTarget) => Promise<AgentHostTarget>,
   onOpen?: (root: string) => Promise<void>,
   onWorkspaceRootChanged?: (root: string | undefined) => void,
-  requireReadWindow: (event: IpcMainInvokeEvent) => BrowserWindow = requireWindow,
+  requireReadWindow: (event: E) => W = requireWindow,
   onBindingsMutated?: () => void,
   onTasksDeleted?: (root: string, deletedTaskIds: readonly string[]) => Promise<void>,
+  runtime: BackendPlatformRuntime = defaultElectronBackendRuntime(),
 ) {
-  const store = new WorkspaceStore(app.getPath('userData'), process.env.TASKCONTINUUM_WORKSPACE, verifyAgentHost)
-  const taskCli = app.isPackaged
-    ? join(dirname(app.getAppPath()), 'cli', 'task-documents.cjs')
-    : join(app.getAppPath(), 'scripts', 'task-documents.mjs')
+  const store = new WorkspaceStore(runtime.getPath('userData'), process.env.TASKCONTINUUM_WORKSPACE, verifyAgentHost)
+  const taskCli = runtime.isPackaged()
+    ? join(dirname(runtime.getAppPath()), 'cli', 'task-documents.cjs')
+    : join(runtime.getAppPath(), 'scripts', 'task-documents.mjs')
   function scheduleOpen(state: WorkspaceState): WorkspaceState {
     if (state.current && onOpen) {
       void onOpen(state.current.root).catch(() => {})
@@ -31,22 +32,22 @@ export function registerWorkspaceBridge(
     onWorkspaceRootChanged?.(state.current?.root)
     return state
   }
-  function handle<Result>(channel: string, action: (window: BrowserWindow, value: unknown) => Promise<Result>, guard = requireWindow): void {
-    handleDesktopOperation(ipcMain, `workspace:${channel}`, (event, value: unknown) => action(guard(event), value))
+  function handle<Result>(channel: string, action: (window: W, value: unknown) => Promise<Result>, guard = requireWindow): void {
+    handleDesktopOperation(runtime.ipc, `workspace:${channel}`, (event: E, value: unknown) => action(guard(event), value))
   }
-  function handleRead<Result>(channel: string, action: (window: BrowserWindow, value: unknown) => Promise<Result>, guard = requireWindow): void {
-    handleDesktopReadOperation(ipcMain, `workspace:${channel}`, (event, value: unknown) => action(guard(event), value))
+  function handleRead<Result>(channel: string, action: (window: W, value: unknown) => Promise<Result>, guard = requireWindow): void {
+    handleDesktopReadOperation(runtime.ipc, `workspace:${channel}`, (event: E, value: unknown) => action(guard(event), value))
   }
   handleRead('state', async () => scheduleOpen(await store.getState()), requireReadWindow)
   handle('open-folder', async (window) => {
     const state = await store.getState()
-    const chosen = await dialog.showOpenDialog(window, { title: 'Open Task Continuum workspace', properties: ['openDirectory'], defaultPath: state.current?.root ?? process.cwd() })
+    const chosen = await runtime.showOpenDialog(window, { title: 'Open Task Continuum workspace', properties: ['openDirectory'], defaultPath: state.current?.root ?? process.cwd() })
     if (chosen.canceled || !chosen.filePaths[0]) return null
     return scheduleOpen(await store.openFolder(chosen.filePaths[0]))
   })
   handle('choose-parent-folder', async (window) => {
     const state = await store.getState()
-    const chosen = await dialog.showOpenDialog(window, {
+    const chosen = await runtime.showOpenDialog(window, {
       title: 'Choose the parent folder for a new task repository',
       properties: ['openDirectory'],
       defaultPath: state.current ? dirname(state.current.root) : process.cwd(),
@@ -64,7 +65,7 @@ export function registerWorkspaceBridge(
   })
   handleRead('task-agent-instructions', async (_window, request) => store.getTaskAgentInstructions(request, taskCli))
   handleRead('repository-status', async (_window, id) => store.getRepositoryStatus(id))
-  handle('open-repository-creation', async (_window, id) => { await shell.openExternal(await store.getRepositoryCreationUrl(id)) })
+  handle('open-repository-creation', async (_window, id) => { await runtime.openExternal(await store.getRepositoryCreationUrl(id)) })
   handleRead('repository-push-plan', async (_window, request) => store.getRepositoryPushPlan(request))
   handle('verify-repository-publication', async (_window, request) => store.verifyRepositoryPublication(request))
   handle('open-recent', async (_window, id) => scheduleOpen(await store.openRecent(id)))

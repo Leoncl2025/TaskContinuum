@@ -46,6 +46,10 @@ export class WorkspaceGitReplica {
     await this.inner.assertUpstream()
   }
 
+  async hasChangesSince(expectedHead: string, signal?: AbortSignal): Promise<boolean> {
+    return this.inner.hasChangesSince(expectedHead, signal)
+  }
+
   async sync(files: readonly GitPublication[] = [], options: GitSyncOptions = {}): Promise<GitSyncResult> {
     return this.inner.sync(files, options)
   }

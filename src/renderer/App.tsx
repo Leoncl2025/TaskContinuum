@@ -55,7 +55,7 @@ import type { CreateWorkspaceTaskRequest } from '../shared/taskCreation'
 import { agentHostKey } from '../shared/agentHost'
 import { useSessionTitles } from './chat/useSessionTitles'
 import { createSessionDraftStore, nextRestoredDraftNonce } from './chat/sessionDraftStore'
-import { useMachineAliases, useWorkspaceGitSync } from './machineAliases'
+import { useMachineAliases, useWorkbenchGitSync } from './machineAliases'
 import { MachineAliasesProvider } from './MachineAliasesProvider'
 import { USER_DISPLAY_NAME_MAX_LENGTH, UserProfileContext, useUserProfileState } from './userProfile'
 import { UpdateNotice, UpdateSettings, UpdateStatus, useUpdates } from './components/UpdateSettings'
@@ -134,7 +134,13 @@ function Workbench({ workspaces, updates, updateSafetyError, repositorySetupOpen
   const sessionTitles = useSessionTitles(workspace?.id)
   const selection = useWorkbenchSelection(workspace?.id)
   const aliases = useMachineAliases()
-  const { status: gitSyncStatus, error: machineAliasesError, refresh: refreshMachineAliases } = useWorkspaceGitSync()
+  const {
+    awaitingSync: gitSyncAwaitingSync,
+    provisionalTasks: gitSyncProvisionalTasks,
+    statusError: gitSyncStatusError,
+    rpcError: machineAliasesError,
+    refresh: refreshMachineAliases,
+  } = useWorkbenchGitSync()
   const [taskAgentOpen, setTaskAgentOpen] = useState(false)
   const links = useSessionLinks(!taskAgentOpen && workspace?.tasks.length ? workspace : null)
   const groupSessions = useGroupSessions(!taskAgentOpen && workspace?.id ? workspace.id : null)
@@ -290,11 +296,11 @@ function Workbench({ workspaces, updates, updateSafetyError, repositorySetupOpen
     return keys
   }, [sidebarTask, popoutWindows])
   const awaitingSyncCountForTask = useCallback(
-    (taskId: string) => (gitSyncStatus?.awaitingSync ?? []).filter((marker) => marker.taskId === taskId).length,
-    [gitSyncStatus?.awaitingSync],
+    (taskId: string) => gitSyncAwaitingSync.filter((marker) => marker.taskId === taskId).length,
+    [gitSyncAwaitingSync],
   )
   const sidebarAwaitingSyncCount = sidebarTask ? awaitingSyncCountForTask(sidebarTask.id) : 0
-  const sidebarProvisional = Boolean(sidebarTask && gitSyncStatus?.provisionalTasks.includes(sidebarTask.id))
+  const sidebarProvisional = Boolean(sidebarTask && gitSyncProvisionalTasks.includes(sidebarTask.id))
 
   const reportPanelBusy = useCallback((value: boolean, key?: string) => {
     if (!key) return
@@ -1437,7 +1443,7 @@ function Workbench({ workspaces, updates, updateSafetyError, repositorySetupOpen
                   rememberedSessions={selection.sessions}
                   orderedBindingsForTask={orderedBindingsForTask}
                   awaitingSyncCountForTask={awaitingSyncCountForTask}
-                  gitSyncError={gitSyncStatus?.error}
+                  gitSyncError={gitSyncStatusError}
                   syncingLinks={syncingLinks}
                   linksBusy={links.busy}
                   linksReady={links.ready}

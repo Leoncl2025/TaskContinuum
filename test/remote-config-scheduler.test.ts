@@ -155,4 +155,27 @@ describe('fixed remote configuration synchronization scheduler', () => {
     await scheduler.whenIdle()
     expect(cycle).toHaveBeenCalledTimes(2)
   })
+
+  it('sleeps periodic interval ticks for inactive workspaces while still running explicit edits immediately', async () => {
+    vi.useFakeTimers()
+    const cycle = vi.fn(async () => undefined)
+    const scheduler = new RemoteSyncScheduler({ cycle })
+    schedulers.push(scheduler)
+    scheduler.setIntervalActive(false)
+    scheduler.start()
+    await scheduler.whenIdle()
+    expect(cycle).toHaveBeenCalledTimes(1)
+
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(cycle).toHaveBeenCalledTimes(1)
+
+    scheduler.request('binding-edit')
+    await scheduler.whenIdle()
+    expect(cycle).toHaveBeenCalledTimes(2)
+
+    scheduler.setIntervalActive(true)
+    await vi.advanceTimersByTimeAsync(15_000)
+    await scheduler.whenIdle()
+    expect(cycle).toHaveBeenCalledTimes(3)
+  })
 })

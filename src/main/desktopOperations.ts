@@ -1,4 +1,4 @@
-import type { IpcMain, IpcMainInvokeEvent } from 'electron'
+import type { IpcMainInvokeEvent } from 'electron'
 
 export class DesktopOperationUnavailableError extends Error {
   constructor(message: string) {
@@ -123,10 +123,18 @@ export class DesktopOperations {
 
 export const desktopOperations = new DesktopOperations()
 
-export function handleDesktopOperation(ipc: Pick<IpcMain, 'handle'>, channel: string, action: (event: IpcMainInvokeEvent, ...values: unknown[]) => unknown): void {
-  ipc.handle(channel, (event, ...values: unknown[]) => desktopOperations.run(() => action(event, ...values)))
+export function handleDesktopOperation<Event = IpcMainInvokeEvent>(
+  ipc: { handle(channel: string, listener: (event: Event, ...values: unknown[]) => unknown): void },
+  channel: string,
+  action: (event: Event, ...values: unknown[]) => unknown,
+): void {
+  ipc.handle(channel, (event: Event, ...values: unknown[]) => desktopOperations.run(() => action(event, ...values)))
 }
 
-export function handleDesktopReadOperation(ipc: Pick<IpcMain, 'handle'>, channel: string, action: (event: IpcMainInvokeEvent, ...values: unknown[]) => unknown): void {
-  ipc.handle(channel, (event, ...values: unknown[]) => desktopOperations.runRead(() => action(event, ...values)))
+export function handleDesktopReadOperation<Event = IpcMainInvokeEvent>(
+  ipc: { handle(channel: string, listener: (event: Event, ...values: unknown[]) => unknown): void },
+  channel: string,
+  action: (event: Event, ...values: unknown[]) => unknown,
+): void {
+  ipc.handle(channel, (event: Event, ...values: unknown[]) => desktopOperations.runRead(() => action(event, ...values)))
 }

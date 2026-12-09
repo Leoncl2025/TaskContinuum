@@ -345,4 +345,86 @@ describe('native-only preload boundary', () => {
     expect(ipc.removeListener).toHaveBeenCalledWith('remote-vscode:git-status-changed', onStatus)
     expect(ipc.removeListener).toHaveBeenCalledWith('remote-vscode:git-bindings-changed', onBindings)
   })
+
+  it('routes backend calls and streaming events directly over MessagePort with zero main-process hops and recovers on port swap', async () => {
+    vi.resetModules()
+    vi.clearAllMocks()
+    const send = vi.fn()
+    vi.doMock('electron', () => ({
+      contextBridge: { exposeInMainWorld: ipc.expose },
+      ipcRenderer: { invoke: ipc.invoke, on: ipc.on, removeListener: ipc.removeListener, send },
+    }))
+    try {
+      await import('../src/preload/index')
+      expect(send).toHaveBeenCalledWith('backend-port:request')
+      const onConnect = ipc.on.mock.calls.find(([channel]) => channel === 'backend-port:connect')![1]
+      const onOverrides = ipc.on.mock.calls.find(([channel]) => channel === 'backend-port:overrides')![1]
+
+      const channel1 = new MessageChannel()
+      const receivedOnBackend: Array<{ id: number; channel: string; args: unknown[] }> = []
+      channel1.port2.onmessage = (ev) => {
+        const msg = ev.data as { type: string; id: number; channel: string; args: unknown[] }
+        if (msg.type === 'invoke') {
+          receivedOnBackend.push({ id: msg.id, channel: msg.channel, args: msg.args })
+          if (msg.channel === 'workspace:state') {
+            channel1.port2.postMessage({ type: 'result', id: msg.id, ok: true, value: { current: null, recent: [] } })
+          }
+          // Leave 'agent-host:list' pending to verify crash-restart rejection on port swap!
+        }
+      }
+      channel1.port2.start()
+
+      onConnect({ ports: [channel1.port1] }, { overrides: [] })
+
+      // 1. Direct MessagePort RPC — zero ipcRenderer.invoke hops!
+      const state = await window.workspace!.getState()
+      expect(state).toEqual({ current: null, recent: [] })
+      expect(ipc.invoke).not.toHaveBeenCalled()
+      expect(receivedOnBackend).toEqual([{ id: 1, channel: 'workspace:state', args: [] }])
+
+      // 2. Direct MessagePort streaming event push — zero CrBrowserMain involvement!
+      const viewListener = vi.fn()
+      const unlistenView = window.agentHost!.onView(viewListener)
+      const target = agentHostTargetFixture('direct-port')
+      channel1.port2.postMessage({
+        type: 'event',
+        channel: 'agent-host:view',
+        args: [{ id: 'watch-1', view: { target, state: 'connected', canSend: true, readOnly: false, terminals: {} } }],
+      })
+      await vi.waitFor(() => expect(viewListener).toHaveBeenCalledOnce())
+      unlistenView()
+
+      // 3. Crash-isolation port replacement rejects stale in-flight requests cleanly and routes new requests to new port!
+      const pendingList = window.agentHost!.list('local')
+      await vi.waitFor(() => expect(receivedOnBackend).toHaveLength(2))
+      const channel2 = new MessageChannel()
+      channel2.port2.onmessage = (ev) => {
+        const msg = ev.data as { type: string; id: number; channel: string }
+        if (msg.type === 'invoke' && msg.channel === 'agent-host:list') {
+          channel2.port2.postMessage({ type: 'result', id: msg.id, ok: true, value: { sessions: [], warnings: [] } })
+        }
+      }
+      channel2.port2.start()
+      onConnect({ ports: [channel2.port1] }, { overrides: [] })
+      await expect(pendingList).rejects.toThrow('Backend service restarted')
+      expect(await window.agentHost!.list('local')).toEqual({ sessions: [], warnings: [] })
+      expect(ipc.invoke).not.toHaveBeenCalled()
+
+      // 4. Overridden ipcMain channel seamlessly delegates only that channel to ipcRenderer.invoke!
+      onOverrides({}, ['agent-host:list'])
+      ipc.invoke.mockResolvedValueOnce({ sessions: [], warnings: ['from-ipc-override'] })
+      expect(await window.agentHost!.list('local')).toEqual({ sessions: [], warnings: ['from-ipc-override'] })
+      expect(ipc.invoke).toHaveBeenCalledExactlyOnceWith('agent-host:list', 'local')
+
+      channel1.port1.close()
+      channel1.port2.close()
+      channel2.port1.close()
+      channel2.port2.close()
+    } finally {
+      vi.doMock('electron', () => ({
+        contextBridge: { exposeInMainWorld: ipc.expose },
+        ipcRenderer: { invoke: ipc.invoke, on: ipc.on, removeListener: ipc.removeListener },
+      }))
+    }
+  })
 })

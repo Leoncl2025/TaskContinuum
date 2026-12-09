@@ -1,10 +1,10 @@
-import { app, clipboard, dialog, ipcMain, Menu, shell } from 'electron'
-import type { BrowserWindow, IpcMainInvokeEvent } from 'electron'
 import { isAbsolute, join } from 'node:path'
 import { z } from 'zod'
 import { canOpenChatDocument, parseChatLink } from '../shared/chatLinks'
 import { FILE_TRANSFER_LIMITS, FileTransferError, transferFailure } from '../shared/fileTransfer'
 import { agentHostTargetSchema } from './agentHostProtocol'
+import { defaultElectronBackendRuntime } from './backendRuntime'
+import type { BackendInvokeEvent, BackendPlatformRuntime, BackendWindowHandle } from './backendRuntime'
 import type { ChatLinkService } from './chatLinkService'
 import { handleDesktopOperation } from './desktopOperations'
 
@@ -21,10 +21,14 @@ function suggestedName(value: string): string {
   return name && !/^(con|prn|aux|nul|com[0-9]|lpt[0-9])(?:\.|$)/i.test(name) ? name : 'received-file'
 }
 
-export function registerChatLinkBridge(requireWindow: (event: IpcMainInvokeEvent) => BrowserWindow,
-  currentRoot: () => Promise<string>, service: Pick<ChatLinkService, 'open' | 'status' | 'preview' | 'file' | 'save' | 'cancel'>): void {
-  function handle(channel: string, action: (value: unknown, window: BrowserWindow, check: (root?: string) => Promise<void>) => Promise<unknown>) {
-    handleDesktopOperation(ipcMain, `desktop:chat-link-${channel}`, async (event, value: unknown) => {
+export function registerChatLinkBridge<W extends BackendWindowHandle = BackendWindowHandle, E extends BackendInvokeEvent = BackendInvokeEvent>(
+  requireWindow: (event: E) => W,
+  currentRoot: () => Promise<string>,
+  service: Pick<ChatLinkService, 'open' | 'status' | 'preview' | 'file' | 'save' | 'cancel'>,
+  runtime: BackendPlatformRuntime = defaultElectronBackendRuntime(),
+): void {
+  function handle(channel: string, action: (value: unknown, window: W, check: (root?: string) => Promise<void>) => Promise<unknown>) {
+    handleDesktopOperation(runtime.ipc, `desktop:chat-link-${channel}`, async (event: E, value: unknown) => {
       const window = requireWindow(event)
       const check = async (root?: string) => {
         if (window.isDestroyed() || window.webContents.isDestroyed() || requireWindow(event) !== window
@@ -46,19 +50,11 @@ export function registerChatLinkBridge(requireWindow: (event: IpcMainInvokeEvent
     const href = z.string().min(1).max(8192).parse(value)
     if (!parseChatLink(href)) throw new FileTransferError('INVALID_REQUEST', 'This link type is not supported.')
     await check()
-    return new Promise<{ copied: boolean }>((resolve, reject) => {
-      let copied = false
-      Menu.buildFromTemplate([{
-        label: 'Copy link address',
-        click: () => {
-          try {
-            if (window.isDestroyed()) throw new Error('The link window closed.')
-            clipboard.writeText(href)
-            copied = true
-          } catch { reject(new FileTransferError('IO_ERROR', 'The link address could not be copied.')) }
-        },
-      }]).popup({ window, callback: () => resolve({ copied }) })
-    })
+    try {
+      return await runtime.popupLinkContextMenu(window, href)
+    } catch {
+      throw new FileTransferError('IO_ERROR', 'The link address could not be copied.')
+    }
   })
   handle('status', async (value, _window, check) => {
     const request = referenceSchema.parse(value)
@@ -82,8 +78,8 @@ export function registerChatLinkBridge(requireWindow: (event: IpcMainInvokeEvent
     if (request.openAfterSave && !canOpenChatDocument(file.name)) {
       throw new FileTransferError('UNSUPPORTED', 'This file can be previewed or saved, but it is not opened as an executable or script.')
     }
-    const chosen = await dialog.showSaveDialog(window, {
-      title: 'Save received file', defaultPath: join(app.getPath('downloads'), suggestedName(file.name)),
+    const chosen = await runtime.showSaveDialog(window, {
+      title: 'Save received file', defaultPath: join(runtime.getPath('downloads'), suggestedName(file.name)),
       properties: ['showOverwriteConfirmation'],
     })
     await check(root)
@@ -96,7 +92,7 @@ export function registerChatLinkBridge(requireWindow: (event: IpcMainInvokeEvent
     if (request.openAfterSave) {
       await service.file(root, request, () => check(root))
       await check(root)
-      const error = await shell.openPath(chosen.filePath)
+      const error = await runtime.openPath(chosen.filePath)
       if (error) throw new FileTransferError('IO_ERROR', 'The local copy was saved, but its default application could not open it. Check the file association.')
       return { saved: true, opened: true }
     }

@@ -1,5 +1,3 @@
-import { ipcMain } from 'electron'
-import type { BrowserWindow, IpcMainInvokeEvent } from 'electron'
 import {
   createGroupSessionRequestSchema,
   groupSessionIdSchema,
@@ -9,21 +7,24 @@ import {
   updateGroupParticipantsRequestSchema,
 } from '../shared/groupSessions'
 import { collaborationTaskIdSchema } from '../shared/sessionCollaboration'
+import { defaultElectronBackendRuntime } from './backendRuntime'
+import type { BackendInvokeEvent, BackendPlatformRuntime, BackendWindowHandle } from './backendRuntime'
 import { handleDesktopOperation, handleDesktopReadOperation } from './desktopOperations'
 import type { GroupSessionService } from './groupSessionService'
 
-export function registerGroupSessionBridge(
-  requireWindow: (event: IpcMainInvokeEvent) => BrowserWindow,
+export function registerGroupSessionBridge<W extends BackendWindowHandle = BackendWindowHandle, E extends BackendInvokeEvent = BackendInvokeEvent>(
+  requireWindow: (event: E) => W,
   currentRoot: () => Promise<string>,
   service: GroupSessionService,
+  runtime: BackendPlatformRuntime = defaultElectronBackendRuntime(),
 ): void {
-  function handle(channel: string, action: (window: BrowserWindow, ...values: unknown[]) => unknown): void {
-    handleDesktopOperation(ipcMain, `group-sessions:${channel}`, (event, ...values: unknown[]) =>
+  function handle(channel: string, action: (window: W, ...values: unknown[]) => unknown): void {
+    handleDesktopOperation(runtime.ipc, `group-sessions:${channel}`, (event: E, ...values: unknown[]) =>
       action(requireWindow(event), ...values),
     )
   }
-  function handleRead(channel: string, action: (window: BrowserWindow, ...values: unknown[]) => unknown): void {
-    handleDesktopReadOperation(ipcMain, `group-sessions:${channel}`, (event, ...values: unknown[]) =>
+  function handleRead(channel: string, action: (window: W, ...values: unknown[]) => unknown): void {
+    handleDesktopReadOperation(runtime.ipc, `group-sessions:${channel}`, (event: E, ...values: unknown[]) =>
       action(requireWindow(event), ...values),
     )
   }

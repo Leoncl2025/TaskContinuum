@@ -64,10 +64,10 @@ export class VSCodeDeviceClient {
 
   private async load(): Promise<void> {
     this.loading ??= (async () => {
-      if (!this.protector.available()) throw new Error('Secure storage is required for device connections.')
+      if (!await this.protector.available()) throw new Error('Secure storage is required for device connections.')
       try {
         const value = z.object({ encrypted: z.string().max(8 * 1024 * 1024) }).strict().parse(await readJsonBounded(join(this.directory, 'remote-vscode-devices.json'), 9 * 1024 * 1024))
-        this.peers = z.array(peerSchema).max(32).parse(JSON.parse(this.protector.decrypt(Buffer.from(value.encrypted, 'base64'))))
+        this.peers = z.array(peerSchema).max(32).parse(JSON.parse(await this.protector.decrypt(Buffer.from(value.encrypted, 'base64'))))
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw new Error('Device enrollments are unreadable. They were not replaced.')
       }
@@ -82,7 +82,7 @@ export class VSCodeDeviceClient {
       try {
         await action()
         z.array(peerSchema).max(32).parse(this.peers)
-        await writeJsonAtomic(join(this.directory, 'remote-vscode-devices.json'), { encrypted: this.protector.encrypt(JSON.stringify(this.peers)).toString('base64') })
+        await writeJsonAtomic(join(this.directory, 'remote-vscode-devices.json'), { encrypted: (await this.protector.encrypt(JSON.stringify(this.peers))).toString('base64') })
       } catch (error) {
         for (const peer of this.peers) this.drop(peer.id, 'access-changed', 'configuration')
         this.peers = previous

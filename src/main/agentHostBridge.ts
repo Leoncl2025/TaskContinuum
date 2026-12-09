@@ -1,10 +1,10 @@
-import { app, ipcMain } from 'electron'
-import type { BrowserWindow, IpcMainInvokeEvent } from 'electron'
 import { randomUUID } from 'node:crypto'
 import { z } from 'zod'
 import type { AgentHostTarget } from '../shared/agentHost'
 import { agentHostKey } from '../shared/agentHost'
 import { chatSubmissionSchema } from '../shared/chatAttachments'
+import { defaultElectronBackendRuntime } from './backendRuntime'
+import type { BackendInvokeEvent, BackendPlatformRuntime, BackendWindowHandle } from './backendRuntime'
 import { agentHostInputSubmissionSchema, agentHostModelSelectionSchema, agentHostSessionConfigPatchSchema, agentHostTargetSchema, agentHostTerminalIdSchema, agentHostToolConfirmationSchema } from './agentHostProtocol'
 import { logAgentHostDiagnostic } from './agentHostDiagnostics'
 import type { AgentHostManager } from './agentHostManager'
@@ -18,20 +18,22 @@ import { localAgentHostCreateRequestSchema } from './localAgentHostCreationServi
 import { handleDesktopOperation, handleDesktopReadOperation } from './desktopOperations'
 import type { TaskContinuumAgentHostTools } from './taskContinuumAgentHostTools'
 
-export function registerAgentHostBridge(
-  requireWindow: (event: IpcMainInvokeEvent) => BrowserWindow,
+export function registerAgentHostBridge<W extends BackendWindowHandle = BackendWindowHandle, E extends BackendInvokeEvent = BackendInvokeEvent>(
+  requireWindow: (event: E) => W,
   currentRoot: () => Promise<string>,
   manager: AgentHostManager,
   tools?: TaskContinuumAgentHostTools,
+  runtime: BackendPlatformRuntime = defaultElectronBackendRuntime(),
 ) {
-  const watches = new Map<string, { window: BrowserWindow; root: string; target: AgentHostTarget; connection: AgentHostConnection; leases: Map<string, Set<string>>; close(): void }>()
-  const progressWatches = new Map<string, { window: BrowserWindow; connection: AgentHostConnection; schedule(): void; close(): void }>()
-  async function current(event: IpcMainInvokeEvent, window: BrowserWindow, root: string, target?: AgentHostTarget): Promise<void> {
+  const ipc = runtime.ipc
+  const watches = new Map<string, { window: W; root: string; target: AgentHostTarget; connection: AgentHostConnection; leases: Map<string, Set<string>>; close(): void }>()
+  const progressWatches = new Map<string, { window: W; connection: AgentHostConnection; schedule(): void; close(): void }>()
+  async function current(event: E, window: W, root: string, target?: AgentHostTarget): Promise<void> {
     if (window.isDestroyed() || window.webContents.isDestroyed() || requireWindow(event) !== window || await currentRoot() !== root) throw new Error('The workspace or window changed. No message was sent.')
     if (target) await manager.authorize(root, target)
     if (window.isDestroyed() || requireWindow(event) !== window || await currentRoot() !== root) throw new Error('The workspace changed while verifying the session.')
   }
-  async function acquire(event: IpcMainInvokeEvent, window: BrowserWindow, root: string, target: AgentHostTarget): Promise<{ connection: AgentHostConnection; release(): void }> {
+  async function acquire(event: E, window: W, root: string, target: AgentHostTarget): Promise<{ connection: AgentHostConnection; release(): void }> {
     const connection = await manager.connection(root, target)
     const release = connection.retain?.() ?? (() => {})
     try {
@@ -42,8 +44,8 @@ export function registerAgentHostBridge(
       throw error
     }
   }
-  const progressKey = (window: BrowserWindow, root: string, target: AgentHostTarget) => JSON.stringify([window.id, root, agentHostKey(target)])
-  function trackProgress(event: IpcMainInvokeEvent, window: BrowserWindow, root: string, target: AgentHostTarget, connection: AgentHostConnection): void {
+  const progressKey = (window: W, root: string, target: AgentHostTarget) => JSON.stringify([window.id, root, agentHostKey(target)])
+  function trackProgress(event: E, window: W, root: string, target: AgentHostTarget, connection: AgentHostConnection): void {
     const key = progressKey(window, root, target)
     const existing = progressWatches.get(key)
     if (existing) {
@@ -98,7 +100,7 @@ export function registerAgentHostBridge(
     progressWatches.set(key, { window, connection, schedule, close })
     schedule()
   }
-  handleDesktopReadOperation(ipcMain, 'agent-host:list', async (event, scopeValue?: unknown) => {
+  handleDesktopReadOperation(ipc, 'agent-host:list', async (event: E, scopeValue?: unknown) => {
     const window = requireWindow(event)
     const root = await currentRoot()
     const scope = z.enum(['local', 'all']).optional().parse(scopeValue) ?? 'all'
@@ -106,7 +108,7 @@ export function registerAgentHostBridge(
     await current(event, window, root)
     return result
   })
-  handleDesktopReadOperation(ipcMain, 'agent-host:creation-workers', async (event, value: unknown, locationValue?: unknown) => {
+  handleDesktopReadOperation(ipc, 'agent-host:creation-workers', async (event: E, value: unknown, locationValue?: unknown) => {
     const window = requireWindow(event)
     const root = await currentRoot()
     const taskId = creationTaskIdSchema.parse(value)
@@ -117,7 +119,7 @@ export function registerAgentHostBridge(
     return result
   })
   for (const [channel, method] of [['local-creation-hosts', 'hosts'], ['local-creations', 'list']] as const) {
-    handleDesktopReadOperation(ipcMain, `agent-host:${channel}`, async (event) => {
+    handleDesktopReadOperation(ipc, `agent-host:${channel}`, async (event: E) => {
       const window = requireWindow(event)
       const root = await currentRoot()
       await current(event, window, root)
@@ -126,7 +128,7 @@ export function registerAgentHostBridge(
       return result
     })
   }
-  handleDesktopOperation(ipcMain, 'agent-host:create-local', async (event, value: unknown) => {
+  handleDesktopOperation(ipc, 'agent-host:create-local', async (event: E, value: unknown) => {
     const window = requireWindow(event)
     const root = await currentRoot()
     const request = localAgentHostCreateRequestSchema.parse(value)
@@ -135,7 +137,7 @@ export function registerAgentHostBridge(
     await current(event, window, root)
     return result
   })
-  handleDesktopReadOperation(ipcMain, 'agent-host:local-creation-status', async (event, value: unknown) => {
+  handleDesktopReadOperation(ipc, 'agent-host:local-creation-status', async (event: E, value: unknown) => {
     const window = requireWindow(event)
     const root = await currentRoot()
     const operationId = z.uuid().parse(value)
@@ -144,7 +146,7 @@ export function registerAgentHostBridge(
     await current(event, window, root)
     return result
   })
-  handleDesktopReadOperation(ipcMain, 'agent-host:creations', async (event, value: unknown) => {
+  handleDesktopReadOperation(ipc, 'agent-host:creations', async (event: E, value: unknown) => {
     const window = requireWindow(event)
     const root = await currentRoot()
     const taskId = creationTaskIdSchema.parse(value)
@@ -152,7 +154,7 @@ export function registerAgentHostBridge(
     await current(event, window, root)
     return result
   })
-  handleDesktopOperation(ipcMain, 'agent-host:create', async (event, value: unknown) => {
+  handleDesktopOperation(ipc, 'agent-host:create', async (event: E, value: unknown) => {
     const window = requireWindow(event)
     const root = await currentRoot()
     const request = agentHostCreateRequestSchema.parse(value)
@@ -163,7 +165,7 @@ export function registerAgentHostBridge(
   })
   for (const [channel, method] of [['creation-status', 'status'], ['bind-creation', 'bind'], ['abandon-creation', 'abandon']] as const) {
     const registerChannel = channel === 'creation-status' ? handleDesktopReadOperation : handleDesktopOperation
-    registerChannel(ipcMain, `agent-host:${channel}`, async (event, value: unknown) => {
+    registerChannel(ipc, `agent-host:${channel}`, async (event: E, value: unknown) => {
       const window = requireWindow(event)
       const root = await currentRoot()
       const id = z.uuid().parse(value)
@@ -173,7 +175,7 @@ export function registerAgentHostBridge(
       return result
     })
   }
-  handleDesktopReadOperation(ipcMain, 'agent-host:watch', async (event, value: unknown) => {
+  handleDesktopReadOperation(ipc, 'agent-host:watch', async (event: E, value: unknown) => {
     const window = requireWindow(event)
     const root = await currentRoot()
     const target = agentHostTargetSchema.parse(value)
@@ -235,13 +237,13 @@ export function registerAgentHostBridge(
     void connection.open().catch(() => schedule())
     return id
   })
-  handleDesktopReadOperation(ipcMain, 'agent-host:unwatch', (event, value: unknown) => {
+  handleDesktopReadOperation(ipc, 'agent-host:unwatch', (event: E, value: unknown) => {
     const window = requireWindow(event)
     const watch = watches.get(z.uuid().parse(value))
     if (watch && watch.window !== window) throw new Error('This view belongs to another window.')
     watch?.close()
   })
-  handleDesktopReadOperation(ipcMain, 'agent-host:load-history', async (event, value: unknown) => {
+  handleDesktopReadOperation(ipc, 'agent-host:load-history', async (event: E, value: unknown) => {
     const window = requireWindow(event)
     const id = z.uuid().parse(value)
     const watch = watches.get(id)
@@ -252,7 +254,7 @@ export function registerAgentHostBridge(
     await current(event, window, watch.root, watch.target)
     if (watches.get(id) !== watch) throw new Error('This Agent Host view is no longer active.')
   })
-  handleDesktopReadOperation(ipcMain, 'agent-host:terminal', async (event, watchValue: unknown, resourceValue: unknown, leaseValue: unknown, retryValue?: unknown) => {
+  handleDesktopReadOperation(ipc, 'agent-host:terminal', async (event: E, watchValue: unknown, resourceValue: unknown, leaseValue: unknown, retryValue?: unknown) => {
     const window = requireWindow(event)
     const id = z.uuid().parse(watchValue)
     const resource = agentHostTerminalIdSchema.parse(resourceValue)
@@ -283,7 +285,7 @@ export function registerAgentHostBridge(
     if (watches.get(id) !== watch) throw new Error('This Agent Host view is no longer active.')
     if (failure) throw new Error('The owner Host could not load this terminal output. Retry manually.')
   })
-  handleDesktopReadOperation(ipcMain, 'agent-host:release-terminal', (event, watchValue: unknown, resourceValue: unknown, leaseValue: unknown) => {
+  handleDesktopReadOperation(ipc, 'agent-host:release-terminal', (event: E, watchValue: unknown, resourceValue: unknown, leaseValue: unknown) => {
     const window = requireWindow(event)
     const watch = watches.get(z.uuid().parse(watchValue))
     const resource = agentHostTerminalIdSchema.parse(resourceValue)
@@ -295,7 +297,7 @@ export function registerAgentHostBridge(
       if (!owners.size) watch.leases.delete(resource)
     }
   })
-  handleDesktopReadOperation(ipcMain, 'agent-host:models', async (event, value: unknown) => {
+  handleDesktopReadOperation(ipc, 'agent-host:models', async (event: E, value: unknown) => {
     const window = requireWindow(event)
     const root = await currentRoot()
     const target = agentHostTargetSchema.parse(value)
@@ -318,14 +320,14 @@ export function registerAgentHostBridge(
     }
   })
   async function resolveSendActor(root: string) {
-    const userDataDir = app.getPath('userData')
+    const userDataDir = runtime.getPath('userData')
     const identity = await readClientIdentity(userDataDir)
     const profile = await resolveLocalUserProfile(userDataDir, root, identity).catch(() => undefined)
     return profile?.displayName && profile.displayName !== identity.username
       ? { ...identity, displayName: profile.displayName }
       : identity
   }
-  handleDesktopOperation(ipcMain, 'agent-host:send', async (event, value: unknown, id: unknown, text: unknown, images: unknown, model: unknown) => {
+  handleDesktopOperation(ipc, 'agent-host:send', async (event: E, value: unknown, id: unknown, text: unknown, images: unknown, model: unknown) => {
     const window = requireWindow(event)
     const root = await currentRoot()
     const target = agentHostTargetSchema.parse(value)
@@ -337,7 +339,7 @@ export function registerAgentHostBridge(
       return await connection.send(command.id, command.text, command.images, () => current(event, window, root, target), actor, selection)
     } finally { release() }
   })
-  handleDesktopOperation(ipcMain, 'agent-host:queue', async (event, value: unknown, id: unknown, text: unknown, images: unknown, model: unknown) => {
+  handleDesktopOperation(ipc, 'agent-host:queue', async (event: E, value: unknown, id: unknown, text: unknown, images: unknown, model: unknown) => {
     const window = requireWindow(event)
     const root = await currentRoot()
     const target = agentHostTargetSchema.parse(value)
@@ -349,7 +351,7 @@ export function registerAgentHostBridge(
       return await connection.queue(command.id, command.text, command.images, () => current(event, window, root, target), actor, selection)
     } finally { release() }
   })
-  handleDesktopOperation(ipcMain, 'agent-host:remove-queued', async (event, value: unknown, idValue: unknown) => {
+  handleDesktopOperation(ipc, 'agent-host:remove-queued', async (event: E, value: unknown, idValue: unknown) => {
     const window = requireWindow(event)
     const root = await currentRoot()
     const target = agentHostTargetSchema.parse(value)
@@ -359,7 +361,7 @@ export function registerAgentHostBridge(
       return await connection.removeQueued(queuedId, () => current(event, window, root, target))
     } finally { release() }
   })
-  handleDesktopOperation(ipcMain, 'agent-host:resolve-delivery', async (event, value: unknown, turnValue: unknown, actionValue: unknown, acknowledged: unknown) => {
+  handleDesktopOperation(ipc, 'agent-host:resolve-delivery', async (event: E, value: unknown, turnValue: unknown, actionValue: unknown, acknowledged: unknown) => {
     const window = requireWindow(event)
     const root = await currentRoot()
     const target = agentHostTargetSchema.parse(value)
@@ -374,7 +376,7 @@ export function registerAgentHostBridge(
       return result
     } finally { release() }
   })
-  handleDesktopOperation(ipcMain, 'agent-host:cancel', async (event, value: unknown, id: unknown) => {
+  handleDesktopOperation(ipc, 'agent-host:cancel', async (event: E, value: unknown, id: unknown) => {
     const window = requireWindow(event)
     const root = await currentRoot()
     const target = agentHostTargetSchema.parse(value)
@@ -385,7 +387,7 @@ export function registerAgentHostBridge(
       return await connection.cancel(turnId, () => current(event, window, root, target))
     } finally { release() }
   })
-  handleDesktopOperation(ipcMain, 'agent-host:steer', async (event, value: unknown, id: unknown, text: unknown, images: unknown, expectedTurnIdValue?: unknown) => {
+  handleDesktopOperation(ipc, 'agent-host:steer', async (event: E, value: unknown, id: unknown, text: unknown, images: unknown, expectedTurnIdValue?: unknown) => {
     const window = requireWindow(event)
     const root = await currentRoot()
     const target = agentHostTargetSchema.parse(value)
@@ -397,7 +399,7 @@ export function registerAgentHostBridge(
       await connection.steer(command.id, command.text, command.images, () => current(event, window, root, target), actor, expectedTurnId)
     } finally { release() }
   })
-  handleDesktopOperation(ipcMain, 'agent-host:confirm-tool', async (event, value: unknown, confirmationValue: unknown) => {
+  handleDesktopOperation(ipc, 'agent-host:confirm-tool', async (event: E, value: unknown, confirmationValue: unknown) => {
     const window = requireWindow(event)
     const root = await currentRoot()
     const target = agentHostTargetSchema.parse(value)
@@ -407,7 +409,7 @@ export function registerAgentHostBridge(
       await connection.confirmToolCall(confirmation, () => current(event, window, root, target))
     } finally { release() }
   })
-  handleDesktopOperation(ipcMain, 'agent-host:respond-input', async (event, value: unknown, submissionValue: unknown) => {
+  handleDesktopOperation(ipc, 'agent-host:respond-input', async (event: E, value: unknown, submissionValue: unknown) => {
     const window = requireWindow(event)
     const root = await currentRoot()
     const target = agentHostTargetSchema.parse(value)
@@ -417,7 +419,7 @@ export function registerAgentHostBridge(
       await connection.respondToInput(submission, () => current(event, window, root, target))
     } finally { release() }
   })
-  handleDesktopOperation(ipcMain, 'agent-host:rename', async (event, value: unknown, titleValue: unknown) => {
+  handleDesktopOperation(ipc, 'agent-host:rename', async (event: E, value: unknown, titleValue: unknown) => {
     const window = requireWindow(event)
     const root = await currentRoot()
     const target = agentHostTargetSchema.parse(value)
@@ -427,7 +429,7 @@ export function registerAgentHostBridge(
       await connection.rename(title, () => current(event, window, root, target))
     } finally { release() }
   })
-  handleDesktopOperation(ipcMain, 'agent-host:set-session-config', async (event, value: unknown, patchValue: unknown) => {
+  handleDesktopOperation(ipc, 'agent-host:set-session-config', async (event: E, value: unknown, patchValue: unknown) => {
     const window = requireWindow(event)
     const root = await currentRoot()
     const target = agentHostTargetSchema.parse(value)
@@ -437,7 +439,7 @@ export function registerAgentHostBridge(
       await connection.setSessionConfig(patch, () => current(event, window, root, target))
     } finally { release() }
   })
-  handleDesktopOperation(ipcMain, 'agent-host:fork', async (event, value: unknown, taskIdValue: unknown, titleValue?: unknown) => {
+  handleDesktopOperation(ipc, 'agent-host:fork', async (event: E, value: unknown, taskIdValue: unknown, titleValue?: unknown) => {
     const window = requireWindow(event)
     const root = await currentRoot()
     const target = agentHostTargetSchema.parse(value)
@@ -448,7 +450,7 @@ export function registerAgentHostBridge(
     await current(event, window, root)
     return forked
   })
-  handleDesktopOperation(ipcMain, 'agent-host:promote-chat', async (event, value: unknown, taskIdValue: unknown) => {
+  handleDesktopOperation(ipc, 'agent-host:promote-chat', async (event: E, value: unknown, taskIdValue: unknown) => {
     const window = requireWindow(event)
     const root = await currentRoot()
     const target = agentHostTargetSchema.parse(value)
@@ -458,7 +460,7 @@ export function registerAgentHostBridge(
     await current(event, window, root)
     return promoted
   })
-  handleDesktopOperation(ipcMain, 'agent-host:dispose', async (event, value: unknown) => {
+  handleDesktopOperation(ipc, 'agent-host:dispose', async (event: E, value: unknown) => {
     const window = requireWindow(event)
     const root = await currentRoot()
     const target = agentHostTargetSchema.parse(value)
@@ -470,7 +472,7 @@ export function registerAgentHostBridge(
       for (const watch of watches.values()) watch.close()
       for (const progress of progressWatches.values()) progress.close()
     },
-    closeWindow: (window: BrowserWindow) => {
+    closeWindow: (window: W) => {
       for (const watch of watches.values()) if (watch.window === window) watch.close()
       for (const progress of progressWatches.values()) if (progress.window === window) progress.close()
     },
