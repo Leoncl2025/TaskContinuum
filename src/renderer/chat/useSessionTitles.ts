@@ -133,12 +133,22 @@ export function useSessionTitles(workspaceId: string | undefined) {
       const parsedCreated = update.createdAt ? Date.parse(update.createdAt) : Number.NaN
       const createdAt = Number.isFinite(parsedCreated) && parsedCreated >= 0 ? parsedCreated : undefined
 
+      const title = sessionTitle(update, update.title)
+      const previous = title ? entries.find((entry) => entry.key === key) : undefined
+      const titleChanged = Boolean(
+        title
+        && !(previous?.modifiedAt !== undefined && modifiedAt !== undefined && modifiedAt < previous.modifiedAt)
+        && !(previous?.title === title && previous.createdAt === (previous?.createdAt ?? createdAt)),
+      )
+
       const priorTime = timestamps[key]
       const nextUpdated = modifiedAt !== undefined && (priorTime?.updatedAt === undefined || modifiedAt > priorTime.updatedAt)
         ? modifiedAt : priorTime?.updatedAt
       const nextCreated = createdAt !== undefined && (priorTime?.createdAt === undefined || createdAt < priorTime.createdAt)
         ? createdAt : priorTime?.createdAt
-      if (nextUpdated !== priorTime?.updatedAt || nextCreated !== priorTime?.createdAt) {
+      const significantTimeAdvance = nextUpdated !== priorTime?.updatedAt
+        && (priorTime?.updatedAt === undefined || titleChanged || (nextUpdated !== undefined && nextUpdated - priorTime.updatedAt >= 10_000))
+      if (significantTimeAdvance || nextCreated !== priorTime?.createdAt) {
         timestamps = {
           ...timestamps,
           [key]: {
@@ -148,12 +158,8 @@ export function useSessionTitles(workspaceId: string | undefined) {
         }
       }
 
-      const title = sessionTitle(update, update.title)
-      if (!title) continue
-      const previous = entries.find((entry) => entry.key === key)
-      if (previous?.modifiedAt !== undefined && modifiedAt !== undefined && modifiedAt < previous.modifiedAt) continue
+      if (!titleChanged || !title) continue
       const savedCreated = previous?.createdAt ?? createdAt
-      if (previous?.title === title && previous.createdAt === savedCreated) continue
       const savedModified = modifiedAt ?? previous?.modifiedAt
       entries = boundedEntries([...entries.filter((entry) => entry.key !== key), {
         key,

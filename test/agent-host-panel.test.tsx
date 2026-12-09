@@ -85,7 +85,8 @@ describe('chat following on explicit send', () => {
     else fireEvent.click(screen.getByRole('button', { name: 'Send to Agent Host' }))
     expect(log.scrollTop).toBe(2000)
     expect(setup.bridge.send).toHaveBeenCalledOnce()
-    expect(input).toHaveValue('Show the latest output')
+    expect(input).toHaveValue('')
+    expect(within(log).getByText('Show the latest output')).toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'Send to Agent Host' })).toBeDisabled()
     grow(2600)
     act(() => setup.emit())
@@ -2175,5 +2176,92 @@ describe('Agent Host chat UI', () => {
     expect(within(log).getByText('gemini-4-carbon')).toBeInTheDocument()
     expect(within(log).getByText('High · 936K')).toBeInTheDocument()
     expect(within(log).queryByText(/Requested model:|Requested config:/)).not.toBeInTheDocument()
+  })
+
+  it('isolates IME typing and unchanged alias polls from transcript re-renders, clears immediately on Enter, and restores failed sends without losing follow-up input', async () => {
+    const setup = fixture()
+    const git = gitSyncUiFixture()
+    window.remoteVSCode = git.remote
+    git.setStatus({
+      ...git.getStatus(),
+      machineAliases: { [setup.target.owner.clientId]: 'Studio' },
+    })
+    responseHistory(setup.view, [
+      { kind: 'markdown' as ResponsePartKind.Markdown, id: 'existing-md', content: 'Existing conversation turn' },
+    ])
+
+    const imageSpy = vi.spyOn(messageImages, 'messageImages')
+    const onDraftChange = vi.fn()
+    const user = userEvent.setup()
+
+    render(
+      <MachineAliasesProvider workspaceId="workspace">
+        <AgentHostPanel
+          task={demoTasks[1]}
+          target={setup.target}
+          onDraftChange={onDraftChange}
+          onDetach={vi.fn()}
+          onClose={vi.fn()}
+        />
+      </MachineAliasesProvider>,
+    )
+
+    const log = await screen.findByRole('log')
+    await within(log).findByText('Existing conversation turn')
+    const modelCombo = await screen.findByRole('combobox', { name: 'Agent Host model' })
+    await user.selectOptions(modelCombo, await screen.findByRole('option', { name: 'GPT-6' }))
+
+    imageSpy.mockClear()
+    onDraftChange.mockClear()
+
+    const input = screen.getByRole<HTMLTextAreaElement>('textbox', { name: 'Message Agent Host' })
+
+    // 1. Simulate Chinese IME composition ("a's'da" -> "安师大"): zero transcript re-renders and zero mid-composition draft syncs
+    fireEvent.compositionStart(input)
+    for (const partial of ['a', "a's", "a's'da"]) {
+      fireEvent.change(input, { target: { value: partial } })
+    }
+    expect(onDraftChange).not.toHaveBeenCalled()
+    expect(imageSpy).not.toHaveBeenCalled()
+
+    fireEvent.change(input, { target: { value: '安师大测试消息' } })
+    fireEvent.compositionEnd(input, { currentTarget: { value: '安师大测试消息' } })
+    expect(onDraftChange).toHaveBeenCalledExactlyOnceWith('安师大测试消息')
+    expect(imageSpy).not.toHaveBeenCalled()
+
+    // 2. Fresh IPC status objects with identical machineAliases do not bust ChatTurnItem memo
+    git.setStatus({
+      ...git.getStatus(),
+      machineAliases: { [setup.target.owner.clientId]: 'Studio' },
+    })
+    await act(async () => git.notify())
+    expect(imageSpy).not.toHaveBeenCalled()
+
+    // 3. Pressing Enter clears composer in 0ms, shows optimistic outgoing bubble, and keeps model picker enabled
+    let rejectSend!: (reason?: unknown) => void
+    vi.mocked(setup.bridge.send).mockImplementationOnce(() => new Promise<void>((_, reject) => {
+      rejectSend = reject
+    }))
+
+    fireEvent.keyDown(input, { key: 'Enter' })
+    expect(setup.bridge.send).toHaveBeenCalledOnce()
+    expect(input).toHaveValue('')
+    expect(modelCombo).toBeEnabled()
+    expect(within(log).getByText('安师大测试消息')).toBeInTheDocument()
+    expect(within(log).getByText('Sending…')).toBeInTheDocument()
+
+    // User immediately types a follow-up draft while previous send is still in flight
+    fireEvent.change(input, { target: { value: '下一句补充' } })
+    expect(input).toHaveValue('下一句补充')
+
+    // If the in-flight send fails, the failed draft is restored without discarding the newly typed text
+    await act(async () => {
+      rejectSend(new Error('Network link dropped.'))
+    })
+    expect(await screen.findByRole('alert')).toHaveTextContent('Network link dropped.')
+    expect(within(log).queryByText('Sending…')).not.toBeInTheDocument()
+    expect(input).toHaveValue('安师大测试消息\n下一句补充')
+
+    imageSpy.mockRestore()
   })
 })

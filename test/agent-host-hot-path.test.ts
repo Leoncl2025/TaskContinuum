@@ -6,6 +6,8 @@ import { join } from 'node:path'
 import { expect, it, vi } from 'vitest'
 import { AgentHostConnection } from '../src/main/agentHostConnection'
 import { connectLocalAgentHost } from '../src/main/agentHostTransport'
+import { readClientIdentity } from '../src/main/clientIdentity'
+import { resolveLocalUserProfile } from '../src/main/userProfile'
 import { startAgentHostFixture } from './agent-host-fixture'
 import { agentHostKey } from '../src/shared/agentHost'
 
@@ -60,4 +62,21 @@ it('measures a guarded send with at least 3.6 MB of history without changing its
     if (view.chat) view.chat.turns[0].responseParts = []
     expect(connection.view.chat?.turns[0].responseParts[0]).toMatchObject({ content: text })
   } finally { await connection.close(); await host.close(); await rm(directory, { recursive: true, force: true }) }
+})
+
+it('caches repository git user.name lookups across repeated send actor resolutions instead of spawning git per Enter', async () => {
+  const userDataDir = await mkdtemp(join(tmpdir(), 'continuum-profile-cache-'))
+  try {
+    const identity = await readClientIdentity(userDataDir)
+    const first = await resolveLocalUserProfile(userDataDir, process.cwd(), identity)
+    const started = performance.now()
+    for (let index = 0; index < 20; index += 1) {
+      const next = await resolveLocalUserProfile(userDataDir, process.cwd(), identity)
+      expect(next).toEqual(first)
+    }
+    const elapsedMs = performance.now() - started
+    expect(elapsedMs).toBeLessThan(50)
+  } finally {
+    await rm(userDataDir, { recursive: true, force: true })
+  }
 })

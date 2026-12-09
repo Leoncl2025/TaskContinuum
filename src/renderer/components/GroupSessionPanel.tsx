@@ -1,5 +1,5 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import type { DragEvent as ReactDragEvent, KeyboardEvent as ReactKeyboardEvent, MouseEvent as ReactMouseEvent } from 'react'
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import type { DragEvent as ReactDragEvent, KeyboardEvent as ReactKeyboardEvent, MouseEvent as ReactMouseEvent, MutableRefObject, RefObject } from 'react'
 import { createPortal } from 'react-dom'
 import { agentHostKey, agentProviderIcon, agentProviderLabel } from '../../shared/agentHost'
 import { CHAT_IMAGE_TYPES } from '../../shared/chatAttachments'
@@ -324,6 +324,376 @@ const GroupMessageItem = memo(function GroupMessageItem({
   )
 })
 
+type GroupComposerCommand =
+  | { readonly nonce: number; readonly kind: 'clear-if-matches'; readonly snapshot: string }
+  | { readonly nonce: number; readonly kind: 'restore-failed'; readonly snapshot: string; readonly images: readonly ChatImageAttachment[] }
+
+interface GroupSessionComposerProps {
+  readonly liveDraftRef: MutableRefObject<string>
+  readonly fileInputRef: RefObject<HTMLInputElement | null>
+  readonly command?: GroupComposerCommand
+  readonly groupId: GroupSessionId
+  readonly groupTitle: string
+  readonly participants: readonly GroupSessionParticipant[]
+  readonly activeMemberHandles: ReadonlySet<string>
+  readonly linkedByTargetKey: ReadonlyMap<string, LinkedSessionReference>
+  readonly aliases: Readonly<Record<string, string>>
+  readonly active: boolean
+  readonly sending: boolean
+  readonly sendError: string | null
+  readonly initialDraft: string
+  readonly restoredDraft?: { readonly nonce: number; readonly text: string }
+  readonly onDraftChange?: (draft: string) => void
+  readonly onSelectLinkedSession?: (taskId: string, binding: SessionBinding) => void
+  readonly onSubmit: (rawDraft: string, trimmedDraft: string, images: ChatImageAttachment[]) => boolean
+}
+
+const GroupSessionComposer = memo(function GroupSessionComposer({
+  liveDraftRef,
+  fileInputRef,
+  command,
+  groupId,
+  groupTitle,
+  participants,
+  activeMemberHandles,
+  linkedByTargetKey,
+  aliases,
+  active,
+  sending,
+  sendError,
+  initialDraft,
+  restoredDraft,
+  onDraftChange,
+  onSelectLinkedSession,
+  onSubmit,
+}: GroupSessionComposerProps) {
+  const [draft, setDraft] = useState(initialDraft)
+  const draftRef = useRef(draft)
+  const isComposingRef = useRef(false)
+  const caretOffsetRef = useRef(0)
+  const [seenDraftNonce, setSeenDraftNonce] = useState<number | undefined>(restoredDraft?.nonce)
+  if (restoredDraft && restoredDraft.nonce !== seenDraftNonce) {
+    setSeenDraftNonce(restoredDraft.nonce)
+    setDraft(restoredDraft.text)
+  }
+
+  const [images, setImages] = useState<ChatImageAttachment[]>([])
+  const [imagesGroupId, setImagesGroupId] = useState(groupId)
+  if (imagesGroupId !== groupId) {
+    setImagesGroupId(groupId)
+    setImages([])
+  }
+  const [caretOffset, setCaretOffset] = useState(0)
+  const [seenCommandNonce, setSeenCommandNonce] = useState<number>()
+  if (command && command.nonce !== seenCommandNonce) {
+    setSeenCommandNonce(command.nonce)
+    if (command.kind === 'clear-if-matches') {
+      if (draft === command.snapshot) {
+        setDraft('')
+        setCaretOffset(0)
+      }
+    } else if (command.kind === 'restore-failed') {
+      const next = draft ? (command.snapshot ? `${command.snapshot}\n${draft}` : draft) : command.snapshot
+      setDraft(next)
+      setCaretOffset(next.length)
+      if (command.images.length > 0) {
+        setImages((current) => [
+          ...command.images.filter((sent) => !current.some((existing) => existing.id === sent.id)),
+          ...current,
+        ])
+      }
+    }
+  }
+  const imageInput = useChatImageInput(groupId, images, setImages, participants.length === 0)
+  const [dismissedCompletionAt, setDismissedCompletionAt] = useState<number | null>(null)
+  const [completionIndex, setCompletionIndex] = useState(0)
+  const textareaRef = useRef<HTMLTextAreaElement>(null)
+
+  useLayoutEffect(() => {
+    draftRef.current = draft
+    liveDraftRef.current = draft
+    caretOffsetRef.current = caretOffset
+  }, [draft, caretOffset, liveDraftRef])
+
+  const syncCaret = useCallback((nextCaret: number) => {
+    if (caretOffsetRef.current === nextCaret) return
+    caretOffsetRef.current = nextCaret
+    setCaretOffset(nextCaret)
+  }, [])
+
+  const updateDraft = useCallback((nextValue: string, nextCaret?: number, composing = false) => {
+    draftRef.current = nextValue
+    liveDraftRef.current = nextValue
+    setDraft(nextValue)
+    setDismissedCompletionAt(null)
+    if (nextCaret !== undefined) syncCaret(nextCaret)
+    if (!composing) onDraftChange?.(nextValue)
+  }, [liveDraftRef, onDraftChange, syncCaret])
+
+  const resolvedRecipients = useMemo(
+    () => extractGroupMentions(draft, participants, { allowImplicitAll: true }),
+    [draft, participants],
+  )
+
+  const activeCompletion = useMemo(() => {
+    const detected = detectMentionCompletion(draft, caretOffset)
+    if (!detected || dismissedCompletionAt === detected.startOffset) return null
+    return detected
+  }, [draft, caretOffset, dismissedCompletionAt])
+
+  const completionCandidates = useMemo(() => {
+    if (!activeCompletion) return []
+    const q = activeCompletion.query
+    const items: { handle: string; description: string }[] = []
+    if ('all'.startsWith(q)) {
+      items.push({ handle: 'all', description: `Explicitly prompt all ${participants.length} members` })
+    }
+    for (const member of participants) {
+      if (!q || member.handle.includes(q) || member.labelSnapshot.toLowerCase().includes(q)) {
+        const ref = linkedByTargetKey.get(agentHostKey(member.target))
+        items.push({
+          handle: member.handle,
+          description: `${ref?.label ?? member.labelSnapshot} (${machineLabel(member.target.owner, aliases)})`,
+        })
+      }
+    }
+    return items
+  }, [activeCompletion, participants, linkedByTargetKey, aliases])
+
+  const clampedCompletionIndex = completionCandidates.length
+    ? Math.min(completionIndex, completionCandidates.length - 1)
+    : 0
+
+  const applyMentionCandidate = useCallback((handle: string) => {
+    if (!activeCompletion) return
+    const current = draftRef.current
+    const prefix = current.slice(0, activeCompletion.startOffset)
+    const suffix = current.slice(activeCompletion.endOffset)
+    const inserted = `@${handle} `
+    const nextText = `${prefix}${inserted}${suffix.replace(/^\s/, '')}`
+    const nextPos = prefix.length + inserted.length
+    updateDraft(nextText, nextPos)
+    requestAnimationFrame(() => {
+      const el = textareaRef.current
+      if (!el) return
+      el.focus()
+      el.setSelectionRange(nextPos, nextPos)
+    })
+  }, [activeCompletion, updateDraft])
+
+  const insertMentionChip = useCallback((handle: string) => {
+    const token = `@${handle}`
+    const current = draftRef.current
+    const el = textareaRef.current
+    const next = current.trim().length === 0
+      ? `${token} `
+      : current.endsWith(' ') || current.endsWith('\n')
+        ? `${current}${token} `
+        : `${current} ${token} `
+    updateDraft(next, next.length)
+    requestAnimationFrame(() => {
+      el?.focus()
+      el?.setSelectionRange(next.length, next.length)
+    })
+  }, [updateDraft])
+
+  function trySubmit(): void {
+    const rawDraft = draftRef.current
+    const trimmed = rawDraft.trim()
+    if ((!trimmed && images.length === 0) || sending || imageInput.isReading() || participants.length === 0) return
+    const imagesSnapshot = images
+    if (!onSubmit(rawDraft, trimmed, imagesSnapshot)) return
+    isComposingRef.current = false
+    updateDraft('', 0)
+    if (imagesSnapshot.length > 0) setImages([])
+  }
+
+  function handleComposerDragOver(event: ReactDragEvent<HTMLDivElement>): void {
+    if (Array.from(event.dataTransfer.types).includes('Files')) {
+      event.preventDefault()
+      event.dataTransfer.dropEffect = 'copy'
+    }
+  }
+
+  function handleComposerDrop(event: ReactDragEvent<HTMLDivElement>): void {
+    const files = Array.from(event.dataTransfer.files ?? []).filter((file) => file.type.startsWith('image/'))
+    if (!files.length) return
+    event.preventDefault()
+    void imageInput.add(files)
+  }
+
+  function handleComposerKeyDown(event: ReactKeyboardEvent<HTMLTextAreaElement>): void {
+    if (event.nativeEvent.isComposing || isComposingRef.current) return
+    if (completionCandidates.length > 0 && activeCompletion) {
+      if (event.key === 'ArrowDown') {
+        event.preventDefault()
+        setCompletionIndex((idx) => (idx + 1) % completionCandidates.length)
+        return
+      }
+      if (event.key === 'ArrowUp') {
+        event.preventDefault()
+        setCompletionIndex((idx) => (idx - 1 + completionCandidates.length) % completionCandidates.length)
+        return
+      }
+      if (event.key === 'Tab' || (event.key === 'Enter' && !event.shiftKey)) {
+        event.preventDefault()
+        applyMentionCandidate(completionCandidates[clampedCompletionIndex].handle)
+        return
+      }
+      if (event.key === 'Escape') {
+        event.preventDefault()
+        setDismissedCompletionAt(activeCompletion.startOffset)
+        return
+      }
+    }
+    if (event.key === 'Enter' && !event.shiftKey) {
+      event.preventDefault()
+      trySubmit()
+    }
+  }
+
+  return (
+    <form className="composer-area" onSubmit={(event) => { event.preventDefault(); trySubmit() }}>
+      <ChatImageStatus input={imageInput} />
+      {sendError && <p className="copilot-error vscode-chat-notice" role="alert">{sendError}</p>}
+      <div
+        className="composer group-composer"
+        onDragOver={handleComposerDragOver}
+        onDrop={handleComposerDrop}
+      >
+        {completionCandidates.length > 0 && activeCompletion && (
+          <div className="group-mention-menu" role="listbox" aria-label="Mention group member">
+            {completionCandidates.map((candidate, index) => (
+              <button
+                key={candidate.handle}
+                type="button"
+                role="option"
+                aria-selected={index === clampedCompletionIndex}
+                className={`group-mention-option${index === clampedCompletionIndex ? ' is-active' : ''}`}
+                onMouseDown={(event) => {
+                  event.preventDefault()
+                  applyMentionCandidate(candidate.handle)
+                }}
+              >
+                <strong>@{candidate.handle}</strong>
+                <span>{candidate.description}</span>
+              </button>
+            ))}
+          </div>
+        )}
+
+        <input
+          ref={fileInputRef}
+          type="file"
+          aria-label="Image files"
+          accept={CHAT_IMAGE_TYPES.join(',')}
+          multiple
+          hidden
+          disabled={participants.length === 0}
+          onChange={(event) => {
+            const files = Array.from(event.target.files ?? [])
+            event.target.value = ''
+            void imageInput.add(files)
+          }}
+        />
+
+        <ChatImages images={images} onRemove={imageInput.remove} disabled={participants.length === 0} />
+
+        <textarea
+          ref={textareaRef}
+          id={active ? 'chat-composer' : undefined}
+          aria-label={`Message group ${groupTitle}`}
+          placeholder={`Message ${groupTitle}… (@handle to address specific sessions)`}
+          rows={3}
+          maxLength={GROUP_SESSION_LIMITS.maxInputMessageLength}
+          value={draft}
+          disabled={participants.length === 0}
+          onPaste={imageInput.paste}
+          onCompositionStart={() => { isComposingRef.current = true }}
+          onCompositionEnd={(event) => {
+            isComposingRef.current = false
+            const next = event.currentTarget.value
+            draftRef.current = next
+            liveDraftRef.current = next
+            onDraftChange?.(next)
+          }}
+          onChange={(event) => {
+            const composing = isComposingRef.current || Boolean((event.nativeEvent as InputEvent).isComposing)
+            updateDraft(event.target.value, event.target.selectionStart ?? event.target.value.length, composing)
+          }}
+          onClick={(event) => syncCaret(event.currentTarget.selectionStart ?? 0)}
+          onKeyUp={(event) => {
+            if (!isComposingRef.current) syncCaret(event.currentTarget.selectionStart ?? 0)
+          }}
+          onKeyDown={handleComposerKeyDown}
+        />
+
+        <div className="composer-toolbar group-composer-toolbar">
+          <div className="group-composer-routing-bar" aria-label="Insert @mention">
+            <button
+              type="button"
+              className="group-mention-chip is-all"
+              data-targeted={resolvedRecipients.explicit && resolvedRecipients.mentionedAll || undefined}
+              onClick={() => insertMentionChip('all')}
+              title="Insert @all (explicitly ask every member to respond)"
+            >
+              @all
+            </button>
+            {participants.map((member) => {
+              const ref = linkedByTargetKey.get(agentHostKey(member.target))
+              const isBusy = activeMemberHandles.has(member.handle)
+              const isExplicitTarget = resolvedRecipients.explicit && resolvedRecipients.handles.includes(member.handle)
+              return (
+                <button
+                  key={member.handle}
+                  type="button"
+                  className="group-mention-chip"
+                  data-targeted={isExplicitTarget || undefined}
+                  data-busy={isBusy || undefined}
+                  onClick={(event) => {
+                    if (event.altKey && ref && onSelectLinkedSession) {
+                      onSelectLinkedSession(ref.taskId, ref.binding)
+                    } else {
+                      insertMentionChip(member.handle)
+                    }
+                  }}
+                  title={`Insert @${member.handle} (${ref?.label ?? member.labelSnapshot}) · Alt+Click to open session`}
+                >
+                  {isBusy && <span className="group-chip-busy-dot" aria-hidden="true" />}
+                  <span>@{member.handle}</span>
+                </button>
+              )
+            })}
+          </div>
+
+          <div className="composer-submit-actions">
+            <span className="group-routing-preview" aria-live="polite">
+              {resolvedRecipients.explicit ? (
+                resolvedRecipients.mentionedAll
+                  ? `Ask all ${resolvedRecipients.handles.length}`
+                  : `To ${resolvedRecipients.handles.map((h) => `@${h}`).join(', ')}`
+              ) : resolvedRecipients.handles.length > 0 ? (
+                'All listen · optional reply'
+              ) : (
+                'No recipients'
+              )}
+            </span>
+            <button
+              type="submit"
+              className="send-button"
+              aria-label={`Send to ${groupTitle}`}
+              title={`Send to ${groupTitle} (Enter)`}
+              disabled={sending || imageInput.reading || (!draft.trim() && images.length === 0) || resolvedRecipients.handles.length === 0}
+            >
+              <Icon name="arrow-up" />
+            </button>
+          </div>
+        </div>
+      </div>
+    </form>
+  )
+})
+
 export function GroupSessionPanel({
   task,
   group,
@@ -362,43 +732,35 @@ export function GroupSessionPanel({
 }: GroupSessionPanelProps) {
   const aliases = useMachineAliases()
   const userProfile = useUserProfile()
-  const [draft, setDraft] = useState(initialDraft)
-  const [seenDraftNonce, setSeenDraftNonce] = useState<number | undefined>(restoredDraft?.nonce)
-  if (restoredDraft && restoredDraft.nonce !== seenDraftNonce) {
-    setSeenDraftNonce(restoredDraft.nonce)
-    setDraft(restoredDraft.text)
-  }
+  const liveDraftRef = useRef(restoredDraft?.text ?? initialDraft)
+  const fileInputRef = useRef<HTMLInputElement>(null)
+  const currentGroupIdRef = useRef(group.id)
+  useLayoutEffect(() => { currentGroupIdRef.current = group.id }, [group.id])
+  const composerNonceRef = useRef(0)
+  const [composerCommand, setComposerCommand] = useState<GroupComposerCommand>()
+  const dispatchComposerCommand = useCallback((
+    payload:
+      | { readonly kind: 'clear-if-matches'; readonly snapshot: string }
+      | { readonly kind: 'restore-failed'; readonly snapshot: string; readonly images: readonly ChatImageAttachment[] },
+  ) => {
+    const nonce = ++composerNonceRef.current
+    setComposerCommand({ ...payload, nonce })
+  }, [])
 
   const [renaming, setRenaming] = useState(false)
   const [titleInput, setTitleInput] = useState(group.title)
   const [detailsOpen, setDetailsOpen] = useState(false)
   const [sending, setSending] = useState(false)
-  const [images, setImages] = useState<ChatImageAttachment[]>([])
-  const [imagesGroupId, setImagesGroupId] = useState(group.id)
-  if (imagesGroupId !== group.id) {
-    setImagesGroupId(group.id)
-    setImages([])
-  }
-  const imageInput = useChatImageInput(group.id, images, setImages, sending || group.participants.length === 0)
   const [resumingKey, setResumingKey] = useState<string | null>(null)
   const [syncingHistory, setSyncingHistory] = useState(false)
   const [sendError, setSendError] = useState<string | null>(null)
   const [unseenBelow, setUnseenBelow] = useState(false)
-  const [caretOffset, setCaretOffset] = useState(0)
-  const [dismissedCompletionAt, setDismissedCompletionAt] = useState<number | null>(null)
-  const [completionIndex, setCompletionIndex] = useState(0)
 
   const logRef = useRef<HTMLDivElement>(null)
   const logSizeRef = useRef({ width: 0, height: 0 })
   const lastScrollTopRef = useRef(0)
   const followingRef = useRef(true)
   const prevMessageCountRef = useRef(group.messages.length)
-  const textareaRef = useRef<HTMLTextAreaElement>(null)
-  const fileInputRef = useRef<HTMLInputElement>(null)
-  const draftRef = useRef(draft)
-  useEffect(() => {
-    draftRef.current = draft
-  }, [draft])
 
   const activeDeliveriesCount = useMemo(
     () => group.messages.reduce(
@@ -459,7 +821,7 @@ export function GroupSessionPanel({
         event.preventDefault()
         void triggerHistorySync()
       } else if ((event.ctrlKey || event.metaKey) && event.shiftKey && !event.altKey && event.key.toLowerCase() === 'u') {
-        if (!sending && group.participants.length > 0) {
+        if (group.participants.length > 0) {
           event.preventDefault()
           fileInputRef.current?.click()
         }
@@ -518,80 +880,6 @@ export function GroupSessionPanel({
     return busy
   }, [group.messages])
 
-  const resolvedRecipients = useMemo(
-    () => extractGroupMentions(draft, group.participants, { allowImplicitAll: true }),
-    [draft, group.participants],
-  )
-
-  const activeCompletion = useMemo(() => {
-    const detected = detectMentionCompletion(draft, caretOffset)
-    if (!detected || dismissedCompletionAt === detected.startOffset) return null
-    return detected
-  }, [draft, caretOffset, dismissedCompletionAt])
-
-  const completionCandidates = useMemo(() => {
-    if (!activeCompletion) return []
-    const q = activeCompletion.query
-    const items: { handle: string; description: string }[] = []
-    if ('all'.startsWith(q)) {
-      items.push({ handle: 'all', description: `Explicitly prompt all ${group.participants.length} members` })
-    }
-    for (const member of group.participants) {
-      if (!q || member.handle.includes(q) || member.labelSnapshot.toLowerCase().includes(q)) {
-        const ref = linkedByTargetKey.get(agentHostKey(member.target))
-        items.push({
-          handle: member.handle,
-          description: `${ref?.label ?? member.labelSnapshot} (${machineLabel(member.target.owner, aliases)})`,
-        })
-      }
-    }
-    return items
-  }, [activeCompletion, group.participants, linkedByTargetKey, aliases])
-
-  const clampedCompletionIndex = completionCandidates.length
-    ? Math.min(completionIndex, completionCandidates.length - 1)
-    : 0
-
-  const updateDraft = useCallback((nextValue: string, nextCaret?: number) => {
-    draftRef.current = nextValue
-    setDraft(nextValue)
-    setDismissedCompletionAt(null)
-    if (nextCaret !== undefined) setCaretOffset(nextCaret)
-    onDraftChange?.(nextValue)
-  }, [onDraftChange])
-
-  const applyMentionCandidate = useCallback((handle: string) => {
-    if (!activeCompletion) return
-    const prefix = draft.slice(0, activeCompletion.startOffset)
-    const suffix = draft.slice(activeCompletion.endOffset)
-    const inserted = `@${handle} `
-    const nextText = `${prefix}${inserted}${suffix.replace(/^\s/, '')}`
-    const nextPos = prefix.length + inserted.length
-    updateDraft(nextText, nextPos)
-    requestAnimationFrame(() => {
-      const el = textareaRef.current
-      if (!el) return
-      el.focus()
-      el.setSelectionRange(nextPos, nextPos)
-    })
-  }, [activeCompletion, draft, updateDraft])
-
-  const insertMentionChip = useCallback((handle: string) => {
-    const token = `@${handle}`
-    const current = draftRef.current
-    const el = textareaRef.current
-    const next = current.trim().length === 0
-      ? `${token} `
-      : current.endsWith(' ') || current.endsWith('\n')
-        ? `${current}${token} `
-        : `${current} ${token} `
-    updateDraft(next, next.length)
-    requestAnimationFrame(() => {
-      el?.focus()
-      el?.setSelectionRange(next.length, next.length)
-    })
-  }, [updateDraft])
-
   const beginInlineRename = useCallback(() => {
     if (!onRename) return
     setTitleInput(group.title)
@@ -610,92 +898,52 @@ export function GroupSessionPanel({
     }
   }
 
-  async function submitMessage(): Promise<void> {
-    const trimmed = draft.trim()
-    if ((!trimmed && images.length === 0) || sending || imageInput.isReading() || group.participants.length === 0) return
+  const senderDisplayName = userProfile.effectiveDisplayName
+  const hasParticipants = group.participants.length > 0
+  const handleSubmitGroupMessage = useCallback((rawDraft: string, trimmedDraft: string, imagesSnapshot: ChatImageAttachment[]): boolean => {
+    if ((!trimmedDraft && imagesSnapshot.length === 0) || sending || !hasParticipants) return false
+    const requestGroupId = group.id
     setSendError(null)
     setSending(true)
     followingRef.current = true
     setUnseenBelow(false)
+    if (logRef.current) {
+      logRef.current.scrollTop = logRef.current.scrollHeight
+      lastScrollTopRef.current = logRef.current.scrollTop
+    }
     const messageId = crypto.randomUUID()
-    const snapshot = draft
-    const imagesSnapshot = images
-    updateDraft('', 0)
-    setImages([])
-    try {
-      await onSendMessage({
-        groupId: group.id,
-        messageId,
-        text: trimmed,
-        ...(imagesSnapshot.length > 0 ? { images: imagesSnapshot } : {}),
-        ...(userProfile.effectiveDisplayName ? { senderDisplayName: userProfile.effectiveDisplayName } : {}),
-      })
-    } catch (failure) {
-      updateDraft(snapshot, snapshot.length)
-      setImages(imagesSnapshot)
-      setSendError(failure instanceof Error ? failure.message : 'Group message could not be sent.')
-    } finally {
-      setSending(false)
-      requestAnimationFrame(() => textareaRef.current?.focus())
-    }
-  }
+    void (async () => {
+      try {
+        await onSendMessage({
+          groupId: requestGroupId,
+          messageId,
+          text: trimmedDraft,
+          ...(imagesSnapshot.length > 0 ? { images: imagesSnapshot } : {}),
+          ...(senderDisplayName ? { senderDisplayName } : {}),
+        })
+      } catch (failure) {
+        if (currentGroupIdRef.current === requestGroupId) {
+          dispatchComposerCommand({ kind: 'restore-failed', snapshot: rawDraft, images: imagesSnapshot })
+          onDraftChange?.(rawDraft)
+        }
+        setSendError(failure instanceof Error ? failure.message : 'Group message could not be sent.')
+      } finally {
+        setSending(false)
+      }
+    })()
+    return true
+  }, [sending, hasParticipants, group.id, onSendMessage, senderDisplayName, dispatchComposerCommand, onDraftChange])
 
-  function handleComposerDragOver(event: ReactDragEvent<HTMLDivElement>): void {
-    if (Array.from(event.dataTransfer.types).includes('Files')) {
-      event.preventDefault()
-      event.dataTransfer.dropEffect = 'copy'
-    }
-  }
-
-  function handleComposerDrop(event: ReactDragEvent<HTMLDivElement>): void {
-    const files = Array.from(event.dataTransfer.files ?? []).filter((file) => file.type.startsWith('image/'))
-    if (!files.length) return
-    event.preventDefault()
-    void imageInput.add(files)
-  }
-
-  async function handleResume(request: ResumeGroupDeliveryRequest): Promise<void> {
+  const handleResume = useCallback((request: ResumeGroupDeliveryRequest) => {
     const key = `${request.messageId}:${request.handle}`
     setResumingKey(key)
     setSendError(null)
-    try {
-      await onResumeDelivery(request)
-    } catch (failure) {
+    void onResumeDelivery(request).catch((failure: unknown) => {
       setSendError(failure instanceof Error ? failure.message : 'Could not retry member delivery.')
-    } finally {
+    }).finally(() => {
       setResumingKey(null)
-    }
-  }
-
-  function handleComposerKeyDown(event: ReactKeyboardEvent<HTMLTextAreaElement>): void {
-    if (event.nativeEvent.isComposing) return
-    if (completionCandidates.length > 0 && activeCompletion) {
-      if (event.key === 'ArrowDown') {
-        event.preventDefault()
-        setCompletionIndex((idx) => (idx + 1) % completionCandidates.length)
-        return
-      }
-      if (event.key === 'ArrowUp') {
-        event.preventDefault()
-        setCompletionIndex((idx) => (idx - 1 + completionCandidates.length) % completionCandidates.length)
-        return
-      }
-      if (event.key === 'Tab' || (event.key === 'Enter' && !event.shiftKey)) {
-        event.preventDefault()
-        applyMentionCandidate(completionCandidates[clampedCompletionIndex].handle)
-        return
-      }
-      if (event.key === 'Escape') {
-        event.preventDefault()
-        setDismissedCompletionAt(activeCompletion.startOffset)
-        return
-      }
-    }
-    if (event.key === 'Enter' && !event.shiftKey) {
-      event.preventDefault()
-      void submitMessage()
-    }
-  }
+    })
+  }, [onResumeDelivery])
 
   function openHeaderMenu(event: ReactMouseEvent<HTMLElement>): void {
     if (!onHeaderContextMenu) return
@@ -704,9 +952,10 @@ export function GroupSessionPanel({
     onActivatePane?.()
     onHeaderContextMenu(
       { x: event.clientX, y: event.clientY },
-      () => draftRef.current,
+      () => liveDraftRef.current,
       (snapshot) => {
-        if (draftRef.current === snapshot) updateDraft('', 0)
+        dispatchComposerCommand({ kind: 'clear-if-matches', snapshot })
+        if (liveDraftRef.current === snapshot) onDraftChange?.('')
       },
       onRename ? beginInlineRename : undefined,
     )
@@ -859,7 +1108,7 @@ export function GroupSessionPanel({
               <button
                 type="button"
                 className="text-button"
-                disabled={sending || group.participants.length === 0}
+                disabled={group.participants.length === 0}
                 onClick={() => {
                   setDetailsOpen(false)
                   fileInputRef.current?.click()
@@ -953,7 +1202,7 @@ export function GroupSessionPanel({
               linkedByTargetKey={linkedByTargetKey}
               resumingKey={resumingKey}
               onSelectLinkedSession={onSelectLinkedSession}
-              onResumeDelivery={(req) => { void handleResume(req) }}
+              onResumeDelivery={handleResume}
             />
           ))
         )}
@@ -978,131 +1227,25 @@ export function GroupSessionPanel({
         )}
       </div>
 
-      <form className="composer-area" onSubmit={(event) => { event.preventDefault(); void submitMessage() }}>
-        <ChatImageStatus input={imageInput} />
-        {sendError && <p className="copilot-error vscode-chat-notice" role="alert">{sendError}</p>}
-        <div
-          className="composer group-composer"
-          onDragOver={handleComposerDragOver}
-          onDrop={handleComposerDrop}
-        >
-          {completionCandidates.length > 0 && activeCompletion && (
-            <div className="group-mention-menu" role="listbox" aria-label="Mention group member">
-              {completionCandidates.map((candidate, index) => (
-                <button
-                  key={candidate.handle}
-                  type="button"
-                  role="option"
-                  aria-selected={index === clampedCompletionIndex}
-                  className={`group-mention-option${index === clampedCompletionIndex ? ' is-active' : ''}`}
-                  onMouseDown={(event) => {
-                    event.preventDefault()
-                    applyMentionCandidate(candidate.handle)
-                  }}
-                >
-                  <strong>@{candidate.handle}</strong>
-                  <span>{candidate.description}</span>
-                </button>
-              ))}
-            </div>
-          )}
-
-          <input
-            ref={fileInputRef}
-            type="file"
-            aria-label="Image files"
-            accept={CHAT_IMAGE_TYPES.join(',')}
-            multiple
-            hidden
-            disabled={sending || group.participants.length === 0}
-            onChange={(event) => {
-              const files = Array.from(event.target.files ?? [])
-              event.target.value = ''
-              void imageInput.add(files)
-            }}
-          />
-
-          <ChatImages images={images} onRemove={imageInput.remove} disabled={sending} />
-
-          <textarea
-            ref={textareaRef}
-            id={active ? 'chat-composer' : undefined}
-            aria-label={`Message group ${group.title}`}
-            placeholder={`Message ${group.title}… (@handle to address specific sessions)`}
-            rows={3}
-            maxLength={GROUP_SESSION_LIMITS.maxInputMessageLength}
-            value={draft}
-            disabled={sending || group.participants.length === 0}
-            onPaste={imageInput.paste}
-            onChange={(event) => updateDraft(event.target.value, event.target.selectionStart ?? event.target.value.length)}
-            onClick={(event) => setCaretOffset(event.currentTarget.selectionStart ?? 0)}
-            onKeyUp={(event) => setCaretOffset(event.currentTarget.selectionStart ?? 0)}
-            onKeyDown={handleComposerKeyDown}
-          />
-
-          <div className="composer-toolbar group-composer-toolbar">
-            <div className="group-composer-routing-bar" aria-label="Insert @mention">
-              <button
-                type="button"
-                className="group-mention-chip is-all"
-                data-targeted={resolvedRecipients.explicit && resolvedRecipients.mentionedAll || undefined}
-                onClick={() => insertMentionChip('all')}
-                title="Insert @all (explicitly ask every member to respond)"
-              >
-                @all
-              </button>
-              {group.participants.map((member) => {
-                const ref = linkedByTargetKey.get(agentHostKey(member.target))
-                const isBusy = activeMemberHandles.has(member.handle)
-                const isExplicitTarget = resolvedRecipients.explicit && resolvedRecipients.handles.includes(member.handle)
-                return (
-                  <button
-                    key={member.handle}
-                    type="button"
-                    className="group-mention-chip"
-                    data-targeted={isExplicitTarget || undefined}
-                    data-busy={isBusy || undefined}
-                    onClick={(event) => {
-                      if (event.altKey && ref && onSelectLinkedSession) {
-                        onSelectLinkedSession(ref.taskId, ref.binding)
-                      } else {
-                        insertMentionChip(member.handle)
-                      }
-                    }}
-                    title={`Insert @${member.handle} (${ref?.label ?? member.labelSnapshot}) · Alt+Click to open session`}
-                  >
-                    {isBusy && <span className="group-chip-busy-dot" aria-hidden="true" />}
-                    <span>@{member.handle}</span>
-                  </button>
-                )
-              })}
-            </div>
-
-            <div className="composer-submit-actions">
-              <span className="group-routing-preview" aria-live="polite">
-                {resolvedRecipients.explicit ? (
-                  resolvedRecipients.mentionedAll
-                    ? `Ask all ${resolvedRecipients.handles.length}`
-                    : `To ${resolvedRecipients.handles.map((h) => `@${h}`).join(', ')}`
-                ) : resolvedRecipients.handles.length > 0 ? (
-                  'All listen · optional reply'
-                ) : (
-                  'No recipients'
-                )}
-              </span>
-              <button
-                type="submit"
-                className="send-button"
-                aria-label={`Send to ${group.title}`}
-                title={`Send to ${group.title} (Enter)`}
-                disabled={sending || imageInput.reading || (!draft.trim() && images.length === 0) || resolvedRecipients.handles.length === 0}
-              >
-                <Icon name="arrow-up" />
-              </button>
-            </div>
-          </div>
-        </div>
-      </form>
+      <GroupSessionComposer
+        liveDraftRef={liveDraftRef}
+        fileInputRef={fileInputRef}
+        command={composerCommand}
+        groupId={group.id}
+        groupTitle={group.title}
+        participants={group.participants}
+        activeMemberHandles={activeMemberHandles}
+        linkedByTargetKey={linkedByTargetKey}
+        aliases={aliases}
+        active={active}
+        sending={sending}
+        sendError={sendError}
+        initialDraft={initialDraft}
+        restoredDraft={restoredDraft}
+        onDraftChange={onDraftChange}
+        onSelectLinkedSession={onSelectLinkedSession}
+        onSubmit={handleSubmitGroupMessage}
+      />
     </aside>
   )
 }

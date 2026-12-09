@@ -312,6 +312,14 @@ export function registerAgentHostBridge(
       throw error
     }
   })
+  async function resolveSendActor(root: string) {
+    const userDataDir = app.getPath('userData')
+    const identity = await readClientIdentity(userDataDir)
+    const profile = await resolveLocalUserProfile(userDataDir, root, identity).catch(() => undefined)
+    return profile?.displayName && profile.displayName !== identity.username
+      ? { ...identity, displayName: profile.displayName }
+      : identity
+  }
   handleDesktopOperation(ipcMain, 'agent-host:send', async (event, value: unknown, id: unknown, text: unknown, images: unknown, model: unknown) => {
     const window = requireWindow(event)
     const root = await currentRoot()
@@ -320,13 +328,7 @@ export function registerAgentHostBridge(
     const selection = agentHostModelSelectionSchema.optional().parse(model)
     const { connection, release } = await acquire(event, window, root, target)
     try {
-      const [identity, profile] = await Promise.all([
-        readClientIdentity(app.getPath('userData')),
-        resolveLocalUserProfile(app.getPath('userData'), root).catch(() => undefined),
-      ])
-      const actor = profile?.displayName && profile.displayName !== identity.username
-        ? { ...identity, displayName: profile.displayName }
-        : identity
+      const actor = await resolveSendActor(root)
       return await connection.send(command.id, command.text, command.images, () => current(event, window, root, target), actor, selection)
     } finally { release() }
   })
@@ -338,13 +340,7 @@ export function registerAgentHostBridge(
     const selection = agentHostModelSelectionSchema.optional().parse(model)
     const { connection, release } = await acquire(event, window, root, target)
     try {
-      const [identity, profile] = await Promise.all([
-        readClientIdentity(app.getPath('userData')),
-        resolveLocalUserProfile(app.getPath('userData'), root).catch(() => undefined),
-      ])
-      const actor = profile?.displayName && profile.displayName !== identity.username
-        ? { ...identity, displayName: profile.displayName }
-        : identity
+      const actor = await resolveSendActor(root)
       return await connection.queue(command.id, command.text, command.images, () => current(event, window, root, target), actor, selection)
     } finally { release() }
   })
@@ -392,13 +388,7 @@ export function registerAgentHostBridge(
     const expectedTurnId = expectedTurnIdValue === undefined ? undefined : z.string().min(1).max(200).parse(expectedTurnIdValue)
     const { connection, release } = await acquire(event, window, root, target)
     try {
-      const [identity, profile] = await Promise.all([
-        readClientIdentity(app.getPath('userData')),
-        resolveLocalUserProfile(app.getPath('userData'), root).catch(() => undefined),
-      ])
-      const actor = profile?.displayName && profile.displayName !== identity.username
-        ? { ...identity, displayName: profile.displayName }
-        : identity
+      const actor = await resolveSendActor(root)
       await connection.steer(command.id, command.text, command.images, () => current(event, window, root, target), actor, expectedTurnId)
     } finally { release() }
   })

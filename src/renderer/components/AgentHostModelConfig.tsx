@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState } from 'react'
+import { memo, useEffect, useId, useRef, useState } from 'react'
 import type { KeyboardEvent as ReactKeyboardEvent } from 'react'
 import type { ConfigSchema } from '@microsoft/agent-host-protocol'
 import type { AgentHostSessionConfigPatch, AgentHostSessionConfigView } from '../../shared/agentHost'
@@ -79,7 +79,7 @@ export function SegmentedOptionTrack<T>({
   )
 }
 
-export function AgentHostModelOptions({ schema, config, disabled, onChange }: ModelConfigProps) {
+export const AgentHostModelOptions = memo(function AgentHostModelOptions({ schema, config, disabled, onChange }: ModelConfigProps) {
   const [open, setOpen] = useState(false)
   const id = useId()
   const root = useRef<HTMLDivElement>(null)
@@ -120,7 +120,7 @@ export function AgentHostModelOptions({ schema, config, disabled, onChange }: Mo
       <AgentHostModelConfig schema={schema} config={config} disabled={disabled} onChange={onChange} />
     </div>}
   </div>
-}
+})
 
 export function AgentHostModelConfig({ schema, config, disabled, onChange }: ModelConfigProps) {
   function update(key: string, value: ModelConfig[string] | undefined): void {
@@ -177,7 +177,7 @@ export function AgentHostModelConfig({ schema, config, disabled, onChange }: Mod
   </fieldset>
 }
 
-export function AgentHostSessionConfigOptions({
+export const AgentHostSessionConfigOptions = memo(function AgentHostSessionConfigOptions({
   sessionConfig,
   disabled,
   onChange,
@@ -317,4 +317,4 @@ export function AgentHostSessionConfigOptions({
       )}
     </div>
   )
-}
+})

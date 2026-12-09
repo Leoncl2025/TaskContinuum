@@ -5,8 +5,11 @@ import type { DesktopUserProfile } from '../shared/desktop'
 
 const execFileAsync = promisify(execFile)
 export const MAX_USER_DISPLAY_NAME_LENGTH = 80
+const REPO_GIT_NAME_TTL_MS = 60_000
+const MAX_REPO_GIT_NAME_CACHE_ENTRIES = 64
 
 let cachedGlobalGitName: Promise<string | undefined> | undefined
+const repoGitNameCache = new Map<string, { value?: string; expiresAt: number; pending?: Promise<string | undefined> }>()
 
 function sanitizeDisplayName(raw: string | undefined): string | undefined {
   if (!raw) return undefined
@@ -38,9 +41,36 @@ function globalGitUserName(): Promise<string | undefined> {
   return cachedGlobalGitName
 }
 
-export async function resolveLocalUserProfile(userDataDir: string, workspaceRoot?: string): Promise<DesktopUserProfile> {
-  const identity = await readClientIdentity(userDataDir)
-  const repoName = workspaceRoot ? await queryGitUserName(['config', 'user.name'], workspaceRoot) : undefined
+function repoGitUserName(workspaceRoot: string): Promise<string | undefined> {
+  const key = process.platform === 'win32' ? workspaceRoot.toLowerCase() : workspaceRoot
+  const now = Date.now()
+  const existing = repoGitNameCache.get(key)
+  if (existing && existing.expiresAt > now && !existing.pending) {
+    return Promise.resolve(existing.value)
+  }
+  if (existing?.pending) return existing.pending
+  if (!existing && repoGitNameCache.size >= MAX_REPO_GIT_NAME_CACHE_ENTRIES) {
+    const oldestKey = repoGitNameCache.keys().next().value
+    if (oldestKey !== undefined) repoGitNameCache.delete(oldestKey)
+  }
+  const pending = queryGitUserName(['config', 'user.name'], workspaceRoot).then((value) => {
+    repoGitNameCache.set(key, { value, expiresAt: Date.now() + REPO_GIT_NAME_TTL_MS })
+    return value
+  }).finally(() => {
+    const current = repoGitNameCache.get(key)
+    if (current?.pending === pending) current.pending = undefined
+  })
+  repoGitNameCache.set(key, { value: existing?.value, expiresAt: existing?.expiresAt ?? 0, pending })
+  return pending
+}
+
+export async function resolveLocalUserProfile(
+  userDataDir: string,
+  workspaceRoot?: string,
+  preloadedIdentity?: Awaited<ReturnType<typeof readClientIdentity>>,
+): Promise<DesktopUserProfile> {
+  const identity = preloadedIdentity ?? await readClientIdentity(userDataDir)
+  const repoName = workspaceRoot ? await repoGitUserName(workspaceRoot) : undefined
   const gitName = repoName ?? await globalGitUserName()
   return {
     clientId: identity.clientId,

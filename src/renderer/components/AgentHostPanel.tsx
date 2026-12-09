@@ -1,5 +1,5 @@
 import { memo, useCallback, useEffect, useEffectEvent, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import type { FocusEvent, ReactNode } from 'react'
+import type { FocusEvent, MutableRefObject, ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import stripAnsi from 'strip-ansi'
 import type { PendingMessage, ResponsePart, TerminalState, ToolResultContent, Turn } from '@microsoft/agent-host-protocol'
@@ -40,6 +40,9 @@ function terminalText(state: TerminalState | undefined): string {
 
 const EMPTY_TERMINALS: Record<string, TerminalState> = Object.freeze({})
 const EMPTY_TERMINAL_STATUS: NonNullable<AgentHostView['terminalStatus']> = Object.freeze({})
+const EMPTY_MODELS: readonly Awaited<ReturnType<AgentHostBridge['models']>>[number][] = Object.freeze([])
+const EMPTY_MODEL_CONFIG: ModelConfig = Object.freeze({})
+const EMPTY_CONFIG_ERRORS: readonly string[] = Object.freeze([])
 
 function toolResultContentItemEquivalent(left: ToolResultContent, right: ToolResultContent): boolean {
   if (left === right) return true
@@ -156,8 +159,12 @@ function pendingMessageEquivalent(left: PendingMessage | undefined, right: Pendi
 }
 
 function retainChatHistory(previous: AgentHostView | undefined, value: AgentHostView): AgentHostView {
-  if (value.chat === undefined && previous?.chat) return { ...value, chat: previous.chat }
-  if (!value.chat || !previous?.chat) return value
+  const nextSessionConfig = previous?.sessionConfig && value.sessionConfig && deepEqualValue(previous.sessionConfig, value.sessionConfig)
+    ? previous.sessionConfig
+    : value.sessionConfig
+  const sessionConfigPatch = nextSessionConfig !== value.sessionConfig ? { sessionConfig: nextSessionConfig } : undefined
+  if (value.chat === undefined && previous?.chat) return { ...value, ...sessionConfigPatch, chat: previous.chat }
+  if (!value.chat || !previous?.chat) return sessionConfigPatch ? { ...value, ...sessionConfigPatch } : value
 
   let chatChanged = false
   let nextSteering = value.chat.steeringMessage
@@ -225,11 +232,12 @@ function retainChatHistory(previous: AgentHostView | undefined, value: AgentHost
     && value.chat.modifiedAt === previous.chat.modifiedAt
     && value.chat.turnsNextCursor === previous.chat.turnsNextCursor
     && value.chat.draft?.text === previous.chat.draft?.text) {
-    return { ...value, chat: previous.chat }
+    return { ...value, ...sessionConfigPatch, chat: previous.chat }
   }
   if (chatChanged) {
     return {
       ...value,
+      ...sessionConfigPatch,
       chat: {
         ...value.chat,
         turns: nextTurns,
@@ -238,7 +246,7 @@ function retainChatHistory(previous: AgentHostView | undefined, value: AgentHost
       },
     }
   }
-  return value
+  return sessionConfigPatch ? { ...value, ...sessionConfigPatch } : value
 }
 
 function historyTransferLabel(progress: AgentHostHistoryTransfer): string {
@@ -1064,17 +1072,22 @@ const PendingSteeringCard = memo(function PendingSteeringCard({
   currentTarget,
   aliases,
   linkedSessions,
+  optimisticImages,
 }: {
   item: PendingMessage
   currentTarget: AgentHostTarget
   aliases: Readonly<Record<string, string>>
   linkedSessions?: readonly LinkedSessionReference[]
+  optimisticImages?: ChatImageAttachment[]
 }) {
   const origin = useMemo(
     () => describeMessageOrigin(item.message, currentTarget, aliases, linkedSessions),
     [item, currentTarget, aliases, linkedSessions],
   )
-  const steeringImages = useMemo(() => imagesFor(item), [item])
+  const steeringImages = useMemo(
+    () => optimisticImages?.length ? optimisticImages : imagesFor(item),
+    [item, optimisticImages],
+  )
   return (
     <div className="ahp-pending-item" data-pending-kind="steering">
       <header>
@@ -1096,6 +1109,7 @@ const PendingQueuedCard = memo(function PendingQueuedCard({
   canRemove,
   isRemoving,
   onRemove,
+  optimisticImages,
 }: {
   item: PendingMessage
   currentTarget: AgentHostTarget
@@ -1104,12 +1118,16 @@ const PendingQueuedCard = memo(function PendingQueuedCard({
   canRemove: boolean
   isRemoving: boolean
   onRemove?(id: string): void
+  optimisticImages?: ChatImageAttachment[]
 }) {
   const origin = useMemo(
     () => describeMessageOrigin(item.message, currentTarget, aliases, linkedSessions),
     [item, currentTarget, aliases, linkedSessions],
   )
-  const queuedImages = useMemo(() => imagesFor(item), [item])
+  const queuedImages = useMemo(
+    () => optimisticImages?.length ? optimisticImages : imagesFor(item),
+    [item, optimisticImages],
+  )
   const snippet = item.message.text.trim().replace(/\s+/g, ' ').slice(0, 40)
   const removeLabel = snippet ? `Cancel queued message: ${snippet}` : 'Cancel queued message'
   return (
@@ -1138,8 +1156,65 @@ const PendingQueuedCard = memo(function PendingQueuedCard({
   )
 })
 
+interface OptimisticSubmission {
+  readonly viewKey: string
+  readonly mode: 'send' | 'queue' | 'steer'
+  readonly id: string
+  readonly text: string
+  readonly images: ChatImageAttachment[]
+  readonly model?: { id: string; config?: ModelConfig }
+}
+
+const OptimisticUserTurn = memo(function OptimisticUserTurn({
+  text,
+  images,
+  model,
+  models,
+  userProfile,
+}: {
+  readonly text: string
+  readonly images: ChatImageAttachment[]
+  readonly model?: { id: string; config?: ModelConfig }
+  readonly models: readonly Awaited<ReturnType<AgentHostBridge['models']>>[number][]
+  readonly userProfile: UserProfileValue
+}) {
+  const resolvedActor = useMemo(() => resolveTurnActorName(undefined, userProfile), [userProfile])
+  const modelSummary = useMemo(() => formatRequestedModelSummary(model, models), [model, models])
+  return (
+    <div data-optimistic-turn="true">
+      <article className="message message-user" data-message-origin="user">
+        <header className="turn-header turn-header-user">
+          <div className="turn-header-identity">
+            <span className="turn-actor-avatar is-user" aria-hidden="true">
+              {resolvedActor.initial ?? <Icon name="account" />}
+            </span>
+            <strong className="turn-actor-name" title={resolvedActor.rawUsername}>{resolvedActor.name}</strong>
+          </div>
+          {modelSummary && (
+            <span className="turn-model-pill" title={modelSummary.tooltip}>
+              <span className="turn-model-name">{modelSummary.modelLabel}</span>
+              {modelSummary.optionsLabel && (
+                <>
+                  <span className="turn-model-sep" aria-hidden="true">·</span>
+                  <span className="turn-model-opts">{modelSummary.optionsLabel}</span>
+                </>
+              )}
+            </span>
+          )}
+        </header>
+        {text && <div className="message-text">{text}</div>}
+        <ChatImages images={images} />
+      </article>
+      <div className="message-turn-meta message-turn-meta-user">
+        <span>Sending…</span>
+      </div>
+    </div>
+  )
+})
+
 const ChatTranscript = memo(function ChatTranscript({
   view,
+  optimistic,
   providerName,
   providerIcon,
   currentTarget,
@@ -1157,6 +1232,7 @@ const ChatTranscript = memo(function ChatTranscript({
   ...context
 }: Pick<ResponseContext, 'owner' | 'bridge' | 'watchId'> & {
   view: AgentHostView | undefined
+  optimistic?: OptimisticSubmission
   providerName: string
   providerIcon: string
   currentTarget: AgentHostTarget
@@ -1176,12 +1252,46 @@ const ChatTranscript = memo(function ChatTranscript({
   const turns = [...view?.chat?.turns ?? [], ...activeTurn ? [activeTurn] : []]
   const steering = view?.chat?.steeringMessage
   const queued = view?.chat?.queuedMessages ?? []
-  const hasPendingMessages = Boolean(steering || queued.length)
+  const optimisticSettled = Boolean(optimistic && (
+    activeTurn?.id === optimistic.id
+    || activeTurn?.message._meta?.[SUBMISSION_META_KEY] === optimistic.id
+    || queued.some((item) => item.id === optimistic.id || item.message._meta?.[SUBMISSION_META_KEY] === optimistic.id)
+    || steering?.id === optimistic.id
+    || view?.chat?.turns.some((turn) => turn.id === optimistic.id || turn.message._meta?.[SUBMISSION_META_KEY] === optimistic.id)
+  ))
+  const liveOptimistic = optimistic && !optimisticSettled ? optimistic : undefined
+  const optimisticSend = liveOptimistic?.mode === 'send' ? liveOptimistic : undefined
+  const optimisticSteerItem = useMemo<PendingMessage | undefined>(
+    () => !steering && liveOptimistic?.mode === 'steer'
+      ? {
+          id: liveOptimistic.id,
+          message: {
+            text: liveOptimistic.text,
+            origin: { kind: 'user' as PendingMessage['message']['origin']['kind'] },
+          },
+        }
+      : undefined,
+    [steering, liveOptimistic],
+  )
+  const optimisticQueueItem = useMemo<PendingMessage | undefined>(
+    () => liveOptimistic?.mode === 'queue'
+      ? {
+          id: liveOptimistic.id,
+          message: {
+            text: liveOptimistic.text,
+            origin: { kind: 'user' as PendingMessage['message']['origin']['kind'] },
+            ...(liveOptimistic.model ? { model: liveOptimistic.model } : {}),
+          },
+        }
+      : undefined,
+    [liveOptimistic],
+  )
+  const hasPendingMessages = Boolean(steering || optimisticSteerItem || queued.length || optimisticQueueItem)
   const terminals = view?.terminals && Object.keys(view.terminals).length > 0 ? view.terminals : EMPTY_TERMINALS
   const terminalStatus = view?.terminalStatus && Object.keys(view.terminalStatus).length > 0 ? view.terminalStatus : EMPTY_TERMINAL_STATUS
   const readOnly = Boolean(view?.readOnly)
   return <>
-    {!turns.length && !hasPendingMessages && <p className="ahp-chat-placeholder muted">{view?.state === 'connected' ? 'No messages.' : view?.historyTransfer ? historyTransferLabel(view.historyTransfer) : 'Waiting for original history...'}</p>}
+    {!turns.length && !hasPendingMessages && !optimisticSend && <p className="ahp-chat-placeholder muted">{view?.state === 'connected' ? 'No messages.' : view?.historyTransfer ? historyTransferLabel(view.historyTransfer) : 'Waiting for original history...'}</p>}
     {turns.map((turn) => (
       <ChatTurnItem
         key={turn.id}
@@ -1204,6 +1314,15 @@ const ChatTranscript = memo(function ChatTranscript({
         {...context}
       />
     ))}
+    {optimisticSend && (
+      <OptimisticUserTurn
+        text={optimisticSend.text}
+        images={optimisticSend.images}
+        model={optimisticSend.model}
+        models={models}
+        userProfile={userProfile}
+      />
+    )}
     {hasPendingMessages && <section className="ahp-pending-messages" aria-label="Pending session messages">
       {steering && (
         <PendingSteeringCard
@@ -1212,6 +1331,16 @@ const ChatTranscript = memo(function ChatTranscript({
           currentTarget={currentTarget}
           aliases={aliases}
           linkedSessions={linkedSessions}
+        />
+      )}
+      {optimisticSteerItem && liveOptimistic && (
+        <PendingSteeringCard
+          key={`steer:${optimisticSteerItem.id}`}
+          item={optimisticSteerItem}
+          currentTarget={currentTarget}
+          aliases={aliases}
+          linkedSessions={linkedSessions}
+          optimisticImages={liveOptimistic.images}
         />
       )}
       {queued.map((item) => (
@@ -1226,6 +1355,18 @@ const ChatTranscript = memo(function ChatTranscript({
           onRemove={onRemoveQueued}
         />
       ))}
+      {optimisticQueueItem && liveOptimistic && (
+        <PendingQueuedCard
+          key={`queue:${optimisticQueueItem.id}`}
+          item={optimisticQueueItem}
+          currentTarget={currentTarget}
+          aliases={aliases}
+          linkedSessions={linkedSessions}
+          canRemove={false}
+          isRemoving={false}
+          optimisticImages={liveOptimistic.images}
+        />
+      )}
     </section>}
   </>
 })
@@ -1306,6 +1447,293 @@ function HeaderTitleInput({ value, onFinish }: { value: string; onFinish(next: s
   />
 }
 
+type AgentHostComposerCommand =
+  | { readonly nonce: number; readonly kind: 'clear-if-matches'; readonly snapshot: string }
+  | { readonly nonce: number; readonly kind: 'restore-failed'; readonly rawDraft: string; readonly images: readonly ChatImageAttachment[] }
+  | { readonly nonce: number; readonly kind: 'confirm-late'; readonly trimmedDraft: string; readonly images: readonly ChatImageAttachment[] }
+
+interface AgentHostComposerProps {
+  readonly liveDraftRef: MutableRefObject<string>
+  readonly command?: AgentHostComposerCommand
+  readonly focusScopeKey: string
+  readonly modelScopeKey: string
+  readonly active: boolean
+  readonly initialDraft?: string
+  readonly restoredDraft?: { readonly nonce: number; readonly text: string }
+  readonly hasBridge: boolean
+  readonly hasQueueBridge: boolean
+  readonly hasSessionConfigBridge: boolean
+  readonly providerName: string
+  readonly providerIcon: string
+  readonly machineName: string
+  readonly hasActiveTurn: boolean
+  readonly shouldQueue: boolean
+  readonly queueSupported: boolean
+  readonly canSubmit: boolean
+  readonly canQueue: boolean
+  readonly canSteer: boolean
+  readonly controlBusy: boolean
+  readonly actionBusy: boolean
+  readonly pending: boolean
+  readonly readOnly: boolean
+  readonly connected: boolean
+  readonly hasCatalog: boolean
+  readonly models: readonly Awaited<ReturnType<AgentHostBridge['models']>>[number][]
+  readonly modelId: string
+  readonly selectedModel?: Awaited<ReturnType<AgentHostBridge['models']>>[number]
+  readonly modelReady: boolean
+  readonly config: ModelConfig
+  readonly configErrors: readonly string[]
+  readonly sessionConfig?: AgentHostView['sessionConfig']
+  readonly connectionError?: string
+  readonly catalogError?: string
+  readonly modelStatus?: string
+  readonly preferenceError?: string
+  readonly ownerHasDraft: boolean
+  readonly showReviewSessionLink: boolean
+  readonly uncertainTurnId?: string
+  readonly deliveryReview?: { id: string; status: 'checking' | 'not-found' | 'abandoning' | 'failed'; acknowledged: boolean; error?: string }
+  readonly onDraftChange?: (draft: string) => void
+  readonly onSubmitMessage: (rawDraft: string, trimmedDraft: string, images: ChatImageAttachment[]) => boolean
+  readonly onSteerMessage: (rawDraft: string, trimmedDraft: string, images: ChatImageAttachment[]) => boolean
+  readonly onCancel: () => void
+  readonly onChooseModel: (id: string, config?: ModelConfig) => void
+  readonly onUpdateSessionConfig: (patch: AgentHostSessionConfigPatch) => void
+  readonly onReconnect: () => void
+  readonly onReviewDelivery: (action: 'check' | 'abandon') => void
+  readonly onAcknowledgeDelivery: (checked: boolean) => void
+  readonly onSessions?: () => void
+}
+
+const AgentHostComposer = memo(function AgentHostComposer({
+  liveDraftRef,
+  command,
+  focusScopeKey,
+  modelScopeKey,
+  active,
+  initialDraft,
+  restoredDraft,
+  hasBridge,
+  hasQueueBridge,
+  hasSessionConfigBridge,
+  providerName,
+  providerIcon,
+  machineName,
+  hasActiveTurn,
+  shouldQueue,
+  queueSupported,
+  canSubmit,
+  canQueue,
+  canSteer,
+  controlBusy,
+  actionBusy,
+  pending,
+  readOnly,
+  connected,
+  hasCatalog,
+  models,
+  modelId,
+  selectedModel,
+  modelReady,
+  config,
+  configErrors,
+  sessionConfig,
+  connectionError,
+  catalogError,
+  modelStatus,
+  preferenceError,
+  ownerHasDraft,
+  showReviewSessionLink,
+  uncertainTurnId,
+  deliveryReview,
+  onDraftChange,
+  onSubmitMessage,
+  onSteerMessage,
+  onCancel,
+  onChooseModel,
+  onUpdateSessionConfig,
+  onReconnect,
+  onReviewDelivery,
+  onAcknowledgeDelivery,
+  onSessions,
+}: AgentHostComposerProps) {
+  const [draft, setDraft] = useState(() => restoredDraft?.text ?? initialDraft ?? '')
+  const draftRef = useRef(draft)
+  const isComposingRef = useRef(false)
+  const composerRef = useRef<HTMLTextAreaElement>(null)
+  const [seenDraftNonce, setSeenDraftNonce] = useState(restoredDraft?.nonce)
+  if (restoredDraft && restoredDraft.nonce !== seenDraftNonce) {
+    setSeenDraftNonce(restoredDraft.nonce)
+    setDraft(restoredDraft.text)
+  }
+  const [images, setImages] = useState<ChatImageAttachment[]>([])
+  const [seenCommandNonce, setSeenCommandNonce] = useState<number>()
+  if (command && command.nonce !== seenCommandNonce) {
+    setSeenCommandNonce(command.nonce)
+    if (command.kind === 'clear-if-matches') {
+      if (draft === command.snapshot) setDraft('')
+    } else if (command.kind === 'restore-failed') {
+      setDraft((current) => current ? (command.rawDraft ? `${command.rawDraft}\n${current}` : current) : command.rawDraft)
+      if (command.images.length > 0) {
+        setImages((current) => [
+          ...command.images.filter((sent) => !current.some((existing) => existing.id === sent.id)),
+          ...current,
+        ])
+      }
+    } else if (command.kind === 'confirm-late') {
+      setDraft((current) => current.trim() === command.trimmedDraft ? '' : current)
+      if (command.images.length > 0) {
+        setImages((current) => current.filter((image) => !command.images.some((sent) => sent.id === image.id)))
+      }
+    }
+  }
+  const imageInput = useChatImageInput(focusScopeKey, images, setImages, controlBusy)
+  const notifyDraftChange = useEffectEvent((value: string) => { onDraftChange?.(value) })
+
+  useLayoutEffect(() => {
+    draftRef.current = draft
+    liveDraftRef.current = draft
+  }, [draft, liveDraftRef])
+
+  useEffect(() => {
+    if (!isComposingRef.current) notifyDraftChange(draft)
+  }, [draft])
+
+  useEffect(() => {
+    if (active && !document.querySelector('dialog[open]')) composerRef.current?.focus({ preventScroll: true })
+  }, [active, focusScopeKey])
+
+  const handleModelConfigChange = useCallback(
+    (nextConfig: ModelConfig) => onChooseModel(modelId, nextConfig),
+    [onChooseModel, modelId],
+  )
+
+  function trySubmitSendOrQueue(): void {
+    const rawDraft = draftRef.current
+    const trimmed = rawDraft.trim()
+    if (!canSubmit || imageInput.isReading() || (!trimmed && !images.length)) return
+    const imagesSnapshot = images
+    if (!onSubmitMessage(rawDraft, trimmed, imagesSnapshot)) return
+    isComposingRef.current = false
+    draftRef.current = ''
+    liveDraftRef.current = ''
+    setDraft('')
+    if (imagesSnapshot.length > 0) setImages([])
+  }
+
+  function trySubmitSteer(): void {
+    const rawDraft = draftRef.current
+    const trimmed = rawDraft.trim()
+    if (!canSteer || imageInput.isReading() || (!trimmed && !images.length)) return
+    const imagesSnapshot = images
+    if (!onSteerMessage(rawDraft, trimmed, imagesSnapshot)) return
+    isComposingRef.current = false
+    draftRef.current = ''
+    liveDraftRef.current = ''
+    setDraft('')
+    if (imagesSnapshot.length > 0) setImages([])
+  }
+
+  const hasContent = draft.trim().length > 0 || images.length > 0
+
+  return (
+    <form className="composer-area" onSubmit={(event) => { event.preventDefault(); trySubmitSendOrQueue() }}>
+      <ChatImageStatus input={imageInput} />
+      {connectionError && <p className="copilot-error vscode-chat-notice" role="alert">{connectionError}</p>}
+      {uncertainTurnId && <div className="vscode-chat-notice" role="group" aria-label="Resolve uncertain delivery">
+        <p role="status">Delivery outcome unknown. The previous message was not replayed. Check the original chat on {machineName} before another send.</p>
+        <button type="button" className="text-button" disabled={actionBusy || !connected} onClick={() => onReviewDelivery('check')}>Check original chat for this turn</button>
+        {!connected && <p>Reconnect Agent Host before checking delivery.</p>}
+        {deliveryReview?.id === uncertainTurnId && deliveryReview.status === 'not-found' && <>
+          <p>This turn is not in the current Host snapshot. It may still arrive later. Only continue after checking the original chat yourself.</p>
+          <label><input type="checkbox" checked={deliveryReview.acknowledged} onChange={(event) => onAcknowledgeDelivery(event.target.checked)} /> I checked the original chat and accept the risk of a later duplicate.</label>
+          <button type="button" className="text-button" disabled={actionBusy || !deliveryReview.acknowledged} onClick={() => onReviewDelivery('abandon')}>Abandon this attempt and unlock sending</button>
+        </>}
+        {deliveryReview?.id === uncertainTurnId && deliveryReview.error && <p className="copilot-error" role="alert">{deliveryReview.error}</p>}
+      </div>}
+      {ownerHasDraft && <p className="vscode-chat-notice muted">The owner has an unsent draft.</p>}
+      {catalogError && <p className="copilot-error vscode-chat-notice" role="alert">{catalogError}</p>}
+      {showReviewSessionLink && onSessions && <button type="button" className="text-button" disabled={actionBusy} onClick={onSessions}><Icon name="link" />Review session link</button>}
+      {modelStatus && <p className="message-notice" role="status">{modelStatus}</p>}
+      {preferenceError && <p className="copilot-error message-notice" role="alert">{preferenceError}</p>}
+      {configErrors.map((message) => <p key={message} className="copilot-error message-notice" role="alert">{message}</p>)}
+      <div className="composer">
+        <ChatImages images={images} onRemove={imageInput.remove} disabled={controlBusy} />
+        <textarea
+          ref={composerRef}
+          id={active ? 'chat-composer' : undefined}
+          aria-label="Message Agent Host"
+          placeholder={shouldQueue && hasQueueBridge && queueSupported ? 'Queue message for next turn…' : `Message ${providerName}`}
+          rows={3}
+          maxLength={MAX_CHAT_TEXT_LENGTH}
+          value={draft}
+          onCompositionStart={() => { isComposingRef.current = true }}
+          onCompositionEnd={(event) => {
+            isComposingRef.current = false
+            const next = event.currentTarget.value
+            draftRef.current = next
+            liveDraftRef.current = next
+            onDraftChange?.(next)
+          }}
+          onChange={(event) => {
+            const next = event.target.value
+            draftRef.current = next
+            liveDraftRef.current = next
+            setDraft(next)
+          }}
+          onPaste={imageInput.paste}
+          onKeyDown={(event) => {
+            if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing && !isComposingRef.current) {
+              event.preventDefault()
+              if (hasActiveTurn && !canQueue && canSteer) trySubmitSteer()
+              else trySubmitSendOrQueue()
+            }
+          }}
+        />
+        <div className="composer-toolbar">
+          <div className="ahp-model-controls">
+            <label title={selectedModel?.name ?? 'Your model and options are remembered on this device for this Agent Host provider.'}><Icon name={providerIcon} /><select aria-label="Agent Host model" value={modelId} disabled={controlBusy || pending || readOnly || !models.length} onChange={(event) => onChooseModel(event.target.value)}><option value="">{!hasCatalog ? 'Loading models...' : !models.length ? 'Models unavailable' : 'Choose a model'}</option>{modelId && !modelReady && <option value={modelId} disabled>{modelId} (unavailable)</option>}{models.map((model) => <option key={model.id} value={model.id}>{model.name}</option>)}</select></label>
+          </div>
+          {selectedModel && <AgentHostModelOptions key={`${modelScopeKey}:${selectedModel.provider}:${modelId}`} schema={selectedModel.configSchema} config={config} disabled={controlBusy || pending || readOnly} onChange={handleModelConfigChange} />}
+          {sessionConfig && hasSessionConfigBridge && (
+            <AgentHostSessionConfigOptions
+              sessionConfig={sessionConfig}
+              disabled={controlBusy || readOnly || !connected}
+              onChange={onUpdateSessionConfig}
+            />
+          )}
+          <IconButton icon="refresh" label="Retry loading models" title="Retry loading models (F5)" aria-keyshortcuts="F5" disabled={!hasBridge || actionBusy || !hasCatalog} onClick={onReconnect} />
+          <div className="composer-submit-actions">
+            {hasActiveTurn && canSteer && hasContent && (
+              <button
+                type="button"
+                className="secondary-button ahp-steer-button"
+                aria-label="Steer active response"
+                title="Inject guidance into the active turn"
+                disabled={actionBusy || imageInput.reading}
+                onClick={trySubmitSteer}
+              >
+                <Icon name="arrow-right" /><span>Steer</span>
+              </button>
+            )}
+            {hasActiveTurn && <IconButton icon="debug-stop" label="Stop Agent Host response" disabled={actionBusy || readOnly || !connected} onClick={onCancel} />}
+            <button
+              className="send-button"
+              type="submit"
+              data-queued={shouldQueue || undefined}
+              aria-label={shouldQueue ? 'Queue for next turn' : 'Send to Agent Host'}
+              title={shouldQueue ? 'Queue for next turn (Enter)' : 'Send to Agent Host'}
+              disabled={!canSubmit || imageInput.reading || !hasContent}
+            >
+              <Icon name="arrow-up" />
+            </button>
+          </div>
+        </div>
+      </div>
+    </form>
+  )
+})
+
 export const AgentHostPanel = memo(function AgentHostPanel({ task, workspace, target, connectionRevision = 0, active = true, visible = true, paneSlot, splitOrientation = 'horizontal', showTaskBadge = false, minimalHeader = false, closeLabel = 'Hide chat panel', hideClose = false, initialDraft, restoredDraft, headerTarget, sessionSwitcher, cachedTitle, customTitle, linkedSessions, onSelectLinkedSession, onSelectGroupSession, onTitles, onRenameTitle, onDraftChange, onActivatePane, onSplitRight, onSplitDown, onToggleSplitOrientation, onSwapSplit, onPopOut, onHeaderContextMenu, onDetach, onClose, onDevices, onSessions, onBusy, panelKey, beforeReconnect, prepareFirstMessage }: AgentHostPanelProps) {
   const bridge = window.agentHost
   const { sessionId, chatId } = target
@@ -1322,21 +1750,31 @@ export const AgentHostPanel = memo(function AgentHostPanel({ task, workspace, ta
   const contextId = task ? task.id : workspace.id
   const contextLabel = task ? task.id : workspace.name
   const viewKey = `${contextId}:${key}`
+  const currentViewKeyRef = useRef(viewKey)
+  useLayoutEffect(() => { currentViewKeyRef.current = viewKey }, [viewKey])
+  const liveDraftRef = useRef(restoredDraft?.text ?? initialDraft ?? '')
+  const composerNonceRef = useRef(0)
+  const [composerCommand, setComposerCommand] = useState<AgentHostComposerCommand>()
+  const dispatchComposerCommand = useCallback((
+    payload:
+      | { readonly kind: 'clear-if-matches'; readonly snapshot: string }
+      | { readonly kind: 'restore-failed'; readonly rawDraft: string; readonly images: readonly ChatImageAttachment[] }
+      | { readonly kind: 'confirm-late'; readonly trimmedDraft: string; readonly images: readonly ChatImageAttachment[] },
+  ) => {
+    const nonce = ++composerNonceRef.current
+    setComposerCommand({ ...payload, nonce })
+  }, [])
   const [savedView, setView] = useState<{ key: string; value: AgentHostView }>()
   const view = savedView?.key === viewKey ? savedView.value : undefined
   const [watch, setWatch] = useState<{ key: string; id: string }>()
   const [error, setError] = useState<string>()
   const [historyLoadError, setHistoryLoadError] = useState<{ key: string; message: string }>()
   const [deliveryReview, setDeliveryReview] = useState<{ id: string; status: 'checking' | 'not-found' | 'abandoning' | 'failed'; acknowledged: boolean; error?: string }>()
-  const [draft, setDraft] = useState(() => restoredDraft?.text ?? initialDraft ?? '')
-  const draftSnapshotRef = useRef(draft)
-  const [seenDraftNonce, setSeenDraftNonce] = useState(restoredDraft?.nonce)
-  if (restoredDraft && restoredDraft.nonce !== seenDraftNonce) {
-    setSeenDraftNonce(restoredDraft.nonce)
-    setDraft(restoredDraft.text)
-  }
-  const [images, setImages] = useState<ChatImageAttachment[]>([])
-  const [busy, setBusy] = useState(false)
+  const [sending, setSending] = useState(false)
+  const [controlBusy, setControlBusy] = useState(false)
+  const [optimistic, setOptimistic] = useState<OptimisticSubmission>()
+  const activeOptimistic = optimistic?.viewKey === viewKey ? optimistic : undefined
+  const busy = sending || controlBusy
   const [detailsKey, setDetailsKey] = useState<string>()
   const [editingTitleKey, setEditingTitleKey] = useState<string>()
   const [revision, setRevision] = useState(0)
@@ -1347,35 +1785,32 @@ export const AgentHostPanel = memo(function AgentHostPanel({ task, workspace, ta
   const currentCatalog = catalog?.key === catalogKey ? catalog : undefined
   const loadedCatalogKeyRef = useRef<string | undefined>(undefined)
   const watchId = watch?.key === watchKey ? watch.id : undefined
-  const models = currentCatalog?.models ?? []
+  const models = currentCatalog?.models ?? EMPTY_MODELS
   const modelId = selection?.key === key ? selection.id : ''
   const selectedModel = models.find((model) => model.id === modelId && model.provider === selection?.provider)
   const modelReady = Boolean(selectedModel)
-  const config = selection?.key === key ? selection.config ?? {} : {}
-  const configErrors = selectedModel ? modelConfigErrors(selectedModel.configSchema, config) : []
+  const config = selection?.key === key ? selection.config ?? EMPTY_MODEL_CONFIG : EMPTY_MODEL_CONFIG
+  const configErrors = useMemo(() => {
+    if (!selectedModel) return EMPTY_CONFIG_ERRORS
+    const errs = modelConfigErrors(selectedModel.configSchema, config)
+    return errs.length ? errs : EMPTY_CONFIG_ERRORS
+  }, [selectedModel, config])
   const preferenceError = selection?.key === key ? selection.preferenceError : undefined
   const operating = useRef(false)
   const mounted = useRef(false)
   const following = useRef(true)
   const panel = useRef<HTMLElement>(null)
-  const composer = useRef<HTMLTextAreaElement>(null)
   const log = useRef<HTMLDivElement>(null)
   const logSize = useRef({ width: 0, height: 0 })
   const lastScrollTop = useRef(0)
   const historyRequest = useRef<string | undefined>(undefined)
   const historyAnchor = useRef<{ key: string; turnId?: string; offset: number; top: number; height: number; count: number } | undefined>(undefined)
-  const attempted = useRef<{ id: string; text: string; draft: string; images: ChatImageAttachment[] } | undefined>(undefined)
+  const attempted = useRef<{ id: string; text: string; draft: string; rawDraft: string; images: ChatImageAttachment[] } | undefined>(undefined)
   const firstMessageSent = useRef(false)
-  const imageInput = useChatImageInput(`${contextId}:${key}`, images, setImages, busy)
-  const notifyDraftChange = useEffectEvent((value: string) => { onDraftChange?.(value) })
-  useEffect(() => { draftSnapshotRef.current = draft; notifyDraftChange(draft) }, [draft])
   useEffect(() => {
     mounted.current = true
     return () => { mounted.current = false }
   }, [])
-  useEffect(() => {
-    if (active && !document.querySelector('dialog[open]')) composer.current?.focus({ preventScroll: true })
-  }, [active, contextId, key])
   useEffect(() => {
     let active = true
     let watchId: string | undefined
@@ -1492,7 +1927,7 @@ export const AgentHostPanel = memo(function AgentHostPanel({ task, workspace, ta
       log.current.scrollTop = log.current.scrollHeight
       lastScrollTop.current = log.current.scrollTop
     }
-  }, [view])
+  }, [view, activeOptimistic])
   useLayoutEffect(() => {
     const anchor = historyAnchor.current
     const element = log.current
@@ -1549,15 +1984,15 @@ export const AgentHostPanel = memo(function AgentHostPanel({ task, workspace, ta
       if (historyRequest.current === watchId) historyRequest.current = undefined
     }
   }
-  function confirm(command: { id: string; text: string; draft: string; images: ChatImageAttachment[] }): void {
+  const confirmSubmission = useCallback((command: { id: string; text: string; draft: string; rawDraft: string; images: ChatImageAttachment[] }): void => {
     if (attempted.current?.id !== command.id) return
     firstMessageSent.current = true
-    setDraft((current) => current.trim() === command.draft ? '' : current)
-    setImages((current) => current.filter((image) => !command.images.some((sent) => sent.id === image.id)))
+    dispatchComposerCommand({ kind: 'confirm-late', trimmedDraft: command.draft, images: command.images })
+    setOptimistic((current) => current?.id === command.id ? undefined : current)
     attempted.current = undefined
     setError(undefined)
-  }
-  const confirmed = useEffectEvent(() => { if (attempted.current) confirm(attempted.current) })
+  }, [dispatchComposerCommand])
+  const confirmed = useEffectEvent(() => { if (attempted.current) confirmSubmission(attempted.current) })
   useEffect(() => {
     const command = attempted.current
     if (command && (
@@ -1567,59 +2002,91 @@ export const AgentHostPanel = memo(function AgentHostPanel({ task, workspace, ta
       || view?.chat?.turns.some((turn) => turn.id === command.id || turn.message._meta?.[SUBMISSION_META_KEY] === command.id)
     )) confirmed()
   }, [view])
+  const activeTurnId = activeTurn?.id
+  const pendingTurnId = view?.pendingTurn?.id
+  const isEmptyChat = !view?.chat?.turns.length && !activeTurn && queuedCount === 0
+  const viewReadOnly = Boolean(view?.readOnly)
+  const viewConnected = view?.state === 'connected'
   const activeProvider = inferAgentHostProvider(sessionId, view?.provider ?? models[0]?.provider)
   const providerName = agentProviderLabel(activeProvider, sessionId)
   const providerIcon = agentProviderIcon(activeProvider, sessionId)
   const shouldQueue = Boolean(activeTurn || queuedCount > 0)
   const queueSupported = view?.queueSupported !== false
-  const canSendImmediate = Boolean(bridge && watchId && modelReady && !configErrors.length && !busy && !pending && !activeTurn && queuedCount === 0 && !view?.readOnly && (view?.canSend || view?.state === 'offline'))
-  const canQueue = Boolean(bridge?.queue && queueSupported && watchId && modelReady && !configErrors.length && !busy && !pending && shouldQueue && !view?.readOnly && view?.state === 'connected' && queuedCount < MAX_QUEUED_CHAT_MESSAGES)
+  const canSendImmediate = Boolean(bridge && watchId && modelReady && !configErrors.length && !busy && !pending && !activeTurn && queuedCount === 0 && !viewReadOnly && (view?.canSend || view?.state === 'offline'))
+  const canQueue = Boolean(bridge?.queue && queueSupported && watchId && modelReady && !configErrors.length && !busy && !pending && shouldQueue && !viewReadOnly && viewConnected && queuedCount < MAX_QUEUED_CHAT_MESSAGES)
   const canSubmit = shouldQueue ? canQueue : canSendImmediate
-  const canRemoveQueued = Boolean(bridge?.removeQueued && queueSupported && watchId && !busy && !pending && !view?.readOnly && view?.state === 'connected')
-  const canSteer = Boolean(bridge?.steer && watchId && activeTurn && !busy && !view?.readOnly && view?.state === 'connected')
-  function chooseModel(id: string, config?: ModelConfig): void {
-    const provider = models[0]?.provider
-    if (!provider) {
+  const canRemoveQueued = Boolean(bridge?.removeQueued && queueSupported && watchId && !busy && !pending && !viewReadOnly && viewConnected)
+  const canSteer = Boolean(bridge?.steer && watchId && activeTurnId && !busy && !viewReadOnly && viewConnected)
+  const firstModelProvider = models[0]?.provider
+  const handleChooseModel = useCallback((id: string, nextConfig?: ModelConfig) => {
+    if (!firstModelProvider) {
       setError('Reload the model catalog before changing the model selection.')
       return
     }
-    const preferenceError = saveModelPreference(clientId, provider, id ? { id, ...(config ? { config } : {}) } : undefined)
-    setSelection({ key, provider, id, config, preferenceError })
-  }
-  async function send(): Promise<void> {
+    const preferenceError = saveModelPreference(clientId, firstModelProvider, id ? { id, ...(nextConfig ? { config: nextConfig } : {}) } : undefined)
+    setSelection({ key, provider: firstModelProvider, id, config: nextConfig, preferenceError })
+  }, [firstModelProvider, clientId, key])
+  const handleSubmitMessage = useCallback((rawDraft: string, trimmedDraft: string, sentImages: ChatImageAttachment[]): boolean => {
     const queueMode = shouldQueue
-    if (!(queueMode ? canQueue : canSendImmediate) || !bridge || operating.current || imageInput.isReading() || !draft.trim() && !images.length) return
+    if (!(queueMode ? canQueue : canSendImmediate) || !bridge || operating.current || (!trimmedDraft && !sentImages.length)) return false
+    const requestViewKey = viewKey
+    const requestTarget = stableTarget
+    const modelSelection = { id: modelId, ...(Object.keys(config).length ? { config } : {}) }
+    const command = { id: crypto.randomUUID(), text: trimmedDraft, draft: trimmedDraft, rawDraft, images: sentImages }
     operating.current = true
     following.current = true
     setUnseenBelow(false)
-    if (log.current) log.current.scrollTop = log.current.scrollHeight
-    setBusy(true)
+    if (log.current) {
+      log.current.scrollTop = log.current.scrollHeight
+      lastScrollTop.current = log.current.scrollTop
+    }
+    setSending(true)
     setError(undefined)
     setRemoveError(undefined)
-    const command = { id: crypto.randomUUID(), text: draft.trim(), draft: draft.trim(), images }
+    setOptimistic({
+      viewKey: requestViewKey,
+      mode: queueMode ? 'queue' : 'send',
+      id: command.id,
+      text: command.text,
+      images: command.images,
+      model: modelSelection,
+    })
     attempted.current = command
-    try {
-      if (!queueMode && prepareFirstMessage && !firstMessageSent.current && !view?.chat?.turns.length && !view?.chat?.activeTurn && !queuedCount) {
-        command.text = await prepareFirstMessage(command.draft)
+    void (async () => {
+      try {
+        if (!queueMode && prepareFirstMessage && !firstMessageSent.current && isEmptyChat) {
+          command.text = await prepareFirstMessage(command.draft)
+          if (!mounted.current) {
+            if (currentViewKeyRef.current === requestViewKey) {
+              dispatchComposerCommand({ kind: 'restore-failed', rawDraft: command.rawDraft, images: command.images })
+            }
+            attempted.current = undefined
+            return
+          }
+        }
+        if (queueMode) {
+          await bridge.queue!(requestTarget, command.id, command.text, command.images.length ? command.images : undefined, modelSelection)
+        } else {
+          await bridge.send(requestTarget, command.id, command.text, command.images.length ? command.images : undefined, modelSelection)
+        }
+        confirmSubmission(command)
+      } catch (failure) {
+        setOptimistic((current) => current?.id === command.id ? undefined : current)
+        if (attempted.current?.id === command.id) {
+          if (currentViewKeyRef.current === requestViewKey) {
+            dispatchComposerCommand({ kind: 'restore-failed', rawDraft: command.rawDraft, images: command.images })
+          }
+          setError(failure instanceof Error ? failure.message : queueMode ? 'Queued message was not confirmed. Inspect the original chat before retrying.' : 'Delivery was not confirmed. Inspect the original before retrying.')
+        }
+      } finally {
+        // Hidden Activities retain state even while their effects are paused.
+        setOptimistic((current) => current?.id === command.id ? undefined : current)
+        operating.current = false
+        setSending(false)
       }
-      if (!mounted.current) return
-      const modelSelection = { id: modelId, ...(Object.keys(config).length ? { config } : {}) }
-      if (queueMode) {
-        await bridge.queue!(target, command.id, command.text, command.images.length ? command.images : undefined, modelSelection)
-      } else {
-        await bridge.send(target, command.id, command.text, command.images.length ? command.images : undefined, modelSelection)
-      }
-      confirm(command)
-    } catch (failure) {
-      if (attempted.current?.id === command.id) {
-        setError(failure instanceof Error ? failure.message : queueMode ? 'Queued message was not confirmed. Inspect the original chat before retrying.' : 'Delivery was not confirmed. Inspect the original before retrying.')
-      }
-    }
-    // Hidden Activities retain state even while their effects are paused.
-    finally { operating.current = false; setBusy(false) }
-  }
-  const viewReadOnly = Boolean(view?.readOnly)
-  const viewConnected = view?.state === 'connected'
+    })()
+    return true
+  }, [shouldQueue, canQueue, canSendImmediate, bridge, viewKey, stableTarget, modelId, config, prepareFirstMessage, isEmptyChat, dispatchComposerCommand, confirmSubmission])
   const hasRemoveQueued = Boolean(bridge?.removeQueued && queueSupported)
   const handleRemoveQueued = useCallback((queuedId: string) => {
     if (!bridge?.removeQueued || !queueSupported || !watchId || viewReadOnly || !viewConnected || operating.current) return
@@ -1647,76 +2114,90 @@ export const AgentHostPanel = memo(function AgentHostPanel({ task, workspace, ta
       })
     })
   }, [bridge, queueSupported, watchId, viewReadOnly, viewConnected, viewKey, stableTarget])
-  async function steerActiveTurn(): Promise<void> {
-    const targetTurnId = activeTurn?.id
-    if (!canSteer || !targetTurnId || !bridge?.steer || operating.current || imageInput.isReading() || !draft.trim() && !images.length) return
+  const handleSteerMessage = useCallback((rawDraft: string, trimmedDraft: string, sentImages: ChatImageAttachment[]): boolean => {
+    if (!canSteer || !activeTurnId || !bridge?.steer || operating.current || (!trimmedDraft && !sentImages.length)) return false
+    const requestViewKey = viewKey
+    const requestTarget = stableTarget
+    const steerId = crypto.randomUUID()
     operating.current = true
     following.current = true
-    setBusy(true)
+    setSending(true)
     setError(undefined)
-    const steerDraft = draft.trim()
-    const steerImages = images
-    try {
-      await bridge.steer(target, crypto.randomUUID(), steerDraft, steerImages.length ? steerImages : undefined, targetTurnId)
-      if (mounted.current) {
-        setDraft((current) => current.trim() === steerDraft ? '' : current)
-        setImages((current) => current.filter((img) => !steerImages.some((sent) => sent.id === img.id)))
+    setOptimistic({
+      viewKey: requestViewKey,
+      mode: 'steer',
+      id: steerId,
+      text: trimmedDraft,
+      images: sentImages,
+    })
+    void (async () => {
+      try {
+        await bridge.steer!(requestTarget, steerId, trimmedDraft, sentImages.length ? sentImages : undefined, activeTurnId)
+      } catch (failure) {
+        if (currentViewKeyRef.current === requestViewKey) {
+          dispatchComposerCommand({ kind: 'restore-failed', rawDraft, images: sentImages })
+        }
+        setError(failure instanceof Error ? failure.message : 'Could not steer the active turn.')
+      } finally {
+        setOptimistic((current) => current?.id === steerId ? undefined : current)
+        operating.current = false
+        setSending(false)
       }
-    } catch (failure) {
-      if (mounted.current) setError(failure instanceof Error ? failure.message : 'Could not steer the active turn.')
-    } finally {
+    })()
+    return true
+  }, [canSteer, activeTurnId, bridge, viewKey, stableTarget, dispatchComposerCommand])
+  const handleCancel = useCallback(() => {
+    if (!bridge || !activeTurnId || viewReadOnly || operating.current) return
+    operating.current = true
+    setControlBusy(true)
+    void bridge.cancel(stableTarget, activeTurnId).catch((failure: unknown) => {
+      setError(failure instanceof Error ? failure.message : 'The original turn could not be cancelled.')
+    }).finally(() => {
       operating.current = false
-      setBusy(false)
-    }
-  }
-  async function cancel(): Promise<void> {
-    if (!bridge || !activeTurn || view?.readOnly || operating.current) return
+      setControlBusy(false)
+    })
+  }, [bridge, activeTurnId, viewReadOnly, stableTarget])
+  const handleUpdateSessionConfig = useCallback((patch: AgentHostSessionConfigPatch) => {
+    if (!bridge?.setSessionConfig || viewReadOnly || !viewConnected || operating.current) return
     operating.current = true
-    setBusy(true)
-    try { await bridge.cancel(target, activeTurn.id) } catch (failure) { setError(failure instanceof Error ? failure.message : 'The original turn could not be cancelled.') }
-    finally { operating.current = false; setBusy(false) }
-  }
-  async function updateSessionConfig(patch: AgentHostSessionConfigPatch): Promise<void> {
-    if (!bridge?.setSessionConfig || view?.readOnly || view?.state !== 'connected' || operating.current) return
-    operating.current = true
-    setBusy(true)
+    setControlBusy(true)
     setError(undefined)
-    try {
-      await bridge.setSessionConfig(target, patch)
-    } catch (failure) {
+    void bridge.setSessionConfig(stableTarget, patch).catch((failure: unknown) => {
       if (mounted.current) {
         setError(failure instanceof Error ? failure.message : 'Session mode or permissions could not be updated.')
       }
-    } finally {
+    }).finally(() => {
       operating.current = false
-      if (mounted.current) setBusy(false)
-    }
-  }
-  async function reviewDelivery(action: 'check' | 'abandon'): Promise<void> {
-    const id = view?.pendingTurn?.id
-    if (!bridge || !id || view?.state !== 'connected' || operating.current
-      || action === 'abandon' && (deliveryReview?.id !== id || deliveryReview.status !== 'not-found' || !deliveryReview.acknowledged)) return
+      setControlBusy(false)
+    })
+  }, [bridge, viewReadOnly, viewConnected, stableTarget])
+  const acknowledgedReview = Boolean(deliveryReview && deliveryReview.id === pendingTurnId && deliveryReview.status === 'not-found' && deliveryReview.acknowledged)
+  const handleReviewDelivery = useCallback((action: 'check' | 'abandon') => {
+    if (!bridge || !pendingTurnId || !viewConnected || operating.current
+      || action === 'abandon' && !acknowledgedReview) return
     operating.current = true
-    setBusy(true)
-    setDeliveryReview({ id, status: action === 'check' ? 'checking' : 'abandoning', acknowledged: action === 'abandon' })
-    try {
-      const result = await bridge.resolveDelivery(target, id, action, action === 'abandon' ? true : undefined)
+    setControlBusy(true)
+    setDeliveryReview({ id: pendingTurnId, status: action === 'check' ? 'checking' : 'abandoning', acknowledged: action === 'abandon' })
+    void bridge.resolveDelivery(stableTarget, pendingTurnId, action, action === 'abandon' ? true : undefined).then((result) => {
       if (!mounted.current) return
-      if (result === 'not-found') setDeliveryReview({ id, status: 'not-found', acknowledged: false })
+      if (result === 'not-found') setDeliveryReview({ id: pendingTurnId, status: 'not-found', acknowledged: false })
       else {
-        if (result === 'abandoned' && attempted.current?.id === id) attempted.current = undefined
+        if (result === 'abandoned' && attempted.current?.id === pendingTurnId) attempted.current = undefined
         setDeliveryReview(undefined)
         setError(undefined)
       }
-    } catch (failure) {
-      if (mounted.current) setDeliveryReview({ id, status: 'failed', acknowledged: false,
+    }).catch((failure: unknown) => {
+      if (mounted.current) setDeliveryReview({ id: pendingTurnId, status: 'failed', acknowledged: false,
         error: failure instanceof Error ? failure.message : 'The delivery check failed. The original attempt remains blocked.' })
-    } finally { operating.current = false; setBusy(false) }
-  }
-  async function reconnect(): Promise<void> {
+    }).finally(() => {
+      operating.current = false
+      setControlBusy(false)
+    })
+  }, [bridge, pendingTurnId, viewConnected, acknowledgedReview, stableTarget])
+  const reconnect = useCallback(async (): Promise<void> => {
     if (operating.current) return
     operating.current = true
-    setBusy(true)
+    setControlBusy(true)
     setError(undefined)
     setRemoveError(undefined)
     try {
@@ -1724,8 +2205,12 @@ export const AgentHostPanel = memo(function AgentHostPanel({ task, workspace, ta
       setRevision((value) => value + 1)
     } catch (failure) {
       setCatalog({ key: catalogKey, models: [], error: failure instanceof Error ? failure.message : 'The original session could not be verified. Reconnect to retry.' })
-    } finally { operating.current = false; setBusy(false) }
-  }
+    } finally { operating.current = false; setControlBusy(false) }
+  }, [beforeReconnect, catalogKey])
+  const handleReconnect = useCallback(() => { void reconnect() }, [reconnect])
+  const handleAcknowledgeDelivery = useCallback((checked: boolean) => {
+    setDeliveryReview((current) => current && current.id === pendingTurnId ? { ...current, acknowledged: checked } : current)
+  }, [pendingTurnId])
   const reconnectFromShortcut = useEffectEvent((event: KeyboardEvent) => {
     if (event.defaultPrevented || event.isComposing || event.repeat
       || event.ctrlKey || event.metaKey || event.altKey || event.shiftKey
@@ -1757,9 +2242,9 @@ export const AgentHostPanel = memo(function AgentHostPanel({ task, workspace, ta
     {onSwapSplit && <IconButton icon="arrow-swap" label="Swap split panes" title="Swap split panes" onClick={() => { setDetailsKey(undefined); onSwapSplit() }} />}
     {onPopOut && <IconButton icon="empty-window" label="Open session in new window" title="Open session in new window (right-click header for Move / Copy)" onClick={() => {
       setDetailsKey(undefined)
-      const snapshot = draft
+      const snapshot = liveDraftRef.current
       void Promise.resolve(onPopOut(snapshot)).then((transferred) => {
-        if (transferred) setDraft((current) => current === snapshot ? '' : current)
+        if (transferred) dispatchComposerCommand({ kind: 'clear-if-matches', snapshot })
       })
     }} />}
     {onDevices && <IconButton icon="remote" label="Manage devices" onClick={() => { setDetailsKey(undefined); onDevices() }} />}
@@ -1774,8 +2259,8 @@ export const AgentHostPanel = memo(function AgentHostPanel({ task, workspace, ta
     onActivatePane?.()
     onHeaderContextMenu(
       { x: event.clientX, y: event.clientY },
-      () => draftSnapshotRef.current,
-      (snapshot) => setDraft((current) => current === snapshot ? '' : current),
+      () => liveDraftRef.current,
+      (snapshot) => dispatchComposerCommand({ kind: 'clear-if-matches', snapshot }),
       onRenameTitle ? () => setEditingTitleKey(key) : undefined,
     )
   } : undefined}>
@@ -1864,6 +2349,7 @@ export const AgentHostPanel = memo(function AgentHostPanel({ task, workspace, ta
       </div>}
       <ChatTranscript
         view={view}
+        optimistic={activeOptimistic}
         providerName={providerName}
         providerIcon={providerIcon}
         currentTarget={stableTarget}
@@ -1891,75 +2377,57 @@ export const AgentHostPanel = memo(function AgentHostPanel({ task, workspace, ta
         }
       }}><Icon name="arrow-down" /><span>New activity below</span></button></div>}
     </div>
-    <form className="composer-area" onSubmit={(event) => { event.preventDefault(); void send() }}>
-      <ChatImageStatus input={imageInput} />
-      {connectionError && <p className="copilot-error vscode-chat-notice" role="alert">{connectionError}</p>}
-      {view?.pendingTurn?.state === 'uncertain' && <div className="vscode-chat-notice" role="group" aria-label="Resolve uncertain delivery">
-        <p role="status">Delivery outcome unknown. The previous message was not replayed. Check the original chat on {machineName} before another send.</p>
-        <button type="button" className="text-button" disabled={busy || view.state !== 'connected'} onClick={() => { void reviewDelivery('check') }}>Check original chat for this turn</button>
-        {view.state !== 'connected' && <p>Reconnect Agent Host before checking delivery.</p>}
-        {deliveryReview?.id === view.pendingTurn.id && deliveryReview.status === 'not-found' && <>
-          <p>This turn is not in the current Host snapshot. It may still arrive later. Only continue after checking the original chat yourself.</p>
-          <label><input type="checkbox" checked={deliveryReview.acknowledged} onChange={(event) => setDeliveryReview((current) => current && current.id === view.pendingTurn?.id ? { ...current, acknowledged: event.target.checked } : current)} /> I checked the original chat and accept the risk of a later duplicate.</label>
-          <button type="button" className="text-button" disabled={busy || !deliveryReview.acknowledged} onClick={() => { void reviewDelivery('abandon') }}>Abandon this attempt and unlock sending</button>
-        </>}
-        {deliveryReview?.id === view.pendingTurn.id && deliveryReview.error && <p className="copilot-error" role="alert">{deliveryReview.error}</p>}
-      </div>}
-      {view?.chat?.draft?.text && <p className="vscode-chat-notice muted">The owner has an unsent draft.</p>}
-      {catalogError && <p className="copilot-error vscode-chat-notice" role="alert">{catalogError}</p>}
-      {onSessions && !view && (error || currentCatalog?.error) && <button type="button" className="text-button" disabled={busy} onClick={onSessions}><Icon name="link" />Review session link</button>}
-      {modelStatus && <p className="message-notice" role="status">{modelStatus}</p>}
-      {preferenceError && <p className="copilot-error message-notice" role="alert">{preferenceError}</p>}
-      {configErrors.map((message) => <p key={message} className="copilot-error message-notice" role="alert">{message}</p>)}
-      <div className="composer">
-        <ChatImages images={images} onRemove={imageInput.remove} disabled={busy} />
-        <textarea ref={composer} id={active ? 'chat-composer' : undefined} aria-label="Message Agent Host" placeholder={shouldQueue && bridge?.queue && queueSupported ? 'Queue message for next turn…' : `Message ${providerName}`} rows={3} maxLength={MAX_CHAT_TEXT_LENGTH} value={draft} onChange={(event) => setDraft(event.target.value)} onPaste={imageInput.paste} onKeyDown={(event) => {
-          if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
-            event.preventDefault()
-            if (activeTurn && !canQueue && canSteer) void steerActiveTurn()
-            else void send()
-          }
-        }} />
-        <div className="composer-toolbar">
-          <div className="ahp-model-controls">
-            <label title={selectedModel?.name ?? 'Your model and options are remembered on this device for this Agent Host provider.'}><Icon name={providerIcon} /><select aria-label="Agent Host model" value={modelId} disabled={busy || pending || view?.readOnly || !models.length} onChange={(event) => chooseModel(event.target.value)}><option value="">{!currentCatalog ? 'Loading models...' : !models.length ? 'Models unavailable' : 'Choose a model'}</option>{modelId && !modelReady && <option value={modelId} disabled>{modelId} (unavailable)</option>}{models.map((model) => <option key={model.id} value={model.id}>{model.name}</option>)}</select></label>
-          </div>
-          {selectedModel && <AgentHostModelOptions key={`${key}:${selectedModel.provider}:${modelId}`} schema={selectedModel.configSchema} config={config} disabled={busy || pending || Boolean(view?.readOnly)} onChange={(config) => chooseModel(modelId, config)} />}
-          {view?.sessionConfig && bridge?.setSessionConfig && (
-            <AgentHostSessionConfigOptions
-              sessionConfig={view.sessionConfig}
-              disabled={busy || Boolean(view.readOnly) || view.state !== 'connected'}
-              onChange={(patch) => { void updateSessionConfig(patch) }}
-            />
-          )}
-          <IconButton icon="refresh" label="Retry loading models" title="Retry loading models (F5)" aria-keyshortcuts="F5" disabled={!bridge || busy || !currentCatalog} onClick={() => { void reconnect() }} />
-          <div className="composer-submit-actions">
-            {activeTurn && canSteer && (draft.trim().length > 0 || images.length > 0) && (
-              <button
-                type="button"
-                className="secondary-button ahp-steer-button"
-                aria-label="Steer active response"
-                title="Inject guidance into the active turn"
-                disabled={busy || imageInput.reading}
-                onClick={() => { void steerActiveTurn() }}
-              >
-                <Icon name="arrow-right" /><span>Steer</span>
-              </button>
-            )}
-            {activeTurn && <IconButton icon="debug-stop" label="Stop Agent Host response" disabled={busy || view?.readOnly || view?.state !== 'connected'} onClick={() => { void cancel() }} />}
-            <button
-              className="send-button"
-              type="submit"
-              data-queued={shouldQueue || undefined}
-              aria-label={shouldQueue ? 'Queue for next turn' : 'Send to Agent Host'}
-              title={shouldQueue ? 'Queue for next turn (Enter)' : 'Send to Agent Host'}
-              disabled={!canSubmit || imageInput.reading || !draft.trim() && !images.length}
-            >
-              <Icon name="arrow-up" />
-            </button>
-          </div>
-        </div>
-      </div>
-    </form>
+    <AgentHostComposer
+      liveDraftRef={liveDraftRef}
+      command={composerCommand}
+      focusScopeKey={`${contextId}:${key}`}
+      modelScopeKey={key}
+      active={active}
+      initialDraft={initialDraft}
+      restoredDraft={restoredDraft}
+      hasBridge={Boolean(bridge)}
+      hasQueueBridge={Boolean(bridge?.queue)}
+      hasSessionConfigBridge={Boolean(bridge?.setSessionConfig)}
+      providerName={providerName}
+      providerIcon={providerIcon}
+      machineName={machineName}
+      hasActiveTurn={Boolean(activeTurn)}
+      shouldQueue={shouldQueue}
+      queueSupported={queueSupported}
+      canSubmit={canSubmit}
+      canQueue={canQueue}
+      canSteer={Boolean(canSteer)}
+      controlBusy={controlBusy}
+      actionBusy={busy}
+      pending={pending}
+      readOnly={viewReadOnly}
+      connected={viewConnected}
+      hasCatalog={Boolean(currentCatalog)}
+      models={models}
+      modelId={modelId}
+      selectedModel={selectedModel}
+      modelReady={modelReady}
+      config={config}
+      configErrors={configErrors}
+      sessionConfig={view?.sessionConfig}
+      connectionError={connectionError}
+      catalogError={catalogError}
+      modelStatus={modelStatus}
+      preferenceError={preferenceError}
+      ownerHasDraft={Boolean(view?.chat?.draft?.text)}
+      showReviewSessionLink={Boolean(onSessions && !view && (error || currentCatalog?.error))}
+      uncertainTurnId={view?.pendingTurn?.state === 'uncertain' ? view.pendingTurn.id : undefined}
+      deliveryReview={deliveryReview}
+      onDraftChange={onDraftChange}
+      onSubmitMessage={handleSubmitMessage}
+      onSteerMessage={handleSteerMessage}
+      onCancel={handleCancel}
+      onChooseModel={handleChooseModel}
+      onUpdateSessionConfig={handleUpdateSessionConfig}
+      onReconnect={handleReconnect}
+      onReviewDelivery={handleReviewDelivery}
+      onAcknowledgeDelivery={handleAcknowledgeDelivery}
+      onSessions={onSessions}
+    />
   </aside></ChatLinkActiveContext.Provider></ChatLinkTargetContext.Provider>
 })

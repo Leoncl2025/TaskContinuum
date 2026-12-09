@@ -54,6 +54,18 @@ describe('local last-known session titles', () => {
     expect(writes).toHaveBeenCalledOnce()
     for (let index = 0; index < 20; index++) act(() => hook.result.current.remember([{ ...first, title: 'Renamed chat', updatedAt: '2026-09-24T14:04:00.000Z' }]))
     expect(writes).toHaveBeenCalledOnce()
+
+    // Sub-second streaming ticks with unchanged title do not churn state references
+    const snapshotBeforeStreaming = hook.result.current
+    for (let tick = 1; tick <= 25; tick++) {
+      act(() => hook.result.current.remember([{
+        ...first,
+        title: 'Renamed chat',
+        updatedAt: new Date(Date.parse('2026-09-24T14:04:00.000Z') + tick * 25).toISOString(),
+      }]))
+    }
+    expect(hook.result.current).toBe(snapshotBeforeStreaming)
+    expect(writes).toHaveBeenCalledOnce()
   })
 
   it('bounds persisted metadata and never stores permissions or connection state', () => {
