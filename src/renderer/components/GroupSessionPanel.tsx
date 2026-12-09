@@ -344,7 +344,7 @@ function computeGroupComposerDerived(
   dismissedAt: number | null,
   participants: readonly GroupSessionParticipant[],
 ): GroupComposerDerivedState {
-  const hasText = text.trim().length > 0
+  const hasText = /\S/.test(text)
   const recipients = extractGroupMentions(text, participants, { allowImplicitAll: true })
   const routingKey = `${recipients.explicit ? 1 : 0}:${recipients.mentionedAll ? 1 : 0}:${recipients.handles.join(',')}`
   const detected = detectMentionCompletion(text, caret)
@@ -461,22 +461,13 @@ const GroupSessionComposer = memo(function GroupSessionComposer({
     if (!onDraftChangeRef.current) return
     const state = pendingIdleSyncRef.current
     state.dirty = true
-    if (state.timer !== undefined || state.idle !== undefined) return
-    if (typeof window.requestIdleCallback === 'function') {
-      state.idle = window.requestIdleCallback(() => {
-        state.idle = undefined
-        if (!state.dirty || isComposingRef.current) return
-        state.dirty = false
-        onDraftChangeRef.current?.(draftRef.current)
-      }, { timeout: 180 })
-    } else {
-      state.timer = setTimeout(() => {
-        state.timer = undefined
-        if (!state.dirty || isComposingRef.current) return
-        state.dirty = false
-        onDraftChangeRef.current?.(draftRef.current)
-      }, 120)
-    }
+    if (state.timer !== undefined) clearTimeout(state.timer)
+    state.timer = setTimeout(() => {
+      state.timer = undefined
+      if (!state.dirty || isComposingRef.current) return
+      state.dirty = false
+      onDraftChangeRef.current?.(draftRef.current)
+    }, 300)
   }, [])
 
   const recomputeDerivedIfChanged = useCallback((text: string, caret: number, dismissedAt: number | null) => {
@@ -731,6 +722,7 @@ const GroupSessionComposer = memo(function GroupSessionComposer({
           rows={3}
           maxLength={GROUP_SESSION_LIMITS.maxInputMessageLength}
           defaultValue={initialText}
+          spellCheck={false}
           disabled={participants.length === 0}
           onPaste={imageInput.paste}
           onCompositionStart={() => { isComposingRef.current = true }}

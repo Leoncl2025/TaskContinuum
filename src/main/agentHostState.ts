@@ -33,6 +33,7 @@ export class AgentHostChatState {
   get lastSequence(): number { return this.sequence }
   get stateIdentity(): object | undefined { return this.state }
   get turnsRevision(): string | undefined { return this.state ? `${this.instanceId}:${this.turnsRev}` : undefined }
+  peek(): Readonly<ChatState> | undefined { return this.state }
   get value(): ChatState | undefined { return this.state ? structuredClone(this.state) : undefined }
   valueSince(knownTurnsRevision?: string): AgentHostChatView | undefined {
     if (!this.state) return undefined

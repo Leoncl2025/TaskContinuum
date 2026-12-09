@@ -470,6 +470,10 @@ export class AgentHostConnection {
     return true
   }
 
+  peekChat(): Readonly<ChatState> | undefined {
+    return this.chat.peek()
+  }
+
   get view(): AgentHostView {
     return this.buildView()
   }

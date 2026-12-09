@@ -536,8 +536,15 @@ export class WorkspaceSyncService {
   }
 
   async activeStatus(root: string): Promise<WorkspaceGitSyncStatus> {
-    await this.openSafely(root)
-    const runtime = await this.ensure(root, false)
+    const canonical = await canonicalPolicyRoot(root).catch(() => undefined)
+    if (canonical) {
+      const existing = this.runtimes.get(canonical)
+      if (existing && existing.enrollment.enabled && !existing.closed) {
+        return structuredClone(existing.status)
+      }
+    }
+    await this.openSafely(canonical ?? root)
+    const runtime = await this.ensure(canonical ?? root, false)
     if (!runtime) {
       return { enabled: true, intervalMs: 15000, state: 'idle', pending: 0, provisionalTasks: [], conflicts: [], peers: [], revision: null }
     }
@@ -957,7 +964,14 @@ export class WorkspaceSyncService {
       this.blockedBackends.get(root)?.()
       this.blockedBackends.delete(root)
       runtime.disposeBackend = await registerRepositorySessionLinksBackend(root, {
-        read: () => this.refresh(runtime),
+        read: async () => {
+          if (runtime.refreshWork) return this.refresh(runtime)
+          const lease = await config.acquireAuthorization()
+          if (runtime.snapshot?.revision === lease.snapshot.revision) {
+            return structuredClone(lease.snapshot)
+          }
+          return this.refresh(runtime)
+        },
         readForAuthorization: () => config.readForAuthorization(),
         acquireAuthorization: () => config.acquireAuthorization(),
         writeBinding: async (taskId, target, revision, beforeWrite) => {

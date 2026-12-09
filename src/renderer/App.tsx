@@ -613,6 +613,7 @@ function Workbench({ workspaces, updates, updateSafetyError, repositorySetupOpen
   useEffect(() => {
     const handle = (event: KeyboardEvent) => {
       if (dialog || taskCreationMode || repositorySetupOpen || event.isComposing) return
+      if (chordUntilRef.current <= 0 && !event.ctrlKey && !event.metaKey && !event.altKey && event.key !== 'Escape') return
       if (handleChordFollowup(event)) return
       const key = event.key.toLowerCase()
       if ((event.ctrlKey || event.metaKey) && key === 'k' && !event.shiftKey && !event.altKey) {

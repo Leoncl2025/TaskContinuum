@@ -1587,7 +1587,7 @@ export class GroupSessionService {
     const state = await this.loadState(watcher.canonicalRoot)
     const targetKey = agentHostKey(watcher.target)
     const collabApi = this.deps.collaboration.forWorkspace(watcher.canonicalRoot)
-    const chat = watcher.connection.view.chat
+    const chat = watcher.connection.peekChat ? watcher.connection.peekChat() : watcher.connection.view.chat
 
     const pendingMirrors: {
       groupId: GroupSessionId

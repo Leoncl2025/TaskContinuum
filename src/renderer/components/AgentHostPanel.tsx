@@ -1659,22 +1659,13 @@ const AgentHostComposer = memo(function AgentHostComposer({
     if (!onDraftChangeRef.current) return
     const state = pendingIdleSyncRef.current
     state.dirty = true
-    if (state.timer !== undefined || state.idle !== undefined) return
-    if (typeof window.requestIdleCallback === 'function') {
-      state.idle = window.requestIdleCallback(() => {
-        state.idle = undefined
-        if (!state.dirty || isComposingRef.current) return
-        state.dirty = false
-        onDraftChangeRef.current?.(draftRef.current)
-      }, { timeout: 180 })
-    } else {
-      state.timer = setTimeout(() => {
-        state.timer = undefined
-        if (!state.dirty || isComposingRef.current) return
-        state.dirty = false
-        onDraftChangeRef.current?.(draftRef.current)
-      }, 120)
-    }
+    if (state.timer !== undefined) clearTimeout(state.timer)
+    state.timer = setTimeout(() => {
+      state.timer = undefined
+      if (!state.dirty || isComposingRef.current) return
+      state.dirty = false
+      onDraftChangeRef.current?.(draftRef.current)
+    }, 300)
   }, [])
 
   useLayoutEffect(() => {
@@ -1739,7 +1730,7 @@ const AgentHostComposer = memo(function AgentHostComposer({
   function syncInputValue(next: string, composing: boolean): void {
     draftRef.current = next
     liveDraftRef.current = next
-    const nextHasText = next.trim().length > 0
+    const nextHasText = /\S/.test(next)
     if (nextHasText !== hasTextRef.current) {
       hasTextRef.current = nextHasText
       setHasText(nextHasText)
@@ -1812,6 +1803,7 @@ const AgentHostComposer = memo(function AgentHostComposer({
           rows={3}
           maxLength={MAX_CHAT_TEXT_LENGTH}
           defaultValue={initialText}
+          spellCheck={false}
           onCompositionStart={() => { isComposingRef.current = true }}
           onCompositionEnd={(event) => {
             isComposingRef.current = false

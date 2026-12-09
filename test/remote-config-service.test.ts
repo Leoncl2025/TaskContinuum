@@ -902,3 +902,20 @@ it('scopes nested workspace sync identity, backend paths, and immutable metadata
   expect(await git(a.checkout, 'status', '--porcelain')).toBe('')
   expect(await git(c.checkout, 'status', '--porcelain')).toBe('')
 }, 300000)
+
+it('serves repeated activeStatus and readRepositorySessionLinks polls from memory without spawning git or fsync locks', async () => {
+  const { peers } = await fixture(1)
+  const [a] = peers
+  const first = await a.service.activeStatus(a.folder)
+  expect(first.enabled).toBe(true)
+  await readRepositorySessionLinks(a.folder)
+
+  const started = performance.now()
+  for (let i = 0; i < 20; i += 1) {
+    const status = await a.service.activeStatus(a.folder)
+    const links = await readRepositorySessionLinks(a.folder)
+    expect(status.workspaceId).toBe(first.workspaceId)
+    expect(links.revision).toBe(first.revision)
+  }
+  expect(performance.now() - started).toBeLessThan(200)
+}, 60000)
