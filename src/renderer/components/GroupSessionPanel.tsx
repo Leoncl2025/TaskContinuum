@@ -371,6 +371,7 @@ interface GroupSessionComposerProps {
   readonly onDraftChange?: (draft: string) => void
   readonly onSelectLinkedSession?: (taskId: string, binding: SessionBinding) => void
   readonly onSubmit: (rawDraft: string, trimmedDraft: string, images: ChatImageAttachment[]) => boolean
+  readonly onScrollToBottom: () => void
 }
 
 const GroupSessionComposer = memo(function GroupSessionComposer({
@@ -391,6 +392,7 @@ const GroupSessionComposer = memo(function GroupSessionComposer({
   onDraftChange,
   onSelectLinkedSession,
   onSubmit,
+  onScrollToBottom,
 }: GroupSessionComposerProps) {
   const [initialText] = useState(() => restoredDraft?.text ?? initialDraft)
   const draftRef = useRef(initialText)
@@ -614,7 +616,11 @@ const GroupSessionComposer = memo(function GroupSessionComposer({
   function trySubmit(): void {
     const rawDraft = textareaRef.current?.value ?? draftRef.current
     const trimmed = rawDraft.trim()
-    if ((!trimmed && images.length === 0) || sending || imageInput.isReading() || participants.length === 0) return
+    if (!trimmed && images.length === 0) {
+      onScrollToBottom()
+      return
+    }
+    if (sending || imageInput.isReading() || participants.length === 0) return
     const imagesSnapshot = images
     if (!onSubmit(rawDraft, trimmed, imagesSnapshot)) return
     isComposingRef.current = false
@@ -979,7 +985,31 @@ export function GroupSessionPanel({
     return () => observer.disconnect()
   }, [])
 
-  useEffect(() => {
+  const scrollSettleFrameRef = useRef<number | undefined>(undefined)
+  const scrollToBottomAndFollow = useCallback(() => {
+    followingRef.current = true
+    setUnseenBelow(false)
+    const syncBottom = () => {
+      const el = logRef.current
+      if (!el || !followingRef.current) return
+      el.scrollTop = el.scrollHeight
+      lastScrollTopRef.current = el.scrollTop
+    }
+    syncBottom()
+    if (scrollSettleFrameRef.current !== undefined) cancelAnimationFrame(scrollSettleFrameRef.current)
+    scrollSettleFrameRef.current = requestAnimationFrame(() => {
+      syncBottom()
+      scrollSettleFrameRef.current = requestAnimationFrame(() => {
+        scrollSettleFrameRef.current = undefined
+        syncBottom()
+      })
+    })
+  }, [])
+  useEffect(() => () => {
+    if (scrollSettleFrameRef.current !== undefined) cancelAnimationFrame(scrollSettleFrameRef.current)
+  }, [])
+
+  useLayoutEffect(() => {
     const el = logRef.current
     const priorCount = prevMessageCountRef.current
     prevMessageCountRef.current = group.messages.length
@@ -1037,12 +1067,7 @@ export function GroupSessionPanel({
     const requestGroupId = group.id
     setSendError(null)
     setSending(true)
-    followingRef.current = true
-    setUnseenBelow(false)
-    if (logRef.current) {
-      logRef.current.scrollTop = logRef.current.scrollHeight
-      lastScrollTopRef.current = logRef.current.scrollTop
-    }
+    scrollToBottomAndFollow()
     const messageId = crypto.randomUUID()
     void (async () => {
       try {
@@ -1064,7 +1089,7 @@ export function GroupSessionPanel({
       }
     })()
     return true
-  }, [sending, hasParticipants, group.id, onSendMessage, senderDisplayName, dispatchComposerCommand, onDraftChange])
+  }, [sending, hasParticipants, group.id, onSendMessage, senderDisplayName, dispatchComposerCommand, onDraftChange, scrollToBottomAndFollow])
 
   const handleResume = useCallback((request: ResumeGroupDeliveryRequest) => {
     const key = `${request.messageId}:${request.handle}`
@@ -1311,10 +1336,15 @@ export function GroupSessionPanel({
         onScroll={(event) => {
           const element = event.currentTarget
           if (element.clientWidth !== logSizeRef.current.width || element.clientHeight !== logSizeRef.current.height) return
+          const upward = element.scrollTop < lastScrollTopRef.current - 2
           lastScrollTopRef.current = element.scrollTop
           const atBottom = element.scrollHeight - element.scrollTop - element.clientHeight < 60
-          followingRef.current = atBottom
-          if (atBottom) setUnseenBelow(false)
+          if (atBottom) {
+            followingRef.current = true
+            setUnseenBelow(false)
+          } else if (upward) {
+            followingRef.current = false
+          }
         }}
       >
         {group.messages.length === 0 ? (
@@ -1343,14 +1373,7 @@ export function GroupSessionPanel({
             <button
               type="button"
               className="ahp-new-activity-pill"
-              onClick={() => {
-                followingRef.current = true
-                setUnseenBelow(false)
-                if (logRef.current) {
-                  logRef.current.scrollTop = logRef.current.scrollHeight
-                  lastScrollTopRef.current = logRef.current.scrollTop
-                }
-              }}
+              onClick={scrollToBottomAndFollow}
             >
               <Icon name="arrow-down" />
               <span>New activity below</span>
@@ -1377,6 +1400,7 @@ export function GroupSessionPanel({
         onDraftChange={onDraftChange}
         onSelectLinkedSession={onSelectLinkedSession}
         onSubmit={handleSubmitGroupMessage}
+        onScrollToBottom={scrollToBottomAndFollow}
       />
     </aside>
   )

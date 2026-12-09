@@ -1539,6 +1539,7 @@ interface AgentHostComposerProps {
   readonly onDraftChange?: (draft: string) => void
   readonly onSubmitMessage: (rawDraft: string, trimmedDraft: string, images: ChatImageAttachment[]) => boolean
   readonly onSteerMessage: (rawDraft: string, trimmedDraft: string, images: ChatImageAttachment[]) => boolean
+  readonly onScrollToBottom: () => void
   readonly onCancel: () => void
   readonly onChooseModel: (id: string, config?: ModelConfig) => void
   readonly onUpdateSessionConfig: (patch: AgentHostSessionConfigPatch) => void
@@ -1592,6 +1593,7 @@ const AgentHostComposer = memo(function AgentHostComposer({
   onDraftChange,
   onSubmitMessage,
   onSteerMessage,
+  onScrollToBottom,
   onCancel,
   onChooseModel,
   onUpdateSessionConfig,
@@ -1753,7 +1755,11 @@ const AgentHostComposer = memo(function AgentHostComposer({
   function trySubmitSendOrQueue(): void {
     const rawDraft = composerRef.current?.value ?? draftRef.current
     const trimmed = rawDraft.trim()
-    if (!canSubmit || imageInput.isReading() || (!trimmed && !images.length)) return
+    if (!trimmed && !images.length) {
+      onScrollToBottom()
+      return
+    }
+    if (!canSubmit || imageInput.isReading()) return
     const imagesSnapshot = images
     if (!onSubmitMessage(rawDraft, trimmed, imagesSnapshot)) return
     clearInputImmediately()
@@ -1763,7 +1769,11 @@ const AgentHostComposer = memo(function AgentHostComposer({
   function trySubmitSteer(): void {
     const rawDraft = composerRef.current?.value ?? draftRef.current
     const trimmed = rawDraft.trim()
-    if (!canSteer || imageInput.isReading() || (!trimmed && !images.length)) return
+    if (!trimmed && !images.length) {
+      onScrollToBottom()
+      return
+    }
+    if (!canSteer || imageInput.isReading()) return
     const imagesSnapshot = images
     if (!onSteerMessage(rawDraft, trimmed, imagesSnapshot)) return
     clearInputImmediately()
@@ -2050,6 +2060,29 @@ export const AgentHostPanel = memo(function AgentHostPanel({ task, workspace, ta
   const hasRemovingQueued = removingQueued !== EMPTY_REMOVING_QUEUED
   const panelBusy = busy || pending || responding || hasRemovingQueued
   const [unseenBelow, setUnseenBelow] = useState(false)
+  const scrollSettleFrame = useRef<number | undefined>(undefined)
+  const scrollToBottomAndFollow = useCallback(() => {
+    following.current = true
+    setUnseenBelow(false)
+    const syncBottom = () => {
+      const element = log.current
+      if (!element || !following.current) return
+      element.scrollTop = element.scrollHeight
+      lastScrollTop.current = element.scrollTop
+    }
+    syncBottom()
+    if (scrollSettleFrame.current !== undefined) cancelAnimationFrame(scrollSettleFrame.current)
+    scrollSettleFrame.current = requestAnimationFrame(() => {
+      syncBottom()
+      scrollSettleFrame.current = requestAnimationFrame(() => {
+        scrollSettleFrame.current = undefined
+        syncBottom()
+      })
+    })
+  }, [])
+  useEffect(() => () => {
+    if (scrollSettleFrame.current !== undefined) cancelAnimationFrame(scrollSettleFrame.current)
+  }, [])
   const lastTail = useRef<{ watchKey: string; signature: string } | undefined>(undefined)
   const tailSignature = `${watchKey}:${activeTurn?.id ?? view?.chat?.turns.at(-1)?.id ?? ''}:${view?.chat?.steeringMessage?.id ?? ''}:${(view?.chat?.queuedMessages ?? []).map((item) => item.id).join(',')}`
   const notifyBusy = useEffectEvent((value: boolean) => { onBusy?.(value, panelKey) })
@@ -2067,7 +2100,7 @@ export const AgentHostPanel = memo(function AgentHostPanel({ task, workspace, ta
       if (!following.current) setUnseenBelow(true)
     }
   }, [view?.chat, watchKey, tailSignature])
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (following.current && log.current) {
       log.current.scrollTop = log.current.scrollHeight
       lastScrollTop.current = log.current.scrollTop
@@ -2179,12 +2212,7 @@ export const AgentHostPanel = memo(function AgentHostPanel({ task, workspace, ta
     const modelSelection = { id: modelId, ...(Object.keys(config).length ? { config } : {}) }
     const command = { id: crypto.randomUUID(), text: trimmedDraft, draft: trimmedDraft, rawDraft, images: sentImages }
     operating.current = true
-    following.current = true
-    setUnseenBelow(false)
-    if (log.current) {
-      log.current.scrollTop = log.current.scrollHeight
-      lastScrollTop.current = log.current.scrollTop
-    }
+    scrollToBottomAndFollow()
     setSending(true)
     setError(undefined)
     setRemoveError(undefined)
@@ -2231,7 +2259,7 @@ export const AgentHostPanel = memo(function AgentHostPanel({ task, workspace, ta
       }
     })()
     return true
-  }, [shouldQueue, canQueue, canSendImmediate, bridge, viewKey, stableTarget, modelId, config, prepareFirstMessage, isEmptyChat, dispatchComposerCommand, confirmSubmission])
+  }, [shouldQueue, canQueue, canSendImmediate, bridge, viewKey, stableTarget, modelId, config, prepareFirstMessage, isEmptyChat, dispatchComposerCommand, confirmSubmission, scrollToBottomAndFollow])
   const hasRemoveQueued = Boolean(bridge?.removeQueued && queueSupported)
   const handleRemoveQueued = useCallback((queuedId: string) => {
     if (!bridge?.removeQueued || !queueSupported || !watchId || viewReadOnly || !viewConnected || operating.current) return
@@ -2265,7 +2293,7 @@ export const AgentHostPanel = memo(function AgentHostPanel({ task, workspace, ta
     const requestTarget = stableTarget
     const steerId = crypto.randomUUID()
     operating.current = true
-    following.current = true
+    scrollToBottomAndFollow()
     setSending(true)
     setError(undefined)
     setOptimistic({
@@ -2290,7 +2318,7 @@ export const AgentHostPanel = memo(function AgentHostPanel({ task, workspace, ta
       }
     })()
     return true
-  }, [canSteer, activeTurnId, bridge, viewKey, stableTarget, dispatchComposerCommand])
+  }, [canSteer, activeTurnId, bridge, viewKey, stableTarget, dispatchComposerCommand, scrollToBottomAndFollow])
   const handleCancel = useCallback(() => {
     if (!bridge || !activeTurnId || viewReadOnly || operating.current) return
     operating.current = true
@@ -2477,11 +2505,15 @@ export const AgentHostPanel = memo(function AgentHostPanel({ task, workspace, ta
       const element = event.currentTarget
       // Reflow scroll events are not a user leaving the bottom of the chat.
       if (element.clientWidth !== logSize.current.width || element.clientHeight !== logSize.current.height) return
-      const upward = element.scrollTop < lastScrollTop.current
+      const upward = element.scrollTop < lastScrollTop.current - 2
       lastScrollTop.current = element.scrollTop
       const atBottom = element.scrollHeight - element.scrollTop - element.clientHeight < 60
-      following.current = atBottom
-      if (atBottom) setUnseenBelow(false)
+      if (atBottom) {
+        following.current = true
+        setUnseenBelow(false)
+      } else if (upward) {
+        following.current = false
+      }
       if (upward && element.scrollTop < 120) void loadEarlierHistory()
     }}>
       {(view?.history?.hasMore || historyFailure) && <div className="ahp-history-pagination">
@@ -2514,14 +2546,7 @@ export const AgentHostPanel = memo(function AgentHostPanel({ task, workspace, ta
         bridge={bridge}
         watchId={watchId}
       />
-      {unseenBelow && <div className="ahp-new-activity-bar"><button type="button" className="ahp-new-activity-pill" onClick={() => {
-        following.current = true
-        setUnseenBelow(false)
-        if (log.current) {
-          log.current.scrollTop = log.current.scrollHeight
-          lastScrollTop.current = log.current.scrollTop
-        }
-      }}><Icon name="arrow-down" /><span>New activity below</span></button></div>}
+      {unseenBelow && <div className="ahp-new-activity-bar"><button type="button" className="ahp-new-activity-pill" onClick={scrollToBottomAndFollow}><Icon name="arrow-down" /><span>New activity below</span></button></div>}
     </div>
     <AgentHostComposer
       liveDraftRef={liveDraftRef}
@@ -2567,6 +2592,7 @@ export const AgentHostPanel = memo(function AgentHostPanel({ task, workspace, ta
       onDraftChange={onDraftChange}
       onSubmitMessage={handleSubmitMessage}
       onSteerMessage={handleSteerMessage}
+      onScrollToBottom={scrollToBottomAndFollow}
       onCancel={handleCancel}
       onChooseModel={handleChooseModel}
       onUpdateSessionConfig={handleUpdateSessionConfig}

@@ -2327,4 +2327,73 @@ describe('Agent Host chat UI', () => {
 
     imageSpy.mockRestore()
   })
+
+  it('scrolls to the bottom on Enter (both when submitting and when empty) without async scroll-growth races cancelling follow mode', async () => {
+    const setup = fixture()
+    saveModelPreference(setup.target.owner.clientId, 'copilotcli', { id: 'gpt-6' })
+    render(<AgentHostPanel task={demoTasks[1]} target={setup.target} onDetach={vi.fn()} onClose={vi.fn()} />)
+    await screen.findByRole('option', { name: 'GPT-6' })
+
+    const log = screen.getByRole('log') as HTMLDivElement
+    let currentScrollHeight = 2000
+    let currentScrollTop = 1400
+    Object.defineProperty(log, 'clientWidth', { configurable: true, get: () => 600 })
+    Object.defineProperty(log, 'clientHeight', { configurable: true, get: () => 600 })
+    Object.defineProperty(log, 'scrollHeight', { configurable: true, get: () => currentScrollHeight })
+    Object.defineProperty(log, 'scrollTop', {
+      configurable: true,
+      get: () => currentScrollTop,
+      set: (v: number) => { currentScrollTop = Math.min(v, Math.max(0, currentScrollHeight - 600)) },
+    })
+    act(() => { window.dispatchEvent(new Event('resize')) })
+    await act(async () => { await new Promise((r) => requestAnimationFrame(r)) })
+
+    // Simulate user scrolling up in history, then a new turn arrives -> "New activity below" pill appears!
+    currentScrollTop = 200
+    fireEvent.scroll(log)
+    setup.view.chat!.activeTurn = {
+      id: 'active-1',
+      startedAt: '',
+      message: { text: 'Streaming work', origin: { kind: 'user' } },
+      responseParts: [{ kind: 'markdown', id: 'm1', content: 'Thinking...' }],
+      usage: undefined,
+    } as ChatState['activeTurn']
+    act(() => setup.emit())
+    expect(await screen.findByRole('button', { name: 'New activity below' })).toBeInTheDocument()
+
+    const input = screen.getByRole('textbox', { name: 'Message Agent Host' })
+
+    // 1. Pressing Enter in an empty composer jumps to the bottom and clears "New activity below" without sending!
+    fireEvent.keyDown(input, { key: 'Enter' })
+    expect(setup.bridge.send).not.toHaveBeenCalled()
+    expect(currentScrollTop).toBe(1400)
+    expect(screen.queryByRole('button', { name: 'New activity below' })).not.toBeInTheDocument()
+
+    // 2. Scroll up again, type a queued message, press Enter while scrollHeight grows asynchronously before onScroll fires!
+    currentScrollTop = 150
+    fireEvent.scroll(log)
+    setup.view.chat!.activeTurn = {
+      id: 'active-2',
+      startedAt: '',
+      message: { text: 'Second turn', origin: { kind: 'user' } },
+      responseParts: [{ kind: 'markdown', id: 'm2', content: 'More output...' }],
+      usage: undefined,
+    } as ChatState['activeTurn']
+    act(() => setup.emit())
+    expect(await screen.findByRole('button', { name: 'New activity below' })).toBeInTheDocument()
+
+    fireEvent.change(input, { target: { value: '排队下一句' } })
+    fireEvent.keyDown(input, { key: 'Enter' })
+
+    // Simulate content-visibility / optimistic bubble expanding scrollHeight by +350px right as async scroll event fires:
+    currentScrollHeight = 2350
+    fireEvent.scroll(log)
+    await act(async () => {
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))
+    })
+
+    // Follow mode was NOT cancelled by the scrollHeight growth race — it settled all the way to the new bottom!
+    expect(currentScrollTop).toBe(1750)
+    expect(screen.queryByRole('button', { name: 'New activity below' })).not.toBeInTheDocument()
+  })
 })
