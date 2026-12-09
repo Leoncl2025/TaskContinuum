@@ -27,7 +27,7 @@ import type { ModelConfig } from '../../shared/agentHostModelConfig'
 import { sessionTitle } from '../chat/useSessionTitles'
 import type { SessionTitleUpdate } from '../chat/useSessionTitles'
 import { machineDisplayName } from '../../shared/machineAliases'
-import { machineLabel, useMachineAliases } from '../machineAliases'
+import { machineLabel, useLocalMachineDevice, useMachineAliases } from '../machineAliases'
 import { resolveTurnActorName, useUserProfile } from '../userProfile'
 import type { TurnActorMetadata, UserProfileValue } from '../userProfile'
 import { describeMessageOrigin, summarizeCollaborationTool } from '../chat/messageOrigin'
@@ -1044,6 +1044,13 @@ const ChatTurnItem = memo(function ChatTurnItem({
       </header>
       <Responses parts={turn.responseParts} isActiveTurn={isResponding} turnId={turn.id} target={currentTarget} readOnly={readOnly} terminals={terminals} terminalStatus={terminalStatus} owner={owner} bridge={bridge} watchId={watchId} />
       {isResponding && <p className="message-notice" role="status">Responding...</p>}
+      {!isResponding && turn.responseParts.length === 0 && 'state' in turn && (
+        turn.state === 'cancelled'
+          ? <p className="message-notice">Turn cancelled.</p>
+          : turn.state === 'error'
+            ? <p className="message-notice error">Turn ended with an error.</p>
+            : <p className="message-notice">No response returned.</p>
+      )}
     </article>
     {times.assistant && (
       <div className="message-turn-meta message-turn-meta-assistant">
@@ -1181,14 +1188,33 @@ const OptimisticUserTurn = memo(function OptimisticUserTurn({
   model,
   models,
   userProfile,
+  aliases,
+  localDevice,
 }: {
   readonly text: string
   readonly images: ChatImageAttachment[]
   readonly model?: { id: string; config?: ModelConfig }
   readonly models: readonly Awaited<ReturnType<AgentHostBridge['models']>>[number][]
   readonly userProfile: UserProfileValue
+  readonly aliases: Readonly<Record<string, string>>
+  readonly localDevice?: { deviceId: string; machineName: string }
 }) {
-  const resolvedActor = useMemo(() => resolveTurnActorName(undefined, userProfile), [userProfile])
+  const resolvedActor = useMemo(
+    () => resolveTurnActorName(
+      userProfile.effectiveDisplayName || userProfile.loginUsername || userProfile.clientId
+        ? {
+            clientId: userProfile.clientId,
+            username: userProfile.loginUsername,
+            displayName: userProfile.effectiveDisplayName,
+          }
+        : undefined,
+      userProfile,
+    ),
+    [userProfile],
+  )
+  const localMachineDisplay = localDevice?.machineName
+    ? machineDisplayName({ clientId: localDevice.deviceId, machineName: localDevice.machineName }, aliases)
+    : undefined
   const modelSummary = useMemo(() => formatRequestedModelSummary(model, models), [model, models])
   return (
     <div data-optimistic-turn="true">
@@ -1199,6 +1225,9 @@ const OptimisticUserTurn = memo(function OptimisticUserTurn({
               {resolvedActor.initial ?? <Icon name="account" />}
             </span>
             <strong className="turn-actor-name" title={resolvedActor.rawUsername}>{resolvedActor.name}</strong>
+            {localMachineDisplay && (
+              <span className="turn-machine-badge" title={localDevice?.machineName}>{localMachineDisplay}</span>
+            )}
           </div>
           {modelSummary && (
             <span className="turn-model-pill" title={modelSummary.tooltip}>
@@ -1231,6 +1260,7 @@ const ChatTranscript = memo(function ChatTranscript({
   machineName,
   ownerDisplay,
   aliases,
+  localDevice,
   models,
   userProfile,
   linkedSessions,
@@ -1249,6 +1279,7 @@ const ChatTranscript = memo(function ChatTranscript({
   machineName: string
   ownerDisplay: string
   aliases: Readonly<Record<string, string>>
+  localDevice?: { deviceId: string; machineName: string }
   models: readonly Awaited<ReturnType<AgentHostBridge['models']>>[number][]
   userProfile: UserProfileValue
   linkedSessions?: readonly LinkedSessionReference[]
@@ -1331,6 +1362,8 @@ const ChatTranscript = memo(function ChatTranscript({
         model={optimisticSend.model}
         models={models}
         userProfile={userProfile}
+        aliases={aliases}
+        localDevice={localDevice}
       />
     )}
     {hasPendingMessages && <section className="ahp-pending-messages" aria-label="Pending session messages">
@@ -1853,6 +1886,7 @@ export const AgentHostPanel = memo(function AgentHostPanel({ task, workspace, ta
   const { sessionId, chatId } = target
   const { clientId, machineName } = target.owner
   const aliases = useMachineAliases()
+  const localDevice = useLocalMachineDevice()
   const userProfile = useUserProfile()
   const ownerLabel = machineLabel(target.owner, aliases)
   const ownerDisplay = machineDisplayName(target.owner, aliases)
@@ -2475,6 +2509,7 @@ export const AgentHostPanel = memo(function AgentHostPanel({ task, workspace, ta
         machineName={machineName}
         ownerDisplay={ownerDisplay}
         aliases={aliases}
+        localDevice={localDevice}
         models={models}
         userProfile={userProfile}
         linkedSessions={linkedSessions}

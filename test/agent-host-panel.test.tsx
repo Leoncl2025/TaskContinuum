@@ -2197,15 +2197,24 @@ describe('Agent Host chat UI', () => {
 
     render(
       <Profiler id="panel" onRender={() => { commits += 1 }}>
-        <MachineAliasesProvider workspaceId="workspace">
-          <AgentHostPanel
-            task={demoTasks[1]}
-            target={setup.target}
-            onDraftChange={onDraftChange}
-            onDetach={vi.fn()}
-            onClose={vi.fn()}
-          />
-        </MachineAliasesProvider>
+        <UserProfileContext.Provider value={{
+          clientId: git.getStatus().localDevice?.deviceId,
+          loginUsername: 'lianc',
+          displayName: 'Liang Chen',
+          customDisplayName: '',
+          effectiveDisplayName: 'Liang Chen',
+          setCustomDisplayName: vi.fn(),
+        }}>
+          <MachineAliasesProvider workspaceId="workspace">
+            <AgentHostPanel
+              task={demoTasks[1]}
+              target={setup.target}
+              onDraftChange={onDraftChange}
+              onDetach={vi.fn()}
+              onClose={vi.fn()}
+            />
+          </MachineAliasesProvider>
+        </UserProfileContext.Provider>
       </Profiler>,
     )
 
@@ -2298,8 +2307,11 @@ describe('Agent Host chat UI', () => {
     expect(setup.bridge.send).toHaveBeenCalledOnce()
     expect(input).toHaveValue('')
     expect(modelCombo).toBeEnabled()
-    expect(within(log).getByText('安师大测试消息')).toBeInTheDocument()
-    expect(within(log).getByText('Sending…')).toBeInTheDocument()
+    const optimisticTurn = log.querySelector('[data-optimistic-turn="true"]') as HTMLElement
+    expect(optimisticTurn).not.toBeNull()
+    expect(within(optimisticTurn).getByText('Liang Chen')).toBeInTheDocument()
+    expect(within(optimisticTurn).getByText('安师大测试消息')).toBeInTheDocument()
+    expect(within(optimisticTurn).getByText('Sending…')).toBeInTheDocument()
 
     // User immediately types a follow-up draft while previous send is still in flight
     fireEvent.change(input, { target: { value: '下一句补充' } })

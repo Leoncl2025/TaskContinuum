@@ -65,9 +65,20 @@ function stabilizeGitSyncState(previous: GitSyncState, incoming: WorkspaceGitSyn
     : sameAliases(previous.status?.machineAliases, rawAliases)
       ? previous.status!.machineAliases!
       : rawAliases
-  const nextStatus = stableAliases === incoming.machineAliases
+  const prevLocal = previous.status?.localDevice
+  const nextLocal = incoming.localDevice
+  const stableLocalDevice = prevLocal && nextLocal
+    && prevLocal.deviceId === nextLocal.deviceId
+    && prevLocal.machineName === nextLocal.machineName
+    ? prevLocal
+    : nextLocal
+  const nextStatus = stableAliases === incoming.machineAliases && stableLocalDevice === incoming.localDevice
     ? incoming
-    : { ...incoming, machineAliases: stableAliases }
+    : {
+        ...incoming,
+        machineAliases: stableAliases,
+        ...(stableLocalDevice ? { localDevice: stableLocalDevice } : {}),
+      }
   if (previous.error === undefined && previous.status && plainEqual(previous.status, nextStatus)) {
     return previous
   }
@@ -125,6 +136,10 @@ export function useGitSyncStatus(enabled: boolean): GitSyncContext {
 
 export function useMachineAliases(): Readonly<Record<string, string>> {
   return useContext(MachineAliasesContext)?.status?.machineAliases ?? noAliases
+}
+
+export function useLocalMachineDevice(): { deviceId: string; machineName: string } | undefined {
+  return useContext(MachineAliasesContext)?.status?.localDevice
 }
 
 export function useWorkspaceGitSync(): GitSyncContext {
