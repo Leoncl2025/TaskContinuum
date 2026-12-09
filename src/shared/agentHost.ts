@@ -131,6 +131,11 @@ export interface AgentHostSessionConfigPatch {
   autoApprove?: string | boolean
 }
 
+export type AgentHostChatView = ChatState & {
+  turnsRevision?: string
+  turnsOmitted?: boolean
+}
+
 export interface AgentHostView {
   target: AgentHostTarget
   state: 'connecting' | 'connected' | 'offline'
@@ -138,7 +143,7 @@ export interface AgentHostView {
   protocolVersion?: AgentHostProtocolVersion
   sessionTitle?: string
   sessionConfig?: AgentHostSessionConfigView
-  chat?: ChatState
+  chat?: AgentHostChatView
   historyTransfer?: AgentHostHistoryTransfer
   history?: AgentHostHistory
   terminals: Record<string, TerminalState>

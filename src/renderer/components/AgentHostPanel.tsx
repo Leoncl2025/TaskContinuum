@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useEffectEvent, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { memo, startTransition, useCallback, useEffect, useEffectEvent, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { FocusEvent, MutableRefObject, ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import stripAnsi from 'strip-ansi'
@@ -43,6 +43,7 @@ const EMPTY_TERMINAL_STATUS: NonNullable<AgentHostView['terminalStatus']> = Obje
 const EMPTY_MODELS: readonly Awaited<ReturnType<AgentHostBridge['models']>>[number][] = Object.freeze([])
 const EMPTY_MODEL_CONFIG: ModelConfig = Object.freeze({})
 const EMPTY_CONFIG_ERRORS: readonly string[] = Object.freeze([])
+const EMPTY_COMPOSER_COMMANDS: readonly AgentHostComposerCommand[] = Object.freeze([])
 
 function toolResultContentItemEquivalent(left: ToolResultContent, right: ToolResultContent): boolean {
   if (left === right) return true
@@ -201,26 +202,33 @@ function retainChatHistory(previous: AgentHostView | undefined, value: AgentHost
   }
 
   let nextTurns = value.chat.turns
-  let turnsIdentical = nextTurns.length === 0 && previous.chat.turns.length === 0
-  if (nextTurns.length > 0 && previous.chat.turns.length > 0) {
-    const prevById = new Map<string, Turn>()
-    for (const turn of previous.chat.turns) prevById.set(turn.id, turn)
-    let reusedAny = false
-    let allIdentical = nextTurns.length === previous.chat.turns.length
-    const mergedTurns = nextTurns.map((turn, idx) => {
-      const prior = prevById.get(turn.id)
-      if (prior && turnPartsEquivalent(prior, turn)) {
-        reusedAny = true
-        if (previous.chat!.turns[idx] !== prior) allIdentical = false
-        return prior
+  let turnsIdentical = false
+  if (value.chat.turnsOmitted) {
+    nextTurns = previous.chat.turns
+    turnsIdentical = true
+    chatChanged = true
+  } else {
+    turnsIdentical = nextTurns.length === 0 && previous.chat.turns.length === 0
+    if (nextTurns.length > 0 && previous.chat.turns.length > 0) {
+      const prevById = new Map<string, Turn>()
+      for (const turn of previous.chat.turns) prevById.set(turn.id, turn)
+      let reusedAny = false
+      let allIdentical = nextTurns.length === previous.chat.turns.length
+      const mergedTurns = nextTurns.map((turn, idx) => {
+        const prior = prevById.get(turn.id)
+        if (prior && turnPartsEquivalent(prior, turn)) {
+          reusedAny = true
+          if (previous.chat!.turns[idx] !== prior) allIdentical = false
+          return prior
+        }
+        allIdentical = false
+        return turn
+      })
+      turnsIdentical = allIdentical
+      if (reusedAny) {
+        nextTurns = mergedTurns
+        chatChanged = true
       }
-      allIdentical = false
-      return turn
-    })
-    turnsIdentical = allIdentical
-    if (reusedAny) {
-      nextTurns = mergedTurns
-      chatChanged = true
     }
   }
 
@@ -231,6 +239,7 @@ function retainChatHistory(previous: AgentHostView | undefined, value: AgentHost
     && value.chat.title === previous.chat.title
     && value.chat.modifiedAt === previous.chat.modifiedAt
     && value.chat.turnsNextCursor === previous.chat.turnsNextCursor
+    && value.chat.turnsRevision === previous.chat.turnsRevision
     && value.chat.draft?.text === previous.chat.draft?.text) {
     return { ...value, ...sessionConfigPatch, chat: previous.chat }
   }
@@ -241,6 +250,7 @@ function retainChatHistory(previous: AgentHostView | undefined, value: AgentHost
       chat: {
         ...value.chat,
         turns: nextTurns,
+        turnsOmitted: false,
         ...(nextSteering !== undefined ? { steeringMessage: nextSteering } : {}),
         ...(nextQueued !== undefined ? { queuedMessages: nextQueued } : {}),
       },
@@ -1454,7 +1464,7 @@ type AgentHostComposerCommand =
 
 interface AgentHostComposerProps {
   readonly liveDraftRef: MutableRefObject<string>
-  readonly command?: AgentHostComposerCommand
+  readonly commands: readonly AgentHostComposerCommand[]
   readonly focusScopeKey: string
   readonly modelScopeKey: string
   readonly active: boolean
@@ -1507,7 +1517,7 @@ interface AgentHostComposerProps {
 
 const AgentHostComposer = memo(function AgentHostComposer({
   liveDraftRef,
-  command,
+  commands,
   focusScopeKey,
   modelScopeKey,
   active,
@@ -1557,47 +1567,132 @@ const AgentHostComposer = memo(function AgentHostComposer({
   onAcknowledgeDelivery,
   onSessions,
 }: AgentHostComposerProps) {
-  const [draft, setDraft] = useState(() => restoredDraft?.text ?? initialDraft ?? '')
-  const draftRef = useRef(draft)
+  const [initialText] = useState(() => restoredDraft?.text ?? initialDraft ?? '')
+  const [hasText, setHasText] = useState(() => initialText.trim().length > 0)
+  const draftRef = useRef(initialText)
+  const hasTextRef = useRef(initialText.trim().length > 0)
   const isComposingRef = useRef(false)
   const composerRef = useRef<HTMLTextAreaElement>(null)
-  const [seenDraftNonce, setSeenDraftNonce] = useState(restoredDraft?.nonce)
-  if (restoredDraft && restoredDraft.nonce !== seenDraftNonce) {
-    setSeenDraftNonce(restoredDraft.nonce)
-    setDraft(restoredDraft.text)
-  }
+  const seenRestoredNonceRef = useRef(restoredDraft?.nonce)
+  const seenCommandNonceRef = useRef(0)
+  const onDraftChangeRef = useRef(onDraftChange)
+  const pendingIdleSyncRef = useRef<{ timer?: ReturnType<typeof setTimeout>; idle?: number; dirty: boolean }>({ dirty: false })
   const [images, setImages] = useState<ChatImageAttachment[]>([])
-  const [seenCommandNonce, setSeenCommandNonce] = useState<number>()
-  if (command && command.nonce !== seenCommandNonce) {
-    setSeenCommandNonce(command.nonce)
-    if (command.kind === 'clear-if-matches') {
-      if (draft === command.snapshot) setDraft('')
-    } else if (command.kind === 'restore-failed') {
-      setDraft((current) => current ? (command.rawDraft ? `${command.rawDraft}\n${current}` : current) : command.rawDraft)
-      if (command.images.length > 0) {
-        setImages((current) => [
-          ...command.images.filter((sent) => !current.some((existing) => existing.id === sent.id)),
-          ...current,
-        ])
-      }
-    } else if (command.kind === 'confirm-late') {
-      setDraft((current) => current.trim() === command.trimmedDraft ? '' : current)
-      if (command.images.length > 0) {
-        setImages((current) => current.filter((image) => !command.images.some((sent) => sent.id === image.id)))
+  const [seenImageCmdNonce, setSeenImageCmdNonce] = useState(0)
+  const newestImageCmdNonce = commands.at(-1)?.nonce ?? 0
+  if (newestImageCmdNonce > seenImageCmdNonce) {
+    setSeenImageCmdNonce(newestImageCmdNonce)
+    let nextImages = images
+    let imagesMutated = false
+    for (const cmd of commands) {
+      if (cmd.nonce <= seenImageCmdNonce) continue
+      if (cmd.kind === 'restore-failed' && cmd.images.length > 0) {
+        const missing = cmd.images.filter((sent) => !nextImages.some((existing) => existing.id === sent.id))
+        if (missing.length > 0) {
+          nextImages = [...missing, ...nextImages]
+          imagesMutated = true
+        }
+      } else if (cmd.kind === 'confirm-late' && cmd.images.length > 0) {
+        const filtered = nextImages.filter((image) => !cmd.images.some((sent) => sent.id === image.id))
+        if (filtered.length !== nextImages.length) {
+          nextImages = filtered
+          imagesMutated = true
+        }
       }
     }
+    if (imagesMutated) setImages(nextImages)
   }
   const imageInput = useChatImageInput(focusScopeKey, images, setImages, controlBusy)
-  const notifyDraftChange = useEffectEvent((value: string) => { onDraftChange?.(value) })
+
+  const cancelPendingDraftSync = useCallback(() => {
+    const state = pendingIdleSyncRef.current
+    if (state.timer !== undefined) {
+      clearTimeout(state.timer)
+      state.timer = undefined
+    }
+    if (state.idle !== undefined && typeof window.cancelIdleCallback === 'function') {
+      window.cancelIdleCallback(state.idle)
+      state.idle = undefined
+    }
+    state.dirty = false
+  }, [])
+
+  const flushDraftSyncNow = useCallback((value: string) => {
+    cancelPendingDraftSync()
+    onDraftChangeRef.current?.(value)
+  }, [cancelPendingDraftSync])
+
+  const scheduleAsyncDraftSync = useCallback(() => {
+    if (!onDraftChangeRef.current) return
+    const state = pendingIdleSyncRef.current
+    state.dirty = true
+    if (state.timer !== undefined || state.idle !== undefined) return
+    if (typeof window.requestIdleCallback === 'function') {
+      state.idle = window.requestIdleCallback(() => {
+        state.idle = undefined
+        if (!state.dirty || isComposingRef.current) return
+        state.dirty = false
+        onDraftChangeRef.current?.(draftRef.current)
+      }, { timeout: 180 })
+    } else {
+      state.timer = setTimeout(() => {
+        state.timer = undefined
+        if (!state.dirty || isComposingRef.current) return
+        state.dirty = false
+        onDraftChangeRef.current?.(draftRef.current)
+      }, 120)
+    }
+  }, [])
 
   useLayoutEffect(() => {
-    draftRef.current = draft
-    liveDraftRef.current = draft
-  }, [draft, liveDraftRef])
+    onDraftChangeRef.current = onDraftChange
+  }, [onDraftChange])
+
+  useLayoutEffect(() => {
+    const applyExternalText = (next: string) => {
+      draftRef.current = next
+      liveDraftRef.current = next
+      if (composerRef.current && composerRef.current.value !== next) {
+        composerRef.current.value = next
+      }
+      const nextHasText = next.trim().length > 0
+      if (nextHasText !== hasTextRef.current) {
+        hasTextRef.current = nextHasText
+        setHasText(nextHasText)
+      }
+      if (!isComposingRef.current) flushDraftSyncNow(next)
+    }
+
+    liveDraftRef.current = draftRef.current
+    if (restoredDraft && restoredDraft.nonce !== seenRestoredNonceRef.current) {
+      seenRestoredNonceRef.current = restoredDraft.nonce
+      applyExternalText(restoredDraft.text)
+    }
+    for (const cmd of commands) {
+      if (cmd.nonce <= seenCommandNonceRef.current) continue
+      seenCommandNonceRef.current = cmd.nonce
+      if (cmd.kind === 'clear-if-matches') {
+        if (draftRef.current === cmd.snapshot) applyExternalText('')
+      } else if (cmd.kind === 'restore-failed') {
+        const current = draftRef.current
+        const next = current ? (cmd.rawDraft ? `${cmd.rawDraft}\n${current}` : current) : cmd.rawDraft
+        applyExternalText(next)
+      } else if (cmd.kind === 'confirm-late') {
+        if (draftRef.current.trim() === cmd.trimmedDraft) applyExternalText('')
+      }
+    }
+  }, [restoredDraft, commands, liveDraftRef, flushDraftSyncNow])
 
   useEffect(() => {
-    if (!isComposingRef.current) notifyDraftChange(draft)
-  }, [draft])
+    const syncState = pendingIdleSyncRef.current
+    onDraftChangeRef.current?.(draftRef.current)
+    return () => {
+      if (syncState.dirty) {
+        onDraftChangeRef.current?.(draftRef.current)
+      }
+      cancelPendingDraftSync()
+    }
+  }, [cancelPendingDraftSync])
 
   useEffect(() => {
     if (active && !document.querySelector('dialog[open]')) composerRef.current?.focus({ preventScroll: true })
@@ -1608,33 +1703,50 @@ const AgentHostComposer = memo(function AgentHostComposer({
     [onChooseModel, modelId],
   )
 
+  function syncInputValue(next: string, composing: boolean): void {
+    draftRef.current = next
+    liveDraftRef.current = next
+    const nextHasText = next.trim().length > 0
+    if (nextHasText !== hasTextRef.current) {
+      hasTextRef.current = nextHasText
+      setHasText(nextHasText)
+    }
+    if (!composing) scheduleAsyncDraftSync()
+  }
+
+  function clearInputImmediately(): void {
+    isComposingRef.current = false
+    if (composerRef.current) composerRef.current.value = ''
+    draftRef.current = ''
+    liveDraftRef.current = ''
+    if (hasTextRef.current) {
+      hasTextRef.current = false
+      setHasText(false)
+    }
+    flushDraftSyncNow('')
+  }
+
   function trySubmitSendOrQueue(): void {
-    const rawDraft = draftRef.current
+    const rawDraft = composerRef.current?.value ?? draftRef.current
     const trimmed = rawDraft.trim()
     if (!canSubmit || imageInput.isReading() || (!trimmed && !images.length)) return
     const imagesSnapshot = images
     if (!onSubmitMessage(rawDraft, trimmed, imagesSnapshot)) return
-    isComposingRef.current = false
-    draftRef.current = ''
-    liveDraftRef.current = ''
-    setDraft('')
+    clearInputImmediately()
     if (imagesSnapshot.length > 0) setImages([])
   }
 
   function trySubmitSteer(): void {
-    const rawDraft = draftRef.current
+    const rawDraft = composerRef.current?.value ?? draftRef.current
     const trimmed = rawDraft.trim()
     if (!canSteer || imageInput.isReading() || (!trimmed && !images.length)) return
     const imagesSnapshot = images
     if (!onSteerMessage(rawDraft, trimmed, imagesSnapshot)) return
-    isComposingRef.current = false
-    draftRef.current = ''
-    liveDraftRef.current = ''
-    setDraft('')
+    clearInputImmediately()
     if (imagesSnapshot.length > 0) setImages([])
   }
 
-  const hasContent = draft.trim().length > 0 || images.length > 0
+  const hasContent = hasText || images.length > 0
 
   return (
     <form className="composer-area" onSubmit={(event) => { event.preventDefault(); trySubmitSendOrQueue() }}>
@@ -1666,20 +1778,22 @@ const AgentHostComposer = memo(function AgentHostComposer({
           placeholder={shouldQueue && hasQueueBridge && queueSupported ? 'Queue message for next turn…' : `Message ${providerName}`}
           rows={3}
           maxLength={MAX_CHAT_TEXT_LENGTH}
-          value={draft}
+          defaultValue={initialText}
           onCompositionStart={() => { isComposingRef.current = true }}
           onCompositionEnd={(event) => {
             isComposingRef.current = false
             const next = event.currentTarget.value
-            draftRef.current = next
-            liveDraftRef.current = next
-            onDraftChange?.(next)
+            syncInputValue(next, true)
+            flushDraftSyncNow(next)
           }}
           onChange={(event) => {
-            const next = event.target.value
-            draftRef.current = next
-            liveDraftRef.current = next
-            setDraft(next)
+            const composing = isComposingRef.current || Boolean((event.nativeEvent as InputEvent).isComposing)
+            syncInputValue(event.target.value, composing)
+          }}
+          onBlur={() => {
+            if (pendingIdleSyncRef.current.dirty && !isComposingRef.current) {
+              flushDraftSyncNow(draftRef.current)
+            }
           }}
           onPaste={imageInput.paste}
           onKeyDown={(event) => {
@@ -1754,7 +1868,7 @@ export const AgentHostPanel = memo(function AgentHostPanel({ task, workspace, ta
   useLayoutEffect(() => { currentViewKeyRef.current = viewKey }, [viewKey])
   const liveDraftRef = useRef(restoredDraft?.text ?? initialDraft ?? '')
   const composerNonceRef = useRef(0)
-  const [composerCommand, setComposerCommand] = useState<AgentHostComposerCommand>()
+  const [composerCommands, setComposerCommands] = useState<readonly AgentHostComposerCommand[]>(EMPTY_COMPOSER_COMMANDS)
   const dispatchComposerCommand = useCallback((
     payload:
       | { readonly kind: 'clear-if-matches'; readonly snapshot: string }
@@ -1762,7 +1876,7 @@ export const AgentHostPanel = memo(function AgentHostPanel({ task, workspace, ta
       | { readonly kind: 'confirm-late'; readonly trimmedDraft: string; readonly images: readonly ChatImageAttachment[] },
   ) => {
     const nonce = ++composerNonceRef.current
-    setComposerCommand({ ...payload, nonce })
+    setComposerCommands((prior) => [...prior.slice(-7), { ...payload, nonce }])
   }, [])
   const [savedView, setView] = useState<{ key: string; value: AgentHostView }>()
   const view = savedView?.key === viewKey ? savedView.value : undefined
@@ -1854,10 +1968,15 @@ export const AgentHostPanel = memo(function AgentHostPanel({ task, workspace, ta
     const applyView = (value: AgentHostView) => {
       const recovered = value.state === 'connected' && !connected
       connected = value.state === 'connected'
-      setView((previous) => ({
-        key: viewKey,
-        value: retainChatHistory(previous?.key === viewKey ? previous.value : undefined, value),
-      }))
+      const isStreamingDelta = Boolean(value.chat?.turnsOmitted && !recovered && !value.pendingTurn)
+      const commitView = () => {
+        setView((previous) => ({
+          key: viewKey,
+          value: retainChatHistory(previous?.key === viewKey ? previous.value : undefined, value),
+        }))
+      }
+      if (isStreamingDelta) startTransition(commitView)
+      else commitView()
       if (connected && value.chat?.resource === chatId) {
         onTitles?.([{ ...selected, title: hostViewTitle(value) ?? '', ...chatActivityTimestamps(value.chat, value.history?.hasMore) }])
       }
@@ -2379,7 +2498,7 @@ export const AgentHostPanel = memo(function AgentHostPanel({ task, workspace, ta
     </div>
     <AgentHostComposer
       liveDraftRef={liveDraftRef}
-      command={composerCommand}
+      commands={composerCommands}
       focusScopeKey={`${contextId}:${key}`}
       modelScopeKey={key}
       active={active}

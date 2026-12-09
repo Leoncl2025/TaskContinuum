@@ -1,5 +1,5 @@
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
-import { Activity, useState } from 'react'
+import { Activity, Profiler, useState } from 'react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { ChatState, McpAuthRequiredReason, MessageEmbeddedResourceAttachment, MessageResourceAttachment, ResponsePart, ResponsePartKind, ToolCallCancellationReason, ToolCallCompletedState, ToolCallConfirmationReason, ToolCallContributorKind, ToolCallResponsePart, ToolCallStatus, ToolResultContentType, TurnState } from '@microsoft/agent-host-protocol'
@@ -2193,17 +2193,20 @@ describe('Agent Host chat UI', () => {
     const imageSpy = vi.spyOn(messageImages, 'messageImages')
     const onDraftChange = vi.fn()
     const user = userEvent.setup()
+    let commits = 0
 
     render(
-      <MachineAliasesProvider workspaceId="workspace">
-        <AgentHostPanel
-          task={demoTasks[1]}
-          target={setup.target}
-          onDraftChange={onDraftChange}
-          onDetach={vi.fn()}
-          onClose={vi.fn()}
-        />
-      </MachineAliasesProvider>,
+      <Profiler id="panel" onRender={() => { commits += 1 }}>
+        <MachineAliasesProvider workspaceId="workspace">
+          <AgentHostPanel
+            task={demoTasks[1]}
+            target={setup.target}
+            onDraftChange={onDraftChange}
+            onDetach={vi.fn()}
+            onClose={vi.fn()}
+          />
+        </MachineAliasesProvider>
+      </Profiler>,
     )
 
     const log = await screen.findByRole('log')
@@ -2213,21 +2216,69 @@ describe('Agent Host chat UI', () => {
 
     imageSpy.mockClear()
     onDraftChange.mockClear()
+    commits = 0
 
     const input = screen.getByRole<HTMLTextAreaElement>('textbox', { name: 'Message Agent Host' })
 
-    // 1. Simulate Chinese IME composition ("a's'da" -> "安师大"): zero transcript re-renders and zero mid-composition draft syncs
+    // 1. Simulate Chinese IME composition ("a's'da" -> "安师大"):
+    //    First non-empty char flips hasText (1 tiny leaf commit); all subsequent keystrokes trigger ZERO React commits!
     fireEvent.compositionStart(input)
-    for (const partial of ['a', "a's", "a's'da"]) {
+    fireEvent.change(input, { target: { value: 'a' } })
+    expect(commits).toBe(1)
+    commits = 0
+    for (const partial of ["a's", "a's'd", "a's'da", '安师大', '安师大测试']) {
       fireEvent.change(input, { target: { value: partial } })
     }
+    expect(commits).toBe(0)
     expect(onDraftChange).not.toHaveBeenCalled()
     expect(imageSpy).not.toHaveBeenCalled()
 
     fireEvent.change(input, { target: { value: '安师大测试消息' } })
     fireEvent.compositionEnd(input, { currentTarget: { value: '安师大测试消息' } })
+    expect(commits).toBe(0)
     expect(onDraftChange).toHaveBeenCalledExactlyOnceWith('安师大测试消息')
     expect(imageSpy).not.toHaveBeenCalled()
+
+    // 2. Streaming delta view with turnsOmitted=true retains history in O(1) without touching completed turns or input
+    setup.view.chat = { ...setup.view.chat!, turnsRevision: 'rev-1' }
+    act(() => setup.emit())
+    imageSpy.mockClear()
+    setup.view.chat = {
+      ...setup.view.chat!,
+      turns: [],
+      turnsRevision: 'rev-1',
+      turnsOmitted: true,
+      activeTurn: {
+        id: 'turn-streaming-delta',
+        startedAt: '2026-12-09T03:00:00.000Z',
+        message: { text: 'Streaming check', origin: { kind: MessageKind.User } },
+        responseParts: [{ kind: 'markdown' as ResponsePartKind.Markdown, id: 'delta-md', content: 'Live chunk 1' }],
+        usage: undefined,
+      },
+    }
+    act(() => setup.emit())
+    expect(within(log).getByText('Existing conversation turn')).toBeInTheDocument()
+    expect(within(log).getByText('Live chunk 1')).toBeInTheDocument()
+    expect(input).toHaveValue('安师大测试消息')
+
+    // Restore clean idle view for subsequent send assertions
+    setup.view.chat = {
+      ...setup.view.chat!,
+      turns: [{
+        id: 'activity-turn',
+        startedAt: '',
+        state: 'complete' as TurnState.Complete,
+        message: { text: 'Original prompt', origin: { kind: MessageKind.User } },
+        responseParts: [{ kind: 'markdown' as ResponsePartKind.Markdown, id: 'existing-md', content: 'Existing conversation turn' }],
+        usage: undefined,
+      }],
+      turnsRevision: 'rev-2',
+      turnsOmitted: false,
+      activeTurn: undefined,
+    }
+    setup.view.canSend = true
+    act(() => setup.emit())
+    imageSpy.mockClear()
 
     // 2. Fresh IPC status objects with identical machineAliases do not bust ChatTurnItem memo
     git.setStatus({

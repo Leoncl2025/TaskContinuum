@@ -471,7 +471,15 @@ export class AgentHostConnection {
   }
 
   get view(): AgentHostView {
-    const chat = this.chat.value
+    return this.buildView()
+  }
+
+  viewSince(knownTurnsRevision?: string): AgentHostView {
+    return this.buildView(knownTurnsRevision, true)
+  }
+
+  private buildView(knownTurnsRevision?: string, includeRevision = false): AgentHostView {
+    const chat = includeRevision ? this.chat.valueSince(knownTurnsRevision) : this.chat.value
     const sessionState = this.snapshots.get(this.target.sessionId)?.state as SessionState | undefined
     const provider = sessionState?.provider ?? (this.target.sessionId.startsWith('codex:/') ? 'codex' : undefined)
     const pending = this.unresolvedCommand

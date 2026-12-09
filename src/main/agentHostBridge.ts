@@ -185,6 +185,7 @@ export function registerAgentHostBridge(
     let refreshing = false
     let dirty = false
     let urgent = false
+    let sentTurnsRevision: string | undefined
     const leases = new Map<string, Set<string>>()
     const publish = async () => {
       timer = undefined
@@ -194,7 +195,11 @@ export function registerAgentHostBridge(
       urgent = false
       try {
         await current(event, window, root, target)
-        if (!stopped) window.webContents.send('agent-host:view', { id, view: connection.view })
+        if (!stopped) {
+          const view = connection.viewSince ? connection.viewSince(sentTurnsRevision) : connection.view
+          sentTurnsRevision = view.chat?.turnsRevision
+          window.webContents.send('agent-host:view', { id, view })
+        }
       } catch { close() }
       finally { refreshing = false; if (dirty && !stopped) schedule() }
     }

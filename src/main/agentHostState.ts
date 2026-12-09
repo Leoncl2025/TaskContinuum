@@ -1,6 +1,8 @@
+import { randomUUID } from 'node:crypto'
 import { z } from 'zod'
 import { chatReducer } from '@microsoft/agent-host-protocol'
 import type { ActionEnvelope, ChatAction, ChatState, ChatTurnStartedAction, ChatTurnsLoadedAction, Message, ResponsePart, Snapshot } from '@microsoft/agent-host-protocol'
+import type { AgentHostChatView } from '../shared/agentHost'
 import { sanitizeInheritedModelSelection } from '../shared/agentHostModelConfig'
 import { SUBMISSION_ID_META_KEY } from './agentHostDelivery'
 import { agentHostTerminalIdSchema } from './agentHostProtocol'
@@ -15,8 +17,10 @@ function messageSubmissionId(message: Message | undefined): string | undefined {
 }
 
 export class AgentHostChatState {
+  private readonly instanceId = randomUUID()
   private state?: ChatState
   private sequence = -1
+  private turnsRev = 0
   private readonly turnIds = new Set<string>()
   private readonly turnBySubmissionId = new Map<string, string>()
   private readonly livePromotedByQueueId = new Map<string, string>()
@@ -28,7 +32,26 @@ export class AgentHostChatState {
 
   get lastSequence(): number { return this.sequence }
   get stateIdentity(): object | undefined { return this.state }
+  get turnsRevision(): string | undefined { return this.state ? `${this.instanceId}:${this.turnsRev}` : undefined }
   get value(): ChatState | undefined { return this.state ? structuredClone(this.state) : undefined }
+  valueSince(knownTurnsRevision?: string): AgentHostChatView | undefined {
+    if (!this.state) return undefined
+    const currentRevision = `${this.instanceId}:${this.turnsRev}`
+    if (knownTurnsRevision !== undefined && knownTurnsRevision === currentRevision) {
+      const { turns: _omitted, ...rest } = this.state
+      void _omitted
+      return {
+        ...structuredClone(rest),
+        turns: [],
+        turnsRevision: currentRevision,
+        turnsOmitted: true,
+      }
+    }
+    return {
+      ...structuredClone(this.state),
+      turnsRevision: currentRevision,
+    }
+  }
   get title(): string | undefined { return this.state?.title }
   get loaded(): boolean { return this.state !== undefined }
   get completedTurns(): number { return this.state?.turns.length ?? 0 }
@@ -171,6 +194,7 @@ export class AgentHostChatState {
   }
 
   private indexHistory(): void {
+    this.turnsRev += 1
     this.turnIds.clear()
     this.turnBySubmissionId.clear()
     this.historicalTerminals.clear()

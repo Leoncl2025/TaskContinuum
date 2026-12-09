@@ -1,11 +1,13 @@
 import { common, createLowlight } from 'lowlight'
 import powershell from 'highlight.js/lib/languages/powershell'
-import type { Element, Nodes, Root } from 'hast'
+import type { Element, ElementContent, Nodes, Root } from 'hast'
 import type { Plugin } from 'unified'
 import './syntax.css'
 
 const highlighter = createLowlight({ ...common, powershell })
 const maxCodeCharacters = 65_536
+const MAX_HIGHLIGHT_CACHE_ENTRIES = 256
+const highlightCache = new Map<string, ElementContent[]>()
 
 export function markdownCodeText(node: Nodes): string {
   if (node.type === 'text') return node.value
@@ -26,11 +28,26 @@ function highlightCode(node: Element): void {
     node.properties.title = 'Syntax highlighting is disabled above 65,536 characters. All code remains available to read and copy.'
     return
   }
+  const cacheKey = `${language}\0${source}`
+  const cached = highlightCache.get(cacheKey)
+  if (cached) {
+    highlightCache.delete(cacheKey)
+    highlightCache.set(cacheKey, cached)
+    node.children = structuredClone(cached)
+    node.properties.className = [...classes, 'hljs']
+    return
+  }
   try {
-    node.children = highlighter.highlight(language, source).children.map((child) => {
+    const highlighted = highlighter.highlight(language, source).children.map((child) => {
       if (child.type === 'element' || child.type === 'text') return child
       throw new Error('Unsupported syntax highlighting token.')
     })
+    if (highlightCache.size >= MAX_HIGHLIGHT_CACHE_ENTRIES) {
+      const oldest = highlightCache.keys().next().value
+      if (oldest !== undefined) highlightCache.delete(oldest)
+    }
+    highlightCache.set(cacheKey, highlighted)
+    node.children = structuredClone(highlighted)
     node.properties.className = [...classes, 'hljs']
   } catch {
     console.error('Syntax highlighting failed for a code block; the original code remains available.')

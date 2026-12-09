@@ -56,6 +56,30 @@ it('measures a guarded send with at least 3.6 MB of history without changing its
       expect(cloneStatus).not.toHaveBeenCalled()
     } finally { cloneStatus.mockRestore() }
     const view = connection.view
+    const initialWatchView = connection.viewSince(undefined)
+    expect(initialWatchView.chat?.turns).toHaveLength(300)
+    expect(initialWatchView.chat?.turnsOmitted).toBeUndefined()
+    expect(initialWatchView.chat?.turnsRevision).toBeTruthy()
+
+    // Subsequent streaming watch frames omit all 300 completed turns (<4 KB instead of >3.6 MB) and do zero full-history clones
+    let deltaHistoryClones = 0
+    const deltaCloneSpy = vi.spyOn(globalThis, 'structuredClone').mockImplementation((value, options) => {
+      if (value && typeof value === 'object' && 'turns' in value && Array.isArray((value as { turns?: unknown }).turns)) {
+        deltaHistoryClones += 1
+      }
+      return clone(value, options)
+    })
+    try {
+      const deltaView = connection.viewSince(initialWatchView.chat?.turnsRevision)
+      expect(deltaView.chat?.turnsOmitted).toBe(true)
+      expect(deltaView.chat?.turns).toEqual([])
+      expect(deltaView.chat?.turnsRevision).toBe(initialWatchView.chat?.turnsRevision)
+      expect(deltaHistoryClones).toBe(0)
+      expect(Buffer.byteLength(JSON.stringify(deltaView))).toBeLessThan(8_192)
+    } finally {
+      deltaCloneSpy.mockRestore()
+    }
+
     const exported = connection.snapshot(host.chatId)
     const exportedChat = exported.state as NonNullable<typeof view.chat>
     exportedChat.turns[0].responseParts = []

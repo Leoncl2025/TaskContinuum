@@ -328,10 +328,35 @@ type GroupComposerCommand =
   | { readonly nonce: number; readonly kind: 'clear-if-matches'; readonly snapshot: string }
   | { readonly nonce: number; readonly kind: 'restore-failed'; readonly snapshot: string; readonly images: readonly ChatImageAttachment[] }
 
+const EMPTY_GROUP_COMMANDS: readonly GroupComposerCommand[] = Object.freeze([])
+
+interface GroupComposerDerivedState {
+  readonly hasText: boolean
+  readonly routingKey: string
+  readonly completionKey: string
+  readonly completion: ReturnType<typeof detectMentionCompletion>
+  readonly recipients: ReturnType<typeof extractGroupMentions>
+}
+
+function computeGroupComposerDerived(
+  text: string,
+  caret: number,
+  dismissedAt: number | null,
+  participants: readonly GroupSessionParticipant[],
+): GroupComposerDerivedState {
+  const hasText = text.trim().length > 0
+  const recipients = extractGroupMentions(text, participants, { allowImplicitAll: true })
+  const routingKey = `${recipients.explicit ? 1 : 0}:${recipients.mentionedAll ? 1 : 0}:${recipients.handles.join(',')}`
+  const detected = detectMentionCompletion(text, caret)
+  const completion = detected && dismissedAt !== detected.startOffset ? detected : null
+  const completionKey = completion ? `${completion.startOffset}:${completion.endOffset}:${completion.query}` : ''
+  return { hasText, routingKey, completionKey, completion, recipients }
+}
+
 interface GroupSessionComposerProps {
   readonly liveDraftRef: MutableRefObject<string>
   readonly fileInputRef: RefObject<HTMLInputElement | null>
-  readonly command?: GroupComposerCommand
+  readonly commands: readonly GroupComposerCommand[]
   readonly groupId: GroupSessionId
   readonly groupTitle: string
   readonly participants: readonly GroupSessionParticipant[]
@@ -351,7 +376,7 @@ interface GroupSessionComposerProps {
 const GroupSessionComposer = memo(function GroupSessionComposer({
   liveDraftRef,
   fileInputRef,
-  command,
+  commands,
   groupId,
   groupTitle,
   participants,
@@ -367,15 +392,24 @@ const GroupSessionComposer = memo(function GroupSessionComposer({
   onSelectLinkedSession,
   onSubmit,
 }: GroupSessionComposerProps) {
-  const [draft, setDraft] = useState(initialDraft)
-  const draftRef = useRef(draft)
+  const [initialText] = useState(() => restoredDraft?.text ?? initialDraft)
+  const draftRef = useRef(initialText)
   const isComposingRef = useRef(false)
   const caretOffsetRef = useRef(0)
-  const [seenDraftNonce, setSeenDraftNonce] = useState<number | undefined>(restoredDraft?.nonce)
-  if (restoredDraft && restoredDraft.nonce !== seenDraftNonce) {
-    setSeenDraftNonce(restoredDraft.nonce)
-    setDraft(restoredDraft.text)
-  }
+  const dismissedAtRef = useRef<number | null>(null)
+  const seenRestoredNonceRef = useRef<number | undefined>(restoredDraft?.nonce)
+  const seenCommandNonceRef = useRef(0)
+  const onDraftChangeRef = useRef(onDraftChange)
+  const pendingIdleSyncRef = useRef<{ timer?: ReturnType<typeof setTimeout>; idle?: number; dirty: boolean }>({ dirty: false })
+
+  const [derived, setDerived] = useState<GroupComposerDerivedState>(() =>
+    computeGroupComposerDerived(initialText, 0, null, participants),
+  )
+  const derivedKeysRef = useRef({
+    hasText: derived.hasText,
+    routingKey: derived.routingKey,
+    completionKey: derived.completionKey,
+  })
 
   const [images, setImages] = useState<ChatImageAttachment[]>([])
   const [imagesGroupId, setImagesGroupId] = useState(groupId)
@@ -383,63 +417,152 @@ const GroupSessionComposer = memo(function GroupSessionComposer({
     setImagesGroupId(groupId)
     setImages([])
   }
-  const [caretOffset, setCaretOffset] = useState(0)
-  const [seenCommandNonce, setSeenCommandNonce] = useState<number>()
-  if (command && command.nonce !== seenCommandNonce) {
-    setSeenCommandNonce(command.nonce)
-    if (command.kind === 'clear-if-matches') {
-      if (draft === command.snapshot) {
-        setDraft('')
-        setCaretOffset(0)
-      }
-    } else if (command.kind === 'restore-failed') {
-      const next = draft ? (command.snapshot ? `${command.snapshot}\n${draft}` : draft) : command.snapshot
-      setDraft(next)
-      setCaretOffset(next.length)
-      if (command.images.length > 0) {
-        setImages((current) => [
-          ...command.images.filter((sent) => !current.some((existing) => existing.id === sent.id)),
-          ...current,
-        ])
+  const [seenImageCmdNonce, setSeenImageCmdNonce] = useState(0)
+  const newestGroupCmdNonce = commands.at(-1)?.nonce ?? 0
+  if (newestGroupCmdNonce > seenImageCmdNonce) {
+    setSeenImageCmdNonce(newestGroupCmdNonce)
+    let nextImages = images
+    let imagesMutated = false
+    for (const cmd of commands) {
+      if (cmd.nonce <= seenImageCmdNonce) continue
+      if (cmd.kind === 'restore-failed' && cmd.images.length > 0) {
+        const missing = cmd.images.filter((sent) => !nextImages.some((existing) => existing.id === sent.id))
+        if (missing.length > 0) {
+          nextImages = [...missing, ...nextImages]
+          imagesMutated = true
+        }
       }
     }
+    if (imagesMutated) setImages(nextImages)
   }
   const imageInput = useChatImageInput(groupId, images, setImages, participants.length === 0)
-  const [dismissedCompletionAt, setDismissedCompletionAt] = useState<number | null>(null)
   const [completionIndex, setCompletionIndex] = useState(0)
   const textareaRef = useRef<HTMLTextAreaElement>(null)
 
+  const cancelPendingDraftSync = useCallback(() => {
+    const state = pendingIdleSyncRef.current
+    if (state.timer !== undefined) {
+      clearTimeout(state.timer)
+      state.timer = undefined
+    }
+    if (state.idle !== undefined && typeof window.cancelIdleCallback === 'function') {
+      window.cancelIdleCallback(state.idle)
+      state.idle = undefined
+    }
+    state.dirty = false
+  }, [])
+
+  const flushDraftSyncNow = useCallback((value: string) => {
+    cancelPendingDraftSync()
+    onDraftChangeRef.current?.(value)
+  }, [cancelPendingDraftSync])
+
+  const scheduleAsyncDraftSync = useCallback(() => {
+    if (!onDraftChangeRef.current) return
+    const state = pendingIdleSyncRef.current
+    state.dirty = true
+    if (state.timer !== undefined || state.idle !== undefined) return
+    if (typeof window.requestIdleCallback === 'function') {
+      state.idle = window.requestIdleCallback(() => {
+        state.idle = undefined
+        if (!state.dirty || isComposingRef.current) return
+        state.dirty = false
+        onDraftChangeRef.current?.(draftRef.current)
+      }, { timeout: 180 })
+    } else {
+      state.timer = setTimeout(() => {
+        state.timer = undefined
+        if (!state.dirty || isComposingRef.current) return
+        state.dirty = false
+        onDraftChangeRef.current?.(draftRef.current)
+      }, 120)
+    }
+  }, [])
+
+  const recomputeDerivedIfChanged = useCallback((text: string, caret: number, dismissedAt: number | null) => {
+    const next = computeGroupComposerDerived(text, caret, dismissedAt, participants)
+    const prev = derivedKeysRef.current
+    if (
+      prev.hasText !== next.hasText
+      || prev.routingKey !== next.routingKey
+      || prev.completionKey !== next.completionKey
+    ) {
+      derivedKeysRef.current = {
+        hasText: next.hasText,
+        routingKey: next.routingKey,
+        completionKey: next.completionKey,
+      }
+      setDerived(next)
+    }
+  }, [participants])
+
   useLayoutEffect(() => {
-    draftRef.current = draft
-    liveDraftRef.current = draft
-    caretOffsetRef.current = caretOffset
-  }, [draft, caretOffset, liveDraftRef])
+    onDraftChangeRef.current = onDraftChange
+  }, [onDraftChange])
+
+  useLayoutEffect(() => {
+    recomputeDerivedIfChanged(draftRef.current, caretOffsetRef.current, dismissedAtRef.current)
+  }, [participants, recomputeDerivedIfChanged])
+
+  useLayoutEffect(() => {
+    const applyExternalText = (next: string, nextCaret: number) => {
+      draftRef.current = next
+      liveDraftRef.current = next
+      caretOffsetRef.current = nextCaret
+      dismissedAtRef.current = null
+      if (textareaRef.current && textareaRef.current.value !== next) {
+        textareaRef.current.value = next
+      }
+      recomputeDerivedIfChanged(next, nextCaret, null)
+      if (!isComposingRef.current) flushDraftSyncNow(next)
+    }
+
+    liveDraftRef.current = draftRef.current
+    if (restoredDraft && restoredDraft.nonce !== seenRestoredNonceRef.current) {
+      seenRestoredNonceRef.current = restoredDraft.nonce
+      applyExternalText(restoredDraft.text, restoredDraft.text.length)
+    }
+    for (const cmd of commands) {
+      if (cmd.nonce <= seenCommandNonceRef.current) continue
+      seenCommandNonceRef.current = cmd.nonce
+      if (cmd.kind === 'clear-if-matches') {
+        if (draftRef.current === cmd.snapshot) applyExternalText('', 0)
+      } else if (cmd.kind === 'restore-failed') {
+        const cur = draftRef.current
+        const next = cur ? (cmd.snapshot ? `${cmd.snapshot}\n${cur}` : cur) : cmd.snapshot
+        applyExternalText(next, next.length)
+      }
+    }
+  }, [restoredDraft, commands, liveDraftRef, recomputeDerivedIfChanged, flushDraftSyncNow])
+
+  useEffect(() => {
+    const syncState = pendingIdleSyncRef.current
+    return () => {
+      if (syncState.dirty) {
+        onDraftChangeRef.current?.(draftRef.current)
+      }
+      cancelPendingDraftSync()
+    }
+  }, [cancelPendingDraftSync])
 
   const syncCaret = useCallback((nextCaret: number) => {
     if (caretOffsetRef.current === nextCaret) return
     caretOffsetRef.current = nextCaret
-    setCaretOffset(nextCaret)
-  }, [])
+    recomputeDerivedIfChanged(draftRef.current, nextCaret, dismissedAtRef.current)
+  }, [recomputeDerivedIfChanged])
 
-  const updateDraft = useCallback((nextValue: string, nextCaret?: number, composing = false) => {
+  const applyProgrammaticDraft = useCallback((nextValue: string, nextCaret: number) => {
     draftRef.current = nextValue
     liveDraftRef.current = nextValue
-    setDraft(nextValue)
-    setDismissedCompletionAt(null)
-    if (nextCaret !== undefined) syncCaret(nextCaret)
-    if (!composing) onDraftChange?.(nextValue)
-  }, [liveDraftRef, onDraftChange, syncCaret])
+    caretOffsetRef.current = nextCaret
+    dismissedAtRef.current = null
+    if (textareaRef.current) textareaRef.current.value = nextValue
+    recomputeDerivedIfChanged(nextValue, nextCaret, null)
+    flushDraftSyncNow(nextValue)
+  }, [liveDraftRef, recomputeDerivedIfChanged, flushDraftSyncNow])
 
-  const resolvedRecipients = useMemo(
-    () => extractGroupMentions(draft, participants, { allowImplicitAll: true }),
-    [draft, participants],
-  )
-
-  const activeCompletion = useMemo(() => {
-    const detected = detectMentionCompletion(draft, caretOffset)
-    if (!detected || dismissedCompletionAt === detected.startOffset) return null
-    return detected
-  }, [draft, caretOffset, dismissedCompletionAt])
+  const resolvedRecipients = derived.recipients
+  const activeCompletion = derived.completion
 
   const completionCandidates = useMemo(() => {
     if (!activeCompletion) return []
@@ -466,45 +589,45 @@ const GroupSessionComposer = memo(function GroupSessionComposer({
 
   const applyMentionCandidate = useCallback((handle: string) => {
     if (!activeCompletion) return
-    const current = draftRef.current
+    const current = textareaRef.current?.value ?? draftRef.current
     const prefix = current.slice(0, activeCompletion.startOffset)
     const suffix = current.slice(activeCompletion.endOffset)
     const inserted = `@${handle} `
     const nextText = `${prefix}${inserted}${suffix.replace(/^\s/, '')}`
     const nextPos = prefix.length + inserted.length
-    updateDraft(nextText, nextPos)
+    applyProgrammaticDraft(nextText, nextPos)
     requestAnimationFrame(() => {
       const el = textareaRef.current
       if (!el) return
       el.focus()
       el.setSelectionRange(nextPos, nextPos)
     })
-  }, [activeCompletion, updateDraft])
+  }, [activeCompletion, applyProgrammaticDraft])
 
   const insertMentionChip = useCallback((handle: string) => {
     const token = `@${handle}`
-    const current = draftRef.current
+    const current = textareaRef.current?.value ?? draftRef.current
     const el = textareaRef.current
     const next = current.trim().length === 0
       ? `${token} `
       : current.endsWith(' ') || current.endsWith('\n')
         ? `${current}${token} `
         : `${current} ${token} `
-    updateDraft(next, next.length)
+    applyProgrammaticDraft(next, next.length)
     requestAnimationFrame(() => {
       el?.focus()
       el?.setSelectionRange(next.length, next.length)
     })
-  }, [updateDraft])
+  }, [applyProgrammaticDraft])
 
   function trySubmit(): void {
-    const rawDraft = draftRef.current
+    const rawDraft = textareaRef.current?.value ?? draftRef.current
     const trimmed = rawDraft.trim()
     if ((!trimmed && images.length === 0) || sending || imageInput.isReading() || participants.length === 0) return
     const imagesSnapshot = images
     if (!onSubmit(rawDraft, trimmed, imagesSnapshot)) return
     isComposingRef.current = false
-    updateDraft('', 0)
+    applyProgrammaticDraft('', 0)
     if (imagesSnapshot.length > 0) setImages([])
   }
 
@@ -542,7 +665,8 @@ const GroupSessionComposer = memo(function GroupSessionComposer({
       }
       if (event.key === 'Escape') {
         event.preventDefault()
-        setDismissedCompletionAt(activeCompletion.startOffset)
+        dismissedAtRef.current = activeCompletion.startOffset
+        recomputeDerivedIfChanged(draftRef.current, caretOffsetRef.current, activeCompletion.startOffset)
         return
       }
     }
@@ -606,20 +730,36 @@ const GroupSessionComposer = memo(function GroupSessionComposer({
           placeholder={`Message ${groupTitle}… (@handle to address specific sessions)`}
           rows={3}
           maxLength={GROUP_SESSION_LIMITS.maxInputMessageLength}
-          value={draft}
+          defaultValue={initialText}
           disabled={participants.length === 0}
           onPaste={imageInput.paste}
           onCompositionStart={() => { isComposingRef.current = true }}
           onCompositionEnd={(event) => {
             isComposingRef.current = false
             const next = event.currentTarget.value
+            const nextCaret = event.currentTarget.selectionStart ?? next.length
             draftRef.current = next
             liveDraftRef.current = next
-            onDraftChange?.(next)
+            caretOffsetRef.current = nextCaret
+            dismissedAtRef.current = null
+            recomputeDerivedIfChanged(next, nextCaret, null)
+            flushDraftSyncNow(next)
           }}
           onChange={(event) => {
+            const next = event.target.value
+            const nextCaret = event.target.selectionStart ?? next.length
             const composing = isComposingRef.current || Boolean((event.nativeEvent as InputEvent).isComposing)
-            updateDraft(event.target.value, event.target.selectionStart ?? event.target.value.length, composing)
+            draftRef.current = next
+            liveDraftRef.current = next
+            caretOffsetRef.current = nextCaret
+            dismissedAtRef.current = null
+            recomputeDerivedIfChanged(next, nextCaret, null)
+            if (!composing) scheduleAsyncDraftSync()
+          }}
+          onBlur={() => {
+            if (pendingIdleSyncRef.current.dirty && !isComposingRef.current) {
+              flushDraftSyncNow(draftRef.current)
+            }
           }}
           onClick={(event) => syncCaret(event.currentTarget.selectionStart ?? 0)}
           onKeyUp={(event) => {
@@ -683,7 +823,7 @@ const GroupSessionComposer = memo(function GroupSessionComposer({
               className="send-button"
               aria-label={`Send to ${groupTitle}`}
               title={`Send to ${groupTitle} (Enter)`}
-              disabled={sending || imageInput.reading || (!draft.trim() && images.length === 0) || resolvedRecipients.handles.length === 0}
+              disabled={sending || imageInput.reading || (!derived.hasText && images.length === 0) || resolvedRecipients.handles.length === 0}
             >
               <Icon name="arrow-up" />
             </button>
@@ -737,14 +877,14 @@ export function GroupSessionPanel({
   const currentGroupIdRef = useRef(group.id)
   useLayoutEffect(() => { currentGroupIdRef.current = group.id }, [group.id])
   const composerNonceRef = useRef(0)
-  const [composerCommand, setComposerCommand] = useState<GroupComposerCommand>()
+  const [composerCommands, setComposerCommands] = useState<readonly GroupComposerCommand[]>(EMPTY_GROUP_COMMANDS)
   const dispatchComposerCommand = useCallback((
     payload:
       | { readonly kind: 'clear-if-matches'; readonly snapshot: string }
       | { readonly kind: 'restore-failed'; readonly snapshot: string; readonly images: readonly ChatImageAttachment[] },
   ) => {
     const nonce = ++composerNonceRef.current
-    setComposerCommand({ ...payload, nonce })
+    setComposerCommands((prior) => [...prior.slice(-7), { ...payload, nonce }])
   }, [])
 
   const [renaming, setRenaming] = useState(false)
@@ -1230,7 +1370,7 @@ export function GroupSessionPanel({
       <GroupSessionComposer
         liveDraftRef={liveDraftRef}
         fileInputRef={fileInputRef}
-        command={composerCommand}
+        commands={composerCommands}
         groupId={group.id}
         groupTitle={group.title}
         participants={group.participants}
