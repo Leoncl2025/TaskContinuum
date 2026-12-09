@@ -1021,6 +1021,82 @@ export class GitReplica {
     })
   }
 
+  async publishDeletedTasks(taskIds: readonly string[], directories: readonly string[], files: readonly string[]): Promise<void> {
+    if (
+      !taskIds.length
+      || taskIds.some((id) => !/^T-\d{4,}$/.test(id))
+      || !directories.length
+      // eslint-disable-next-line no-control-regex -- Reject control bytes in task directory paths.
+      || directories.some((dir) => dir.includes('\\') || /[\0-\x1f\x7f]/.test(dir) || dir.split('/').some((part) => !part || part === '.' || part === '..' || part.toLowerCase() === '.git'))
+      // eslint-disable-next-line no-control-regex -- Reject control bytes in task file paths.
+      || files.some((file) => !directories.some((dir) => file.startsWith(`${dir}/`)) || file.includes('\\') || /[\0-\x1f\x7f]/.test(file)
+        || file.split('/').some((part) => !part || part === '.' || part === '..' || part.toLowerCase() === '.git'))
+    ) {
+      throw new GitSyncError('integrity', 'Only verified files belonging to the deleted task may be unpublished.')
+    }
+    return this.lock(async () => {
+      await this.selectUpstream()
+      try {
+        const repositoryDirs = directories.map((dir) => this.repositoryPath(dir))
+        const headCommit = await this.ref('HEAD')
+        if (!headCommit) return
+        const trackedRaw = await this.text(this.repositoryRoot, ['ls-tree', '-r', '-z', '--name-only', headCommit, '--', ...repositoryDirs])
+        const trackedFiles = trackedRaw.split('\0').filter(Boolean)
+        if (!trackedFiles.length) return
+
+        const allowedDeleted = new Set(trackedFiles)
+        const before = await this.checkoutSnapshot(undefined, { allowedDeleted, requireCleanWorktree: true })
+        if (!before.head) {
+          throw new GitSyncError('busy', `${before.reason} Task ${taskIds[0]} was deleted locally; commit and push the deletion when your Git worktree is clean.`)
+        }
+        await this.git(this.repositoryRoot, ['fetch', '--quiet', '--no-tags', '--no-recurse-submodules', '--no-auto-maintenance', '--', this.upstream.fetchUrl, this.upstreamRef])
+        if (await this.ref('FETCH_HEAD') !== before.head) {
+          throw new GitSyncError('busy', `The local branch and upstream differ. Task ${taskIds[0]} was deleted locally; pull and push in terminal Git when ready.`)
+        }
+        await this.assertUpstream()
+        const current = await this.checkoutSnapshot(undefined, { allowedDeleted, requireCleanWorktree: true })
+        if (current.head !== before.head || current.mapping !== before.mapping) {
+          throw new GitSyncError('busy', 'The workspace changed before publishing task deletion.')
+        }
+        await this.git(this.repositoryRoot, ['rm', '--quiet', '--ignore-unmatch', '--', ...trackedFiles])
+        await this.assertUpstream()
+        if (await this.ref('HEAD') !== before.head) {
+          throw new GitSyncError('busy', 'HEAD changed before committing task deletion.')
+        }
+        const label = taskIds.length === 1 ? `Delete task ${taskIds[0]}` : `Delete task ${taskIds[0]} (+${taskIds.length - 1} child tasks)`
+        await this.git(this.repositoryRoot, ['commit', '--only', '--no-verify', '-m', label, '--', ...trackedFiles], {
+          env: {
+            GIT_AUTHOR_NAME: 'Task Continuum', GIT_AUTHOR_EMAIL: 'taskcontinuum@localhost',
+            GIT_COMMITTER_NAME: 'Task Continuum', GIT_COMMITTER_EMAIL: 'taskcontinuum@localhost',
+          },
+        })
+        const head = await this.ref('HEAD')
+        if (!head || await this.text(this.repositoryRoot, ['rev-list', '--parents', '-n', '1', head]) !== `${head} ${before.head}`) {
+          throw new GitSyncError('busy', 'The task deletion commit has unexpected ancestry. Nothing was pushed.')
+        }
+        const changes = (await this.text(this.repositoryRoot, ['diff-tree', '--no-commit-id', '--name-status', '-r', '-z', '--no-renames', before.head, head])).split('\0').filter(Boolean)
+        const remaining = new Set(trackedFiles)
+        for (let index = 0; index < changes.length; index += 2) {
+          if (changes[index] !== 'D' || !remaining.delete(changes[index + 1])) {
+            integrity('The task deletion commit contains unexpected changes. Nothing was pushed.')
+          }
+        }
+        await this.assertUpstream()
+        const ready = await this.checkoutSnapshot(undefined, { requireCleanWorktree: true })
+        if (ready.head !== head) {
+          throw new GitSyncError('busy', 'The workspace changed after committing task deletion.')
+        }
+        const pushed = await this.git(this.repositoryRoot, ['push', '--porcelain', '--no-verify', '--no-follow-tags', '--recurse-submodules=no',
+          `--force-with-lease=${this.upstreamRef}:${before.head}`, '--', this.upstream.pushUrl, `${head}:${this.upstreamRef}`], { allowFailure: true })
+        if (pushed.code) {
+          throw new GitSyncError('push-rejected', `Task ${taskIds[0]} deletion was committed locally (${head.slice(0, 8)}), but pushing failed.`)
+        }
+        const tracking = await this.ref(this.upstream.trackingRef)
+        if (tracking === before.head) await this.git(this.repositoryRoot, ['update-ref', this.upstream.trackingRef, head, tracking])
+      } finally { this.cycle = undefined }
+    })
+  }
+
   private async usesCheckoutFilter(signal?: AbortSignal, revision?: string): Promise<boolean> {
     const configured = await this.git(this.repositoryRoot, ['config', '--name-only', '--get-regexp', '^filter\\..*\\.(clean|smudge|process)$'], { signal, allowFailure: true })
     if (configured.code === 1) return false
@@ -1050,7 +1126,7 @@ export class GitReplica {
 
   private async checkoutSnapshot(
     signal?: AbortSignal,
-    options?: { allowedUntracked?: ReadonlySet<string>; requireCleanWorktree?: boolean },
+    options?: { allowedUntracked?: ReadonlySet<string>; allowedDeleted?: ReadonlySet<string>; requireCleanWorktree?: boolean },
   ): Promise<{ head?: string; mapping?: string; trackingRef?: string; reason?: string }> {
     const current = await this.readUpstream(signal)
     if (!this.sameUpstream(current)) throw new GitSyncError('upstream-changed', 'The workspace branch or upstream changed before checkout refresh. Retry synchronization on the current branch.')
@@ -1065,7 +1141,10 @@ export class GitReplica {
       return { reason: 'A user Git operation is in progress.' }
     }
     if (options?.requireCleanWorktree) {
-      if (entries.some(({ xy, paths }) => xy !== '??' || !options.allowedUntracked?.has(paths[0]))) {
+      if (entries.some(({ xy, paths }) =>
+        !(xy === '??' && options.allowedUntracked?.has(paths[0]))
+        && !(xy === ' D' && options.allowedDeleted?.has(paths[0])),
+      )) {
         return { reason: 'The user checkout has staged, unstaged, or untracked work.' }
       }
     } else {

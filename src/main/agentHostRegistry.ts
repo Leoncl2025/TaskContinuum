@@ -960,6 +960,53 @@ export class AgentHostRegistry {
     }
   }
 
+  async disposeSession(rawTarget: AgentHostTarget, signal = AbortSignal.timeout(15_000)): Promise<void> {
+    const target = agentHostTargetSchema.parse(rawTarget)
+    const owner = await this.owner()
+    if (target.owner.clientId !== owner.clientId) {
+      throw new Error('The Agent Host belongs to a different execution device.')
+    }
+    const key = agentHostKey(target)
+    const existing = this.connections.get(key)
+    if (existing) {
+      this.connections.delete(key)
+      const closingOp = existing.close().catch(() => undefined).finally(() => {
+        if (this.closing.get(key) === closingOp) this.closing.delete(key)
+      })
+      this.closing.set(key, closingOp)
+      await closingOp
+    }
+    if (target.sessionId.startsWith('codex:/')) {
+      if (this.codexHost) await this.codexHost.disposeSession(target.sessionId, signal)
+      return
+    }
+    const endpoints = await discoverAgentHosts(this.discovery)
+    const endpoint = await this.resolveEndpoint(target, endpoints, signal)
+    const probe = await this.creationClient(endpoint.instanceId, signal, endpoint)
+    try {
+      const sessionSub = await probe.client.request('subscribe', { channel: target.sessionId })
+      const state = sessionSub.snapshot?.state as SessionState | undefined
+      const visibleChats = Array.isArray(state?.chats)
+        ? state.chats.filter((item) => item.interactivity !== 'hidden')
+        : []
+      if (visibleChats.length > 1) {
+        try {
+          await probe.client.request('disposeChat', { channel: target.chatId })
+        } catch {
+          probe.client.dispatch(target.chatId, { type: 'chat/isArchivedChanged', archived: true } as never)
+        }
+      } else {
+        try {
+          await probe.client.request('disposeSession', { channel: target.sessionId })
+        } catch {
+          probe.client.dispatch(target.sessionId, { type: 'session/isArchivedChanged', archived: true } as never)
+        }
+      }
+    } finally {
+      await probe.close()
+    }
+  }
+
   async close(): Promise<void> {
     this.closed = true
     const active = [...this.connections.values()]

@@ -129,6 +129,7 @@ const agentHost: AgentHostBridge = {
     ? ipcRenderer.invoke('agent-host:fork', target, taskId)
     : ipcRenderer.invoke('agent-host:fork', target, taskId, title),
   promoteChat: (target, taskId) => ipcRenderer.invoke('agent-host:promote-chat', target, taskId),
+  disposeSession: (target) => ipcRenderer.invoke('agent-host:dispose', target),
   onView: (listener) => {
     const receive = (_event: Electron.IpcRendererEvent, value: { id: string; view: AgentHostView }) => listener(value)
     ipcRenderer.on('agent-host:view', receive)
@@ -189,6 +190,7 @@ const workspace: WorkspaceBridge = {
   createRepository: (request) => ipcRenderer.invoke('workspace:create-repository', request),
   getTaskCreationContext: (id) => ipcRenderer.invoke('workspace:task-creation-context', id),
   createTask: (request) => ipcRenderer.invoke('workspace:create-task', request),
+  deleteTask: (request) => ipcRenderer.invoke('workspace:delete-task', request),
   getTaskAgentInstructions: (request) => ipcRenderer.invoke('workspace:task-agent-instructions', request),
   getRepositoryStatus: (id) => ipcRenderer.invoke('workspace:repository-status', id),
   openRepositoryCreation: (id) => ipcRenderer.invoke('workspace:open-repository-creation', id),

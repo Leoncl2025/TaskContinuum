@@ -151,6 +151,9 @@ async function startMockCodexDaemon(socketPath: string) {
             const thread = threads.get(String(params.threadId))
             if (thread) thread.name = String(params.name)
             result = {}
+          } else if (method === 'thread/archive') {
+            threads.delete(String(params.threadId))
+            result = {}
           } else if (method === 'turn/start') {
             const threadId = String(params.threadId)
             const codexTurnId = `turn_${randomUUID()}`
@@ -754,6 +757,12 @@ describe('Path B native Codex app-server harness', () => {
     // 8. Test Rename (`session/titleChanged` -> `thread/name/set`)!
     await remoteConn.rename('Parser Refactor Thread', async () => {})
     await expect.poll(() => daemon.threads.get(createdThreadId)?.name, { timeout: 5_000 }).toBe('Parser Refactor Thread')
+
+    // 9. Test Dispose Session (`disposeSession` -> `thread/archive` + store removal)!
+    await manager.disposeSession(workspace, createdTarget)
+    expect(daemon.threads.has(createdThreadId)).toBe(false)
+    const listedAfterDispose = await registry.list()
+    expect(listedAfterDispose.sessions.map((s) => s.sessionId)).toEqual(['codex:/thr_existing_1'])
   }, 25_000)
 
   it('spawns codex app-server over stdio when no daemon socket is running and recovers cleanly', async () => {

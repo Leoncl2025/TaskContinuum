@@ -819,6 +819,12 @@ export class CodexAhpHost {
           result = null
           break
         }
+        case 'disposeSession': {
+          const channel = typeof params.channel === 'string' ? params.channel : ''
+          await this.disposeSession(channel)
+          result = null
+          break
+        }
         case 'fetchTurns': {
           result = {}
           break
@@ -1131,6 +1137,30 @@ export class CodexAhpHost {
       title: hydrated.chatState.title || forkTitle,
       createdAt: hydrated.createdAt,
       updatedAt: hydrated.chatState.modifiedAt || now,
+    }
+  }
+
+  async disposeSession(sessionId: string, signal?: AbortSignal): Promise<void> {
+    if (this.closed || !sessionId.startsWith('codex:/')) return
+    const effectiveSignal = signal ? AbortSignal.any([this.hostAbort.signal, signal]) : this.hostAbort.signal
+    await this.store.load()
+    const persisted = this.store.getBySessionId(sessionId)
+    const managed = this.sessions.get(sessionId)
+    const rawFromUri = sessionId.slice('codex:/'.length)
+    const threadId = managed?.threadId || persisted?.threadId || (/^tc-/i.test(rawFromUri) ? '' : rawFromUri)
+    if (managed) {
+      await this.cleanupSessionTempAttachments(managed).catch(() => undefined)
+      if (managed.threadId) this.sessionIdByThreadId.delete(managed.threadId)
+      this.sessions.delete(sessionId)
+    }
+    await this.store.remove(sessionId)
+    if (threadId && !effectiveSignal.aborted) {
+      try {
+        const client = await abortable(this.ensureClient(effectiveSignal), effectiveSignal)
+        await abortable(client.request('thread/archive', { threadId }, 10_000), effectiveSignal)
+      } catch {
+        // Best-effort native Codex thread archival; local store removal already completed.
+      }
     }
   }
 

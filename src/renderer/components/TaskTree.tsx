@@ -83,6 +83,7 @@ export function TaskTree({
         if (onTaskContextMenu) {
           event.preventDefault()
           event.stopPropagation()
+          if (selectedId !== node.task.id) onSelect(node.task.id)
           const rect = elements.current.get(node.task.id)?.firstElementChild?.getBoundingClientRect()
           onTaskContextMenu(node.task.id, {
             x: rect ? Math.round(rect.left + Math.min(80, rect.width * 0.4)) : 120,
@@ -112,6 +113,7 @@ export function TaskTree({
             event.preventDefault()
             event.stopPropagation()
             focus(task.id)
+            if (selectedId !== task.id) onSelect(task.id)
             onTaskContextMenu(task.id, { x: event.clientX, y: event.clientY })
           } : undefined}>
           {node.children.length ? <button type="button" className="tree-disclosure" tabIndex={-1}

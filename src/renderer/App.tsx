@@ -193,6 +193,7 @@ function Workbench({ workspaces, updates, updateSafetyError, repositorySetupOpen
   const [activeForks, setActiveForks] = useState<Array<{ id: string; label: string; targetTaskId: string }>>([])
   const [activeTaskCreations, setActiveTaskCreations] = useState<Array<{ id: string; title: string }>>([])
   const [activeSessionCreations, setActiveSessionCreations] = useState<Array<{ operationId: string; taskId: string; workerLabel: string }>>([])
+  const [deleteTaskPrompt, setDeleteTaskPrompt] = useState<{ taskId: string; deleteBoundSessions: boolean } | null>(null)
   const currentWorkspaceIdRef = useRef<string | null>(workspace?.id ?? null)
   useEffect(() => { currentWorkspaceIdRef.current = workspace?.id ?? null }, [workspace?.id])
   const tasksRef = useRef(tasks)
@@ -813,6 +814,108 @@ function Workbench({ workspaces, updates, updateSafetyError, repositorySetupOpen
     selection.clearSession(existing.taskId, groupId, focusedGroup.sessions[existing.taskId] === groupId || existing.taskId === selectedId && groupId === activeKey)
   }
 
+  function collectSubtreeTaskIds(rootTaskId: string): string[] {
+    const queue: string[] = [rootTaskId]
+    const seen = new Set<string>([rootTaskId])
+    while (queue.length > 0) {
+      const cur = queue.shift()!
+      for (const candidate of tasks) {
+        if (candidate.parentId === cur && !seen.has(candidate.id)) {
+          seen.add(candidate.id)
+          queue.push(candidate.id)
+        }
+      }
+    }
+    return [...seen]
+  }
+
+  function openDeleteTaskDialog(targetTaskId: string): void {
+    if (!workspace || !workspaces.available || !window.workspace?.deleteTask) return
+    if (!tasks.some((item) => item.id === targetTaskId)) return
+    setActionError(null)
+    setDeleteTaskPrompt({ taskId: targetTaskId, deleteBoundSessions: true })
+  }
+
+  function executeDeleteTask(rootTaskId: string, shouldDeleteBoundSessions: boolean): void {
+    if (!workspace || !workspaces.available || !window.workspace?.deleteTask) return
+    const wsId = workspace.id
+    const scope = creationLifetime.current
+    const subtreeIds = collectSubtreeTaskIds(rootTaskId)
+    const subtreeSet = new Set(subtreeIds)
+
+    const outsideKeys = new Set<string>()
+    for (const [tid, list] of Object.entries(bindings)) {
+      if (subtreeSet.has(tid)) continue
+      for (const item of list) outsideKeys.add(agentHostKey(item.agentHost))
+    }
+    const uniqueTargets = new Map<string, AgentHostTarget>()
+    for (const tid of subtreeIds) {
+      for (const item of bindings[tid] ?? []) {
+        const key = agentHostKey(item.agentHost)
+        if (!outsideKeys.has(key) && !uniqueTargets.has(key)) {
+          uniqueTargets.set(key, item.agentHost)
+        }
+      }
+    }
+    const groupsToRemove: GroupSessionId[] = []
+    for (const tid of subtreeIds) {
+      for (const grp of groupSessions.groupsByTask[tid] ?? []) {
+        groupsToRemove.push(grp.id)
+      }
+    }
+
+    // 0ms non-blocking UI update: close dialog, close tabs/popouts, forget drafts, and optimistically hide deleted tasks.
+    setDeleteTaskPrompt(null)
+    setActionError(null)
+    for (const tid of subtreeIds) {
+      for (const item of bindings[tid] ?? []) {
+        draftStore.forgetSession(tid, sessionBindingKey(item))
+      }
+      for (const grp of groupSessions.groupsByTask[tid] ?? []) {
+        draftStore.forgetSession(tid, grp.id)
+      }
+      for (const win of popoutWindows) {
+        if (win.taskId === tid) {
+          void window.desktop?.windows?.dock({ taskId: tid, target: win.target }).catch(() => undefined)
+        }
+      }
+    }
+    applyTreeChange((current) => {
+      let next = current
+      for (const grp of listPaneGroups(next.root)) {
+        for (const tid of subtreeIds) {
+          if (grp.openTaskIds.includes(tid)) {
+            next = closeTaskPageInGroup(next, grp.id, tid)
+          }
+        }
+      }
+      return next
+    })
+    const rollbackOptimistic = workspaces.optimisticRemoveTasks(wsId, subtreeSet)
+
+    void (async () => {
+      try {
+        if (shouldDeleteBoundSessions && uniqueTargets.size > 0 && window.agentHost?.disposeSession) {
+          await Promise.allSettled(
+            [...uniqueTargets.values()].map((target) => window.agentHost!.disposeSession!(target)),
+          )
+        }
+        if (groupsToRemove.length > 0 && groupSessions.available) {
+          await Promise.allSettled(groupsToRemove.map((gid) => groupSessions.remove(gid)))
+        }
+        await workspaces.deleteTaskBackground({ workspaceId: wsId, taskId: rootTaskId })
+        if (scope.active && currentWorkspaceIdRef.current === wsId) {
+          await links.reloadBackground().catch(() => undefined)
+        }
+      } catch (failure) {
+        rollbackOptimistic()
+        if (scope.active && currentWorkspaceIdRef.current === wsId) {
+          setActionError(failure instanceof Error ? failure.message : `Failed to delete ${rootTaskId}.`)
+        }
+      }
+    })()
+  }
+
   function selectSession(taskId: string, binding: SessionBinding): void {
     const key = sessionBindingKey(binding)
     if (activePopup && window.desktop?.windows?.navigate) {
@@ -1355,6 +1458,7 @@ function Workbench({ workspaces, updates, updateSafetyError, repositorySetupOpen
                   onManageGroupMembers={groupSessions.available ? openManageGroupDialog : undefined}
                   onRenameGroupSession={groupSessions.available ? groupSessions.rename : undefined}
                   onDeleteGroupSession={groupSessions.available ? deleteGroupSession : undefined}
+                  onDeleteTask={workspace && workspaces.available && window.workspace?.deleteTask ? openDeleteTaskDialog : undefined}
                   onSyncGroupHistory={groupSessions.available ? groupSessions.syncHistory : undefined}
                   onSendGroupMessage={groupSessions.available ? groupSessions.sendMessage : undefined}
                   onResumeGroupDelivery={groupSessions.available ? groupSessions.resumeDelivery : undefined}
@@ -1419,6 +1523,52 @@ function Workbench({ workspaces, updates, updateSafetyError, repositorySetupOpen
       </div>
     )}
 
+    {deleteTaskPrompt && workspace && (() => {
+      const targetTask = tasks.find((item) => item.id === deleteTaskPrompt.taskId)
+      if (!targetTask) return null
+      const subtreeIds = collectSubtreeTaskIds(targetTask.id)
+      const childCount = subtreeIds.length - 1
+      const boundKeys = new Set<string>()
+      for (const tid of subtreeIds) {
+        for (const item of bindings[tid] ?? []) boundKeys.add(agentHostKey(item.agentHost))
+      }
+      const boundCount = boundKeys.size
+      const groupCount = subtreeIds.reduce((sum, tid) => sum + (groupSessions.groupsByTask[tid]?.length ?? 0), 0)
+      return (
+        <Dialog title={`Delete ${targetTask.id}`} onClose={() => setDeleteTaskPrompt(null)}>
+          <p>
+            Delete <strong>{targetTask.id} · {targetTask.title}</strong>
+            {childCount > 0 ? ` and ${childCount} child ${childCount === 1 ? 'task' : 'tasks'}` : ''}?
+          </p>
+          {boundCount > 0 && (
+            <label className="delete-task-sessions-option">
+              <input
+                type="checkbox"
+                checked={deleteTaskPrompt.deleteBoundSessions}
+                onChange={(event) => setDeleteTaskPrompt((current) => current ? { ...current, deleteBoundSessions: event.target.checked } : null)}
+              />
+              <span>Delete {boundCount} bound {boundCount === 1 ? 'session' : 'sessions'} on Agent Host</span>
+            </label>
+          )}
+          {groupCount > 0 && (
+            <p className="muted">
+              {groupCount} group {groupCount === 1 ? 'session' : 'sessions'} on this task will also be deleted.
+            </p>
+          )}
+          <div className="dialog-actions">
+            <button type="button" className="secondary-button" onClick={() => setDeleteTaskPrompt(null)}>Cancel</button>
+            <button
+              type="button"
+              className="danger-button"
+              onClick={() => executeDeleteTask(targetTask.id, deleteTaskPrompt.deleteBoundSessions)}
+            >
+              Delete task
+            </button>
+          </div>
+        </Dialog>
+      )
+    })()}
+
     {sidebarContextMenu && <SessionContextMenu
       target={sidebarContextMenu}
       theme={layout.theme}
@@ -1433,6 +1583,9 @@ function Workbench({ workspaces, updates, updateSafetyError, repositorySetupOpen
       onCreateGroupSession={groupSessions.available ? () => openCreateGroupDialog(sidebarContextMenu.taskId, sidebarContextMenu.binding) : undefined}
       onManageGroupMembers={sidebarContextMenu.manageMembers}
       onDeleteGroupSession={sidebarContextMenu.deleteGroup}
+      onDeleteTask={!sidebarContextMenu.binding && !sidebarContextMenu.groupSession && workspace && workspaces.available && window.workspace?.deleteTask
+        ? () => openDeleteTaskDialog(sidebarContextMenu.taskId)
+        : undefined}
       onRename={sidebarContextMenu.beginRename}
       onResetName={sidebarContextMenu.binding && sessionTitles.customTitles[agentHostKey(sidebarContextMenu.binding.agentHost)]
         ? () => sessionTitles.rename(sidebarContextMenu.binding!.agentHost, null)

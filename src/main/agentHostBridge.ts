@@ -458,6 +458,13 @@ export function registerAgentHostBridge(
     await current(event, window, root)
     return promoted
   })
+  handleDesktopOperation(ipcMain, 'agent-host:dispose', async (event, value: unknown) => {
+    const window = requireWindow(event)
+    const root = await currentRoot()
+    const target = agentHostTargetSchema.parse(value)
+    await current(event, window, root, target)
+    await manager.disposeSession(root, target)
+  })
   return {
     close: () => {
       for (const watch of watches.values()) watch.close()

@@ -279,6 +279,30 @@ export class VSCodeDeviceHost {
     return agentHostSessionSchema.parse(created)
   }
 
+  private async disposeForPair(pair: Pairing, target: AgentHostTarget): Promise<{ ok: true }> {
+    if (!this.agentHosts) throw new DeviceRequestError(404)
+    let authorized = false
+    for (const workspace of pair.workspaces) {
+      if (!workspace.canSend) continue
+      let linked: AgentHostTarget[]
+      try {
+        const lease = await this.agentHosts.access?.(workspace.root)
+        linked = lease ? lease.localTargets : await this.agentHosts.linked(workspace.root)
+      } catch {
+        continue
+      }
+      if (linked.some((item) => agentHostKey(item) === agentHostKey(target))) {
+        authorized = true
+        break
+      }
+    }
+    if (!authorized) {
+      throw new AgentHostCreationRequestError(403, 'The paired workspace does not grant send permission for this session.')
+    }
+    await this.agentHosts.registry.disposeSession(target, AbortSignal.any([this.abort.signal, AbortSignal.timeout(15_000)]))
+    return { ok: true }
+  }
+
   private async load(): Promise<void> {
     this.loading ??= (async () => {
       if (!this.protector.available()) throw new Error('Secure storage is required for device pairing.')
@@ -543,6 +567,11 @@ export class VSCodeDeviceHost {
               taskId: creationTaskIdSchema,
             }).strict().parse(body)
             result = await this.forkOrPromoteForPair(pair, 'promote', parsed.target, parsed.taskId)
+          } else if (request.url === '/device/agent-host/dispose') {
+            const parsed = z.object({
+              target: agentHostTargetSchema,
+            }).strict().parse(body)
+            result = await this.disposeForPair(pair, parsed.target)
           } else if (request.url === '/device/group-sessions/messages') {
             const { groupId, afterMessageId, maxPageBytes } = z.object({
               groupId: groupSessionIdSchema,

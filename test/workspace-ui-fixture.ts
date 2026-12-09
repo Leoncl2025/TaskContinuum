@@ -81,5 +81,21 @@ export function workspaceBridgeFixture(initial: WorkspaceState = { current: null
     }),
     getSessionLinks: vi.fn<WorkspaceBridge['getSessionLinks']>(async () => ({ document: { schemaVersion: '2.1', bindings: {} }, revision: null })),
     updateSessionLink: vi.fn(async () => { throw new Error('Session-link updates are not configured for this fixture.') }),
+    deleteTask: vi.fn<NonNullable<WorkspaceBridge['deleteTask']>>(async ({ workspaceId, taskId }) => {
+      const current = selected(workspaceId)
+      const queue = [taskId]
+      const deleted = new Set<string>([taskId])
+      while (queue.length > 0) {
+        const id = queue.shift()!
+        for (const item of current.tasks) {
+          if (item.parentId === id && !deleted.has(item.id)) {
+            deleted.add(item.id)
+            queue.push(item.id)
+          }
+        }
+      }
+      state = { ...state, current: { ...current, tasks: current.tasks.filter((item) => !deleted.has(item.id)) } }
+      return { state, deletedTaskIds: [...deleted] }
+    }),
   }
 }

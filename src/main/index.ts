@@ -319,6 +319,15 @@ void app.whenReady().then(async () => {
     sessionWindows?.syncWorkspace(root)
   }, requireTrustedWindow, () => {
     sessionWindows?.broadcast('remote-vscode:git-bindings-changed')
+  }, async (root, deletedTaskIds) => {
+    if (remoteVSCode?.groupSessions) {
+      for (const id of deletedTaskIds) {
+        const groups = await remoteVSCode.groupSessions.list(root, id).catch(() => [])
+        for (const group of groups) {
+          await remoteVSCode.groupSessions.delete(root, group.id).catch(() => undefined)
+        }
+      }
+    }
   })
   sessionWindows = new SessionWindowManager({
     devUrl,

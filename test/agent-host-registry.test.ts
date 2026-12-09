@@ -216,4 +216,35 @@ describe('AgentHostRegistry session listing', () => {
     expect(client.request.mock.calls.filter(([method]) => method === 'subscribe')).toEqual([])
     expect(client.unsubscribe).not.toHaveBeenCalled()
   })
+
+  it('disposes a single-chat Copilot session via disposeSession and preserves sibling chats via disposeChat', async () => {
+    const { registry, client, snapshots } = fixture()
+    snapshots.set('copilotcli:/single', snapshot('copilotcli:/single', [chat('only')]))
+    snapshots.set('ahp-chat:/only', { snapshot: { resource: 'ahp-chat:/only', state: {} } })
+    snapshots.set('copilotcli:/multi', snapshot('copilotcli:/multi', [chat('first'), chat('second')]))
+    snapshots.set('ahp-chat:/second', { snapshot: { resource: 'ahp-chat:/second', state: {} } })
+    const disposedSessions: string[] = []
+    const disposedChats: string[] = []
+    client.request.mockImplementation(async (method: string, params: { channel: string }) => {
+      if (method === 'listSessions') return { items: [item('single'), item('multi')] }
+      if (method === 'subscribe' && snapshots.has(params.channel)) return snapshots.get(params.channel)
+      if (method === 'disposeSession') {
+        disposedSessions.push(params.channel)
+        return {}
+      }
+      if (method === 'disposeChat') {
+        disposedChats.push(params.channel)
+        return {}
+      }
+      throw new Error(`Unexpected method ${method}`)
+    })
+
+    await registry.disposeSession({ sessionId: 'copilotcli:/single', chatId: 'ahp-chat:/only', owner })
+    expect(disposedSessions).toEqual(['copilotcli:/single'])
+    expect(disposedChats).toEqual([])
+
+    await registry.disposeSession({ sessionId: 'copilotcli:/multi', chatId: 'ahp-chat:/second', owner })
+    expect(disposedSessions).toEqual(['copilotcli:/single'])
+    expect(disposedChats).toEqual(['ahp-chat:/second'])
+  })
 })

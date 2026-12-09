@@ -612,6 +612,10 @@ a.chat-image-reference { color: var(--link); }
 .session-context-item-label { display: inline-flex; align-items: center; gap: 7px; }
 .session-context-item.is-group-create-action .codicon { color: var(--muted); font-size: 13px; }
 .session-context-item.is-danger:hover { color: var(--error); }
+.delete-task-sessions-option { display: flex; align-items: center; gap: 8px; margin: 12px 0 4px; font-size: 12.5px; cursor: pointer; user-select: none; }
+.delete-task-sessions-option input[type="checkbox"] { margin: 0; }
+.danger-button { background: var(--error); color: #ffffff; border: 1px solid var(--error); border-radius: var(--radius-md); padding: 8px 14px; font-size: 12px; font-weight: 500; }
+.danger-button:hover:not(:disabled) { opacity: 0.9; }
 
 /* Group Chat Panel — Teams-style light agent message cards (group chat only) */
 .group-chat-panel .message.group-message-assistant { display: flex; align-items: flex-start; gap: 10px; padding: 10px 18px; }

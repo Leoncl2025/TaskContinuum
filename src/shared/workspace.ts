@@ -55,6 +55,16 @@ export interface WorkspaceRepositoryStatus {
   credentialHelper: RepositoryCredentialHelper
 }
 
+export interface DeleteWorkspaceTaskRequest {
+  workspaceId: string
+  taskId: string
+}
+
+export interface DeleteWorkspaceTaskResult {
+  state: WorkspaceState
+  deletedTaskIds: string[]
+}
+
 export interface WorkspaceBridge {
   getState(): Promise<WorkspaceState>
   openFolder(): Promise<WorkspaceState | null>
@@ -62,6 +72,7 @@ export interface WorkspaceBridge {
   createRepository(request: CreateWorkspaceRepositoryRequest): Promise<WorkspaceState>
   getTaskCreationContext(workspaceId: string): Promise<WorkspaceTaskCreationContext>
   createTask(request: CreateWorkspaceTaskRequest): Promise<CreateWorkspaceTaskResult>
+  deleteTask?(request: DeleteWorkspaceTaskRequest): Promise<DeleteWorkspaceTaskResult>
   getTaskAgentInstructions(request: TaskAgentInstructionsRequest): Promise<string>
   getRepositoryStatus(workspaceId: string): Promise<WorkspaceRepositoryStatus>
   openRepositoryCreation(workspaceId: string): Promise<void>

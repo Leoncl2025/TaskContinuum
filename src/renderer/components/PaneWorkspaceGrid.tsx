@@ -167,6 +167,7 @@ export interface PaneWorkspaceGridProps {
   readonly onManageGroupMembers?: (group: GroupSessionRecord) => void
   readonly onRenameGroupSession?: (groupId: GroupSessionId, title: string) => Promise<unknown>
   readonly onDeleteGroupSession?: (groupId: GroupSessionId) => Promise<void>
+  readonly onDeleteTask?: (taskId: string) => void
   readonly onSyncGroupHistory?: (groupId: GroupSessionId) => Promise<GroupSessionRecord | null>
   readonly onSendGroupMessage?: (request: SendGroupMessageRequest) => Promise<GroupSessionRecord>
   readonly onResumeGroupDelivery?: (request: ResumeGroupDeliveryRequest) => Promise<GroupSessionRecord>
@@ -221,6 +222,7 @@ export function PaneWorkspaceGrid({
   onManageGroupMembers,
   onRenameGroupSession,
   onDeleteGroupSession,
+  onDeleteTask,
   onSyncGroupHistory,
   onSendGroupMessage,
   onResumeGroupDelivery,
@@ -449,6 +451,7 @@ export function PaneWorkspaceGrid({
       onCreateGroupSession={onCreateGroupSession ? () => onCreateGroupSession(contextMenu.taskId, contextMenu.binding) : undefined}
       onManageGroupMembers={contextMenu.groupSession && onManageGroupMembers ? () => onManageGroupMembers(contextMenu.groupSession!) : undefined}
       onDeleteGroupSession={contextMenu.groupSession && onDeleteGroupSession ? () => { void onDeleteGroupSession(contextMenu.groupSession!.id) } : undefined}
+      onDeleteTask={contextMenu.isTaskTab && onDeleteTask ? () => onDeleteTask(contextMenu.taskId) : undefined}
       onRename={contextMenu.beginRename}
       onResetName={contextMenu.binding && onRenameSession && customTitles?.[agentHostKey(contextMenu.binding.agentHost)]
         ? () => onRenameSession(contextMenu.binding!.agentHost, null)
@@ -769,6 +772,7 @@ function PaneGroupFrame({
       y: event.clientY,
       groupId: group.id,
       taskId,
+      isTaskTab: true,
       binding,
       groupSession,
     })

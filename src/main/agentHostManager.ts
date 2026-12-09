@@ -109,6 +109,16 @@ export class AgentHostManager {
     return this.devices.promoteAgentHostChat(root, target, taskId)
   }
 
+  async disposeSession(root: string, value: AgentHostTarget): Promise<void> {
+    const target = agentHostTargetSchema.parse(value)
+    await this.authorize(root, target)
+    if (target.owner.clientId === (await this.owner()).clientId) {
+      await this.local.disposeSession(target)
+      return
+    }
+    await this.devices.disposeAgentHostSession(root, target)
+  }
+
   async authorize(root: string, value: AgentHostTarget): Promise<void> {
     const target = agentHostTargetSchema.parse(value)
     let lease

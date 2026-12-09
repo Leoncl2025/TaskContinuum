@@ -1719,4 +1719,85 @@ describe('workspace switching in the desktop workbench', () => {
       owner: remoteOwner,
     }))
   })
+
+  it('selects a task on right-click and deletes the task, child tasks, and bound sessions non-blockingly in authorization order', async () => {
+    const { first, repository, bridge, agentHost, target } = creationFixture()
+    const childTarget: AgentHostTarget = {
+      sessionId: 'ahp-session:/child-bound',
+      chatId: 'ahp-chat:/child-bound/main',
+      owner: target.owner,
+    }
+    first.tasks.push(
+      { ...first.tasks[0], id: 'T-0003', title: 'Target parent task', kind: 'epic' },
+      { ...first.tasks[0], id: 'T-0004', title: 'Nested child task', kind: 'task', parentId: 'T-0003' },
+    )
+    repository[first.id] = {
+      document: {
+        schemaVersion: '2.1',
+        bindings: {
+          'T-0003': [{ provider: 'agent-host', ...target }],
+          'T-0004': [{ provider: 'agent-host', ...childTarget }],
+        },
+      },
+      revision: 'a'.repeat(64),
+      localOwner: target.owner,
+    }
+
+    const callOrder: string[] = []
+    let resolveDeleteTask!: () => void
+    agentHost.disposeSession = vi.fn(async (disposedTarget) => {
+      callOrder.push(`dispose:${disposedTarget.sessionId}`)
+    })
+    bridge.deleteTask = vi.fn(async ({ taskId }) => {
+      callOrder.push(`deleteTask:${taskId}`)
+      await new Promise<void>((resolve) => { resolveDeleteTask = resolve })
+      delete repository[first.id].document.bindings['T-0003']
+      delete repository[first.id].document.bindings['T-0004']
+      const nextFirst: WorkspaceSnapshot = {
+        ...first,
+        tasks: first.tasks.filter((item) => item.id !== 'T-0003' && item.id !== 'T-0004'),
+      }
+      return {
+        state: { current: nextFirst, recent: [nextFirst] },
+        deletedTaskIds: ['T-0003', 'T-0004'],
+      }
+    })
+
+    const user = userEvent.setup()
+    const { container } = render(<App />)
+    await user.click(await screen.findByRole('button', { name: 'Open workspace folder' }))
+    expect(screen.getByRole('tab', { name: 'Actual UI task' })).toHaveAttribute('aria-selected', 'true')
+
+    // Right-click unselected task T-0003 in TaskTree -> selects T-0003 immediately and opens context menu!
+    const parentTreeItem = screen.getByRole('treeitem', { name: /T-0003/ })
+    await user.pointer({ target: within(parentTreeItem).getByText('Target parent task'), keys: '[MouseRight]' })
+    expect(screen.getByRole('tab', { name: 'Target parent task' })).toHaveAttribute('aria-selected', 'true')
+
+    await user.click(await screen.findByRole('menuitem', { name: /Delete Task\.\.\./ }))
+    const dialog = await screen.findByRole('dialog', { name: 'Delete T-0003' })
+    expect(within(dialog).getByText(/and 1 child task/)).toBeInTheDocument()
+    const sessionCheckbox = within(dialog).getByRole('checkbox', { name: 'Delete 2 bound sessions on Agent Host' })
+    expect(sessionCheckbox).toBeChecked()
+
+    await user.click(within(dialog).getByRole('button', { name: 'Delete task' }))
+
+    // Dialog closes immediately, workbench stays interactive (no inert attribute), and tasks disappear optimistically at 0ms!
+    expect(screen.queryByRole('dialog', { name: 'Delete T-0003' })).not.toBeInTheDocument()
+    expect(container.querySelector('.workbench')).not.toHaveAttribute('inert')
+    expect(screen.queryByRole('treeitem', { name: /T-0003/ })).not.toBeInTheDocument()
+    expect(screen.queryByRole('treeitem', { name: /T-0004/ })).not.toBeInTheDocument()
+    expect(screen.queryByRole('tab', { name: 'Target parent task' })).not.toBeInTheDocument()
+
+    // Bound sessions are disposed BEFORE workspace.deleteTask revokes authorization!
+    await waitFor(() => expect(bridge.deleteTask).toHaveBeenCalledWith({ workspaceId: first.id, taskId: 'T-0003' }))
+    expect(callOrder).toEqual([
+      `dispose:${target.sessionId}`,
+      `dispose:${childTarget.sessionId}`,
+      'deleteTask:T-0003',
+    ])
+
+    await act(async () => {
+      resolveDeleteTask()
+    })
+  })
 })

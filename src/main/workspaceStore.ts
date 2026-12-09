@@ -2,16 +2,16 @@ import { randomUUID } from 'node:crypto'
 import { mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { z } from 'zod'
-import type { WorkspaceDescriptor, WorkspaceRepositoryPushPlan, WorkspaceRepositoryStatus, WorkspaceSnapshot, WorkspaceState } from '../shared/workspace'
+import type { DeleteWorkspaceTaskResult, WorkspaceDescriptor, WorkspaceRepositoryPushPlan, WorkspaceRepositoryStatus, WorkspaceSnapshot, WorkspaceState } from '../shared/workspace'
 import { readTaskWorkspace } from './workspaceReader'
 import { readRepositorySessionLinks, removeRepositorySessionLink, sessionOwnerSchema, updateRepositoryAgentHostLink } from './repositorySessionLinks'
-import type { SessionLinksSnapshot, SessionOwner } from '../shared/sessionBindings'
+import { taskSessionLinks, type SessionLinksSnapshot, type SessionOwner } from '../shared/sessionBindings'
 import { readClientIdentity } from './clientIdentity'
 import { recordLocalLink } from './linkedSessionPolicy'
 import type { AgentHostTarget } from '../shared/agentHost'
 import { agentHostChatIdSchema, agentHostKey, agentHostSessionIdSchema, agentHostTargetSchema } from './agentHostProtocol'
 import { createWorkspaceRepositorySchema, repositoryPushRequestSchema, workspaceRepositoryIdSchema, WorkspaceRepositoryService } from './workspaceRepository'
-import { createTaskDocuments, getTaskCreationContext } from './taskDocuments/create'
+import { createTaskDocuments, deleteTaskDocuments, getTaskCreationContext } from './taskDocuments/create'
 import type { CreateWorkspaceTaskResult, WorkspaceTaskCreationContext } from '../shared/taskCreation'
 import { createWorkspaceTaskRequestSchema, taskAgentInstructions, taskAgentInstructionsRequestSchema } from './workspaceTaskCreation'
 import { GitReplica } from './remoteConfig/git'
@@ -173,6 +173,54 @@ export class WorkspaceStore {
       return { ...initialState, warning: publicationError }
     })
     return { state, taskId: created.taskId }
+  }
+
+  async deleteTask(value: unknown, beforeRemoveRoot?: (root: string, deletedTaskIds: readonly string[]) => Promise<void>): Promise<DeleteWorkspaceTaskResult> {
+    const request = z.object({
+      workspaceId: workspaceRepositoryIdSchema,
+      taskId: z.string().regex(/^T-\d{4}$/),
+    }).strict().parse(value)
+
+    const { workspace, deleted, initialState } = await this.update(async () => {
+      const current = this.repositoryWorkspace(request.workspaceId)
+      const removed = deleteTaskDocuments(current.root, request.taskId)
+      const localOwner = await this.localOwner()
+      try {
+        let linksSnapshot = await readRepositorySessionLinks(current.root)
+        for (const id of removed.deletedTaskIds) {
+          if (taskSessionLinks(linksSnapshot.document.bindings, id).length > 0) {
+            linksSnapshot = await removeRepositorySessionLink(current.root, id, linksSnapshot.revision)
+          }
+          await recordLocalLink(this.stateDirectory, current.root, id, undefined, localOwner)
+        }
+      } catch {
+        for (const id of removed.deletedTaskIds) {
+          await recordLocalLink(this.stateDirectory, current.root, id, undefined, localOwner).catch(() => undefined)
+        }
+      }
+      await beforeRemoveRoot?.(current.root, removed.deletedTaskIds)
+      const state = await this.open(current.root)
+      return { workspace: current, deleted: removed, initialState: state }
+    })
+
+    if (deleted.files.length > 0) {
+      try {
+        const git = await GitReplica.open({
+          workspaceRoot: workspace.root,
+          stateDirectory: join(this.stateDirectory, 'task-publication', workspace.id),
+          prepare: false,
+        })
+        try {
+          await git.publishDeletedTasks(deleted.deletedTaskIds, deleted.directories, deleted.files)
+        } finally {
+          await git.close()
+        }
+      } catch {
+        // Local deletion and binding cleanup already succeeded; uncommitted/offline Git repos stay unblocked.
+      }
+    }
+
+    return { state: initialState, deletedTaskIds: deleted.deletedTaskIds }
   }
 
   getTaskAgentInstructions(value: unknown, cliPath?: string): Promise<string> {

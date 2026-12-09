@@ -13,6 +13,7 @@ export function registerWorkspaceBridge(
   onWorkspaceRootChanged?: (root: string | undefined) => void,
   requireReadWindow: (event: IpcMainInvokeEvent) => BrowserWindow = requireWindow,
   onBindingsMutated?: () => void,
+  onTasksDeleted?: (root: string, deletedTaskIds: readonly string[]) => Promise<void>,
 ) {
   const store = new WorkspaceStore(app.getPath('userData'), process.env.TASKCONTINUUM_WORKSPACE, verifyAgentHost)
   const taskCli = app.isPackaged
@@ -55,6 +56,12 @@ export function registerWorkspaceBridge(
   handle('create-repository', async (_window, request) => scheduleOpen(await store.createRepository(request)))
   handleRead('task-creation-context', async (_window, id) => store.getTaskCreationContext(id))
   handle('create-task', async (_window, request) => { const created = await store.createTask(request); onBindingsMutated?.(); return created })
+  handle('delete-task', async (_window, request) => {
+    await authorize(await store.getState())
+    const result = await store.deleteTask(request, onTasksDeleted)
+    onBindingsMutated?.()
+    return result
+  })
   handleRead('task-agent-instructions', async (_window, request) => store.getTaskAgentInstructions(request, taskCli))
   handleRead('repository-status', async (_window, id) => store.getRepositoryStatus(id))
   handle('open-repository-creation', async (_window, id) => { await shell.openExternal(await store.getRepositoryCreationUrl(id)) })

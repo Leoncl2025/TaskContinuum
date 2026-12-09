@@ -462,3 +462,136 @@ export function createTaskDocuments(
     }
   }
 }
+
+function collectDirectoryFiles(files: SafeWorkspaceFiles, rootDir: string, currentDir: string, acc: string[]): void {
+  const checkedDir = files.contained(currentDir)
+  const dirStat = fs.lstatSync(checkedDir)
+  if (!dirStat.isDirectory() || dirStat.isSymbolicLink()) {
+    throw new Error(`Refusing to delete linked or non-directory task path: ${currentDir}`)
+  }
+  for (const entry of fs.readdirSync(checkedDir, { withFileTypes: true })) {
+    const childPath = files.contained(path.join(checkedDir, entry.name))
+    const childStat = fs.lstatSync(childPath)
+    if (childStat.isSymbolicLink()) {
+      throw new Error(`Refusing to delete symbolic link inside task directory: ${childPath}`)
+    }
+    if (childStat.isDirectory()) {
+      collectDirectoryFiles(files, rootDir, childPath, acc)
+    } else if (childStat.isFile()) {
+      if (childStat.nlink !== 1) {
+        throw new Error(`Refusing to delete hard-linked task file: ${childPath}`)
+      }
+      acc.push(path.relative(rootDir, childPath).split(path.sep).join('/'))
+    } else {
+      throw new Error(`Refusing to delete special file inside task directory: ${childPath}`)
+    }
+  }
+}
+
+export function deleteTaskDocuments(
+  root: string,
+  rawTaskId: string,
+): { deletedTaskIds: string[]; directories: string[]; files: string[] } {
+  const targetTaskId = canonicalTaskIdSchema.parse(rawTaskId)
+  const files = openFiles(root)
+  const initialConfig = readConfig(files)
+  const cache = path.join(files.root, initialConfig.isLegacy ? '.agentdesk' : '.taskcontinuum', 'cache')
+  makeDirectory(files, cache)
+  const lockPath = files.contained(path.join(cache, 'task-creation.lock'))
+  let lock: number
+  try {
+    lock = fs.openSync(lockPath, 'wx', 0o600)
+  } catch (error) {
+    if (error && typeof error === 'object' && 'code' in error && error.code === 'EEXIST') {
+      throw new Error('Another task creation or deletion is currently running. Retry in a moment.')
+    }
+    throw error
+  }
+  const lockEntry = { file: lockPath, stat: fs.fstatSync(lock) }
+  try {
+    fs.writeFileSync(lock, `${JSON.stringify({ token: randomUUID(), pid: process.pid, at: new Date().toISOString(), action: 'delete', taskId: targetTaskId })}\n`)
+    const currentFiles = openFiles(root)
+    const { config } = readConfig(currentFiles)
+    const tasksDir = currentFiles.contained(path.resolve(currentFiles.root, config.paths.tasks))
+    if (!currentFiles.existsSync(tasksDir)) {
+      throw new Error(`Task ${targetTaskId} does not exist in this workspace.`)
+    }
+
+    interface LocatedTask {
+      id: string
+      parent: string | null
+      absoluteDir: string
+      relativeDir: string
+    }
+    const byId = new Map<string, LocatedTask>()
+    for (const entry of currentFiles.readdirSync(tasksDir, { withFileTypes: true })) {
+      const abs = currentFiles.contained(path.join(tasksDir, entry.name))
+      const st = fs.lstatSync(abs)
+      if (!st.isDirectory() || st.isSymbolicLink()) continue
+      const taskJsonPath = path.join(abs, 'task.json')
+      if (!currentFiles.existsSync(taskJsonPath)) continue
+      let parsedTask
+      try {
+        parsedTask = taskJsonSchema.safeParse(JSON.parse(currentFiles.readFileSync(taskJsonPath, 'utf8')))
+      } catch {
+        continue
+      }
+      if (!parsedTask.success) continue
+      const id = parsedTask.data.id
+      if (entry.name !== id && !entry.name.startsWith(`${id}-`)) continue
+      if (byId.has(id)) {
+        throw new Error(`Duplicate task directory detected for ${id}; resolve manually before deleting.`)
+      }
+      byId.set(id, {
+        id,
+        parent: parsedTask.data.relations.parent ?? null,
+        absoluteDir: abs,
+        relativeDir: path.relative(currentFiles.root, abs).split(path.sep).join('/'),
+      })
+    }
+
+    const rootEntry = byId.get(targetTaskId)
+    if (!rootEntry) {
+      throw new Error(`Task ${targetTaskId} does not exist in this workspace.`)
+    }
+
+    // Collect targetTaskId plus any descendant child tasks so hierarchy integrity is preserved.
+    const queue: string[] = [targetTaskId]
+    const seen = new Set<string>([targetTaskId])
+    while (queue.length > 0) {
+      const cur = queue.shift()!
+      for (const candidate of byId.values()) {
+        if (candidate.parent === cur && !seen.has(candidate.id)) {
+          seen.add(candidate.id)
+          queue.push(candidate.id)
+        }
+      }
+    }
+
+    const orderedTargets = [...seen].map((id) => byId.get(id)!).reverse()
+    const allFiles: string[] = []
+    const allDirs: string[] = []
+    for (const item of orderedTargets) {
+      collectDirectoryFiles(currentFiles, currentFiles.root, item.absoluteDir, allFiles)
+      allDirs.push(item.relativeDir)
+    }
+
+    assertOwned(files, lockEntry)
+    for (const item of orderedTargets) {
+      fs.rmSync(currentFiles.contained(item.absoluteDir), { recursive: true, force: false })
+    }
+
+    return {
+      deletedTaskIds: [...seen],
+      directories: allDirs,
+      files: allFiles,
+    }
+  } finally {
+    try {
+      assertOwned(files, lockEntry)
+      fs.unlinkSync(files.contained(lockPath))
+    } finally {
+      fs.closeSync(lock)
+    }
+  }
+}

@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import type { CreateWorkspaceRepositoryRequest, WorkspaceState } from '../shared/workspace'
+import type { CreateWorkspaceRepositoryRequest, DeleteWorkspaceTaskRequest, DeleteWorkspaceTaskResult, WorkspaceState } from '../shared/workspace'
 import type { CreateWorkspaceTaskRequest, CreateWorkspaceTaskResult } from '../shared/taskCreation'
 
 export function useWorkspaces() {
@@ -68,6 +68,50 @@ export function useWorkspaces() {
     }
   }
 
+  function optimisticRemoveTasks(workspaceId: string, removedIds: ReadonlySet<string>): () => void {
+    let snapshotBefore: WorkspaceState | undefined
+    setState((current) => {
+      if (!current.current || current.current.id !== workspaceId) return current
+      snapshotBefore = current
+      return {
+        ...current,
+        current: {
+          ...current.current,
+          tasks: current.current.tasks.filter((item) => !removedIds.has(item.id)),
+        },
+      }
+    })
+    return () => {
+      if (mounted.current && snapshotBefore && activeWorkspaceId.current === workspaceId) {
+        setState(snapshotBefore)
+      }
+    }
+  }
+
+  async function deleteTaskBackground(request: DeleteWorkspaceTaskRequest): Promise<DeleteWorkspaceTaskResult> {
+    const api = nativeBridge()
+    if (!api.deleteTask) {
+      throw new Error('Task deletion requires the desktop workspace API.')
+    }
+    let outcome!: DeleteWorkspaceTaskResult
+    const op = backgroundTaskQueue.current.then(async () => {
+      outcome = await api.deleteTask!(request)
+      if (mounted.current && activeWorkspaceId.current === request.workspaceId) {
+        applyWorkspaceState(outcome.state)
+      }
+    })
+    backgroundTaskQueue.current = op.catch(() => undefined)
+    try {
+      await op
+      return outcome
+    } catch (failure) {
+      if (mounted.current && activeWorkspaceId.current === request.workspaceId) {
+        setError(failure instanceof Error ? failure.message : 'Task deletion failed.')
+      }
+      throw failure
+    }
+  }
+
   async function run(action: () => Promise<WorkspaceState | null>): Promise<void> {
     try { await change(action, (value) => value) } catch (failure) {
       if (mounted.current) setError(failure instanceof Error ? failure.message : 'The workspace could not be opened.')
@@ -88,6 +132,8 @@ export function useWorkspaces() {
     createRepository: (request: CreateWorkspaceRepositoryRequest) => change(() => nativeBridge().createRepository(request), (value) => value),
     createTask: (request: CreateWorkspaceTaskRequest) => change(() => nativeBridge().createTask(request), (value) => value.state),
     createTaskBackground,
+    optimisticRemoveTasks,
+    deleteTaskBackground,
     refreshCreatedTasks: () => change(() => nativeBridge().refresh(), (value) => value),
   }
 }

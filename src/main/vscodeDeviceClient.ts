@@ -328,6 +328,40 @@ export class VSCodeDeviceClient {
     })
   }
 
+  async disposeAgentHostSession(
+    root: string,
+    rawTarget: AgentHostTarget,
+  ): Promise<void> {
+    const target = agentHostTargetSchema.parse(rawTarget)
+    await this.load()
+    const canonical = await this.root(root)
+    const peer = this.peers.find(
+      (item) => item.root === canonical && item.enabled && item.invitation.ownerClientId === target.owner.clientId,
+    )
+    if (!peer) {
+      throw new Error(`Device ${target.owner.machineName} is not connected for this workspace.`)
+    }
+    const connectDeadline = AbortSignal.timeout(REMOTE_SESSION_DISCOVERY_TIMEOUT_MS)
+    const pending = this.connecting.get(peer.id)
+    if (pending) await abortable(pending, connectDeadline)
+    if (!this.active.has(peer.id)) {
+      const warming = this.ensure(peer)
+      void warming.catch(() => undefined)
+      await abortable(warming, connectDeadline)
+    }
+    const active = this.active.get(peer.id)!
+    this.currentPeer(peer, active)
+    const signal = AbortSignal.any([active.abort.signal, AbortSignal.timeout(15_000)])
+    await deviceRequest(
+      active.tunnel.port,
+      peer.invitation.port,
+      peer.invitation.token,
+      '/device/agent-host/dispose',
+      { target },
+      signal,
+    )
+  }
+
   private async invokeRemoteSessionMutation(
     root: string,
     target: AgentHostTarget,

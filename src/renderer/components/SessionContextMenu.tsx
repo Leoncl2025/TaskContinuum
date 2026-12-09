@@ -12,6 +12,7 @@ export interface SessionContextMenuTarget {
   readonly y: number
   readonly groupId: string
   readonly taskId: string
+  readonly isTaskTab?: boolean
   readonly binding?: SessionBinding
   readonly groupSession?: GroupSessionRecord
   readonly getDraft?: () => string
@@ -41,6 +42,7 @@ interface Props {
   onCreateGroupSession?(): void
   onManageGroupMembers?(): void
   onDeleteGroupSession?(): void
+  onDeleteTask?(): void
   onRename?(): void
   onResetName?(): void
   onToggleDetails?(): void
@@ -72,6 +74,7 @@ export function SessionContextMenu({
   onCreateGroupSession,
   onManageGroupMembers,
   onDeleteGroupSession,
+  onDeleteTask,
   onRename,
   onResetName,
   onToggleDetails,
@@ -367,7 +370,7 @@ export function SessionContextMenu({
           </button>
         </>}
 
-        {(onUnlink || onDeleteGroupSession) && <>
+        {(onUnlink || onDeleteGroupSession || onDeleteTask) && <>
           {(onSplit || (allowOpenWindow && onOpenWindow)) && <div className="session-context-separator" role="separator" />}
           {onUnlink && (
             <button type="button" role="menuitem" className="session-context-item" onMouseEnter={() => scheduleSubmenu(null)} onClick={() => run(onUnlink)}>
@@ -377,6 +380,14 @@ export function SessionContextMenu({
           {onDeleteGroupSession && (
             <button type="button" role="menuitem" className="session-context-item is-danger" onMouseEnter={() => scheduleSubmenu(null)} onClick={() => run(onDeleteGroupSession)}>
               <span>Delete Group Session...</span>
+            </button>
+          )}
+          {onDeleteTask && (
+            <button type="button" role="menuitem" className="session-context-item is-danger" onMouseEnter={() => scheduleSubmenu(null)} onClick={() => run(onDeleteTask)}>
+              <span className="session-context-item-label">
+                <Icon name="trash" />
+                <span>Delete Task...</span>
+              </span>
             </button>
           )}
         </>}

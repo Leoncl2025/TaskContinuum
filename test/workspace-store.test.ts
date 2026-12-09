@@ -4,6 +4,7 @@ import { join, resolve } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { WorkspaceStore } from '../src/main/workspaceStore'
 import { readTaskWorkspace } from '../src/main/workspaceReader'
+import { createImmutableBindingsFixture } from './immutable-bindings-fixture'
 import { repositoryFixture } from './workspace-repository-fixture'
 
 const roots: string[] = []
@@ -278,5 +279,57 @@ describe('selected and recent workspaces', () => {
     await expect(store.getTaskCreationContext(workspace.id)).rejects.toThrow('active workspace changed')
     await expect(store.getTaskAgentInstructions({ workspaceId: workspace.id, goal: 'Stale request' })).rejects.toThrow('active workspace changed')
     expect((await readTaskWorkspace(workspace.root)).tasks).toHaveLength(1)
+  }, 30000)
+
+  it('cascades task deletion across child tasks and cleans up bound session links while preserving sibling tasks', async () => {
+    const setup = await repositoryFixture()
+    const profile = join(setup.root, 'profile')
+    const store = new WorkspaceStore(profile, undefined, async (_root, target) => target, setup.service)
+    const opened = await store.createRepository({ parentPath: setup.root, name: 'task-deletion' })
+    const workspace = opened.current!
+    const backend = await createImmutableBindingsFixture(workspace.root)
+    try {
+      const owner = { clientId: randomUUID(), machineName: 'Local-machine' }
+      const parent = await store.createTask({ workspaceId: workspace.id, draft: { title: 'Parent epic', level: 'epic' } })
+      const child = await store.createTask({ workspaceId: workspace.id, draft: { title: 'Child task', level: 'task', parentId: parent.taskId } })
+      const sibling = await store.createTask({ workspaceId: workspace.id, draft: { title: 'Sibling task', level: 'task' } })
+
+      const initialLinks = await store.getSessionLinks(workspace.id)
+      const linked1 = await store.updateSessionLink({
+        workspaceId: workspace.id,
+        taskId: parent.taskId,
+        sessionId: 'ahp-session:/parent-sess',
+        agentHost: { chatId: 'ahp-chat:/parent-sess/main' },
+        owner,
+        expectedRevision: initialLinks.revision,
+      })
+      const linked2 = await store.updateSessionLink({
+        workspaceId: workspace.id,
+        taskId: child.taskId,
+        sessionId: 'ahp-session:/child-sess',
+        agentHost: { chatId: 'ahp-chat:/child-sess/main' },
+        owner,
+        expectedRevision: linked1.revision,
+      })
+      await store.updateSessionLink({
+        workspaceId: workspace.id,
+        taskId: sibling.taskId,
+        sessionId: 'ahp-session:/sibling-sess',
+        agentHost: { chatId: 'ahp-chat:/sibling-sess/main' },
+        owner,
+        expectedRevision: linked2.revision,
+      })
+
+      const deleted = await store.deleteTask({ workspaceId: workspace.id, taskId: parent.taskId })
+      expect(deleted.deletedTaskIds.sort()).toEqual([parent.taskId, child.taskId].sort())
+      expect(deleted.state.current?.tasks.map((task) => task.id)).toEqual([sibling.taskId])
+      expect((await readTaskWorkspace(workspace.root)).tasks.map((task) => task.id)).toEqual([sibling.taskId])
+
+      const remainingLinks = await store.getSessionLinks(workspace.id)
+      expect(Object.keys(remainingLinks.document.bindings)).toEqual([sibling.taskId])
+      expect(remainingLinks.document.bindings[sibling.taskId]).toHaveLength(1)
+    } finally {
+      await backend.close()
+    }
   }, 30000)
 })

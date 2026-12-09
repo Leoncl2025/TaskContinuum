@@ -135,6 +135,22 @@ export class CodexSessionStore {
     return this.byThreadId.get(threadId)?.turnMap?.[codexTurnId]
   }
 
+  async remove(sessionId: string): Promise<boolean> {
+    await this.load()
+    const prior = this.bySessionId.get(sessionId)
+    if (!prior) return false
+    this.bySessionId.delete(sessionId)
+    if (prior.threadId) this.byThreadId.delete(prior.threadId)
+    try {
+      await this.flush()
+    } catch (error) {
+      this.bySessionId.set(prior.sessionId, prior)
+      if (prior.threadId) this.byThreadId.set(prior.threadId, prior)
+      throw error
+    }
+    return true
+  }
+
   private serializeBounded(protectedSessionId?: string): string {
     const serializeCurrent = () => {
       const snapshot: z.infer<typeof storeDocumentSchema> = {
