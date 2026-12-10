@@ -86,16 +86,17 @@ export class SdkTunnelCloud implements TunnelCloud {
       tunnel = privateTunnel(await management.getTunnel(reference(id), { accessToken: hostToken, includePorts: true }, token), id)
       tunnel.accessTokens = { host: hostToken }
       host.forwardedPortConnecting((event) => { if (event.port !== port) event.transformPromise = Promise.resolve(null) })
-      host.refreshingTunnelAccessToken((event) => { event.tunnelAccessToken = this.cli.token(id, 'host', signal) })
+      host.refreshingTunnelAccessToken((event) => { event.tunnelAccessToken = this.cli.token(id, 'host', signal, true) })
       stage = 'relay handshake'
       await host.connect(tunnel, { enableRetry: false, enableReconnect: false, keepAliveIntervalInSeconds: 15 }, token)
       signal.throwIfAborted()
       return { close, connected: () => host.connectionStatus === ConnectionStatus.Connected }
     } catch (error) {
       await close().catch(() => undefined)
+      const status = (error as { response?: { status?: unknown } })?.response?.status
+      if (status === 401 || status === 403) this.cli.invalidateTokens(id)
       if (signal.aborted) throw new Error('Dev Tunnel publishing cancelled.')
       if (error instanceof Error && /other ports|app-owned|owner-private|sharing policy/.test(error.message)) throw error
-      const status = (error as { response?: { status?: unknown } })?.response?.status
       const detail = typeof status === 'number' ? ` (HTTP ${status})` : error instanceof Error && error.name === 'ZodError' ? ' (invalid CLI response)' : ''
       throw new Error(`Dev Tunnel could not publish at ${stage}${detail}. Check sign-in, owner access, expiry, quota and network policy; retry explicitly.`)
     }
@@ -120,13 +121,12 @@ export class SdkTunnelCloud implements TunnelCloud {
     let stage = 'client authorization'
     try {
       signal.throwIfAborted()
-      await this.cli.inspect(id, signal, true)
       const accessToken = await this.cli.token(id, 'connect', signal)
       stage = 'endpoint lookup'
       const tunnel = privateTunnel(await management.getTunnel(reference(id), { accessToken, includePorts: true }, token), id, false)
       if (!tunnel.ports?.some((item) => item.portNumber === port)) throw new Error('The invited tunnel port is no longer published.')
       tunnel.accessTokens = { connect: accessToken }
-      client.refreshingTunnelAccessToken((event) => { event.tunnelAccessToken = this.cli.token(id, 'connect', signal) })
+      client.refreshingTunnelAccessToken((event) => { event.tunnelAccessToken = this.cli.token(id, 'connect', signal, true) })
       stage = 'relay handshake'
       await client.connect(tunnel, { enableRetry: false, enableReconnect: false, keepAliveIntervalInSeconds: 15 }, token)
       stage = 'port announcement'
@@ -137,8 +137,9 @@ export class SdkTunnelCloud implements TunnelCloud {
       return { stream, close, connected: () => client.connectionStatus === ConnectionStatus.Connected }
     } catch (error) {
       await close().catch(() => undefined)
-      if (error instanceof Error && /^(The Dev Tunnel identity|Only owner-private|The tunnel port has|The tunnel service returned|The invited tunnel port)/.test(error.message)) throw error
       const status = (error as { response?: { status?: unknown } })?.response?.status
+      if (status === 401 || status === 403) this.cli.invalidateTokens(id)
+      if (error instanceof Error && /^(The Dev Tunnel identity|Only owner-private|The tunnel port has|The tunnel service returned|The invited tunnel port)/.test(error.message)) throw error
       throw new Error(signal.aborted ? 'Dev Tunnel connection cancelled.' : `Dev Tunnel could not connect at ${stage}${typeof status === 'number' ? ` (HTTP ${status})` : ''}. Use the same company account as the owner and ensure its publication is online. No message was sent.`)
     }
   }

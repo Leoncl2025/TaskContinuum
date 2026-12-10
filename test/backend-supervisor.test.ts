@@ -226,4 +226,53 @@ describe('BackendSupervisor process lifecycle and isolation', () => {
     await hungAssertion
     expect(childB.killed).toBe(true)
   })
+
+  it('debounces rapid wake triggers from powerMonitor and trusted renderer online events into one backend wake call', async () => {
+    vi.useFakeTimers()
+    const mainWin = mockWindow(1)
+    const supervisor = new BackendSupervisor({
+      requireTrustedWindow: (event) => {
+        if ((event as { untrusted?: boolean }).untrusted) throw new Error('Untrusted sender')
+        return mainWin
+      },
+      isMainWindow: () => true,
+      onWorkspaceRootChanged: () => {},
+    })
+    supervisor.installIpcBridge()
+    const startP = supervisor.start()
+    await vi.advanceTimersByTimeAsync(0)
+    await startP
+    const child = mocks.forked[0]
+
+    const wakeRegistration = mocks.ipcOn.mock.calls.find(([channel]) => channel === 'backend-port:wake')
+    expect(wakeRegistration).toBeDefined()
+    const onWakeIpc = wakeRegistration![1] as (event: unknown) => void
+
+    // Untrusted IPC sender is ignored:
+    onWakeIpc({ untrusted: true })
+    await vi.advanceTimersByTimeAsync(300)
+    expect(child.posted.filter((m) => (m as { type?: string }).type === 'wake')).toHaveLength(0)
+
+    // Burst of system resume + unlock-screen + online IPC within 250ms coalesces into exactly 1 backend wake message:
+    supervisor.notifyWake()
+    supervisor.notifyWake()
+    onWakeIpc({})
+    expect(child.posted.filter((m) => (m as { type?: string }).type === 'wake')).toHaveLength(1)
+
+    // After 250ms debounce window, a subsequent wake forwards again:
+    await vi.advanceTimersByTimeAsync(260)
+    supervisor.notifyWake()
+    expect(child.posted.filter((m) => (m as { type?: string }).type === 'wake')).toHaveLength(2)
+
+    child.postMessage = (msg: unknown) => {
+      child.posted.push(msg)
+      const call = msg as { type?: string; id?: number; method?: string }
+      if (call.type === 'main-call' && call.method === 'shutdown') {
+        queueMicrotask(() => child.emit('message', { type: 'main-reply', id: call.id, ok: true, value: undefined }))
+      }
+    }
+    const closeP = supervisor.close()
+    await vi.advanceTimersByTimeAsync(50)
+    await closeP
+  })
 })

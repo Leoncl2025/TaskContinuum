@@ -298,6 +298,7 @@ export class AgentHostConnection {
   private failures = 0
   private readonly file: string
   private initialized?: InitializeResult & { protocolVersion: AgentHostProtocolVersion }
+  private modelWaiters = 0
   private modelCatalog?: {
     active: ActiveConnection
     models?: ModelCatalog
@@ -959,6 +960,9 @@ export class AgentHostConnection {
       }
       this.diagnose('connection.open', { traceId, status: 'ok', step: 'load', elapsedMs: performance.now() - started })
       if (this.closed) throw new Error('Agent Host view is closed.')
+      if (this.chat.loaded || this.cacheError !== undefined) {
+        this.emit({ type: 'state' })
+      }
       const abort = new AbortController()
       let active: typeof this.current
       let step: NonNullable<AgentHostDiagnosticDetails['step']> = 'transport'
@@ -986,8 +990,13 @@ export class AgentHostConnection {
         }
         client.connect()
         const clientInfo = { name: 'TaskContinuum', version: '1', ...TOOL_RELAY_CAPABILITY }
-        const initialized = await client.request('initialize', { channel: 'ahp-root://', clientId: active.clientId, protocolVersions: [...agentHostProtocolVersions],
-          ...(this.executeRelayedTool ? { clientInfo } : {}) })
+        const initialized = await client.request('initialize', {
+          channel: 'ahp-root://',
+          clientId: active.clientId,
+          protocolVersions: [...agentHostProtocolVersions],
+          initialSubscriptions: [this.target.sessionId],
+          ...(this.executeRelayedTool ? { clientInfo } : {}),
+        })
         this.initialized = { ...initialized, protocolVersion: requireAgentHostProtocolVersion(initialized.protocolVersion) }
         advance('session')
         this.snapshots.clear()
@@ -997,10 +1006,34 @@ export class AgentHostConnection {
         this.terminalStatus.clear()
         this.referencedTerminals.clear()
         this.activeTerminals.clear()
-        await this.subscribe(this.target.sessionId, active)
+        const inlineSessionSnapshot = Array.isArray(initialized.snapshots)
+          ? initialized.snapshots.find((item) => item?.resource === this.target.sessionId)
+          : undefined
+        if (inlineSessionSnapshot) {
+          this.subscribing.add(this.target.sessionId)
+          const sessionSubscription = active.client.attachSubscription(this.target.sessionId)
+          try {
+            this.acceptSnapshot(inlineSessionSnapshot)
+            void this.pump(sessionSubscription, active, this.target.sessionId)
+          } catch (error) {
+            this.subscribing.delete(this.target.sessionId)
+            await sessionSubscription.close()
+            try { await active.client.unsubscribe(this.target.sessionId) } catch { /* Best-effort cleanup */ }
+            throw error
+          }
+        } else {
+          await this.subscribe(this.target.sessionId, active)
+        }
         if (this.current === active && this.error !== undefined) {
           this.error = undefined
           this.emit({ type: 'state' })
+        }
+        // If a UI caller already requested models(), pipeline `ahp-root://` concurrently with chat subscription!
+        if (
+          this.modelWaiters > 0
+          && !(this.initialized?._meta?.taskcontinuumCanSend !== undefined && this.initialized._meta.taskcontinuumModelSelection !== true)
+        ) {
+          void this.ensureModelCatalog(active).pending?.catch(() => undefined)
         }
         advance('chat')
         await this.subscribe(this.target.chatId, active, true)
@@ -1315,37 +1348,51 @@ export class AgentHostConnection {
     if (changed) { await this.save(); this.emit({ type: 'state' }) }
   }
 
+  private ensureModelCatalog(active: ActiveConnection): NonNullable<typeof this.modelCatalog> {
+    let catalog = this.modelCatalog
+    if (catalog?.active !== active || (!catalog.pending && (catalog.failed || !catalog.models))) {
+      catalog = { active }
+      this.modelCatalog = catalog
+      const selected = catalog
+      selected.pending = this.loadModels(active).then((models) => {
+        if (this.current !== active || this.modelCatalog !== selected) throw new Error('The connection changed while loading models.')
+        selected.models = models
+        return models
+      }).catch((error: unknown) => {
+        selected.failed = true
+        throw error
+      }).finally(() => { selected.pending = undefined })
+    }
+    return catalog
+  }
+
   async models(parentTraceId?: string): Promise<ModelCatalog> {
     const started = performance.now()
     let step: NonNullable<AgentHostDiagnosticDetails['step']> = 'load'
     let traceId = this.current?.traceId
     this.diagnose('connection.models', { traceId, parentTraceId, status: 'begin', step })
+    const alreadyConnected = this.connected
+    this.modelWaiters++
     try {
       await this.open()
       const active = this.current!
       traceId = active.traceId
       if (this.initialized?._meta?.taskcontinuumCanSend !== undefined && this.initialized._meta.taskcontinuumModelSelection !== true) throw new Error('Update Task Continuum on the owner device to select remote models.')
       step = 'root'
+      // Explicit models() call when already connected refreshes the catalog; pipelined open() reuses the concurrent request.
       let catalog = this.modelCatalog
-      if (catalog?.active !== active || !catalog.pending) {
-        catalog = { active }
-        this.modelCatalog = catalog
-        const selected = catalog
-        selected.pending = this.loadModels(active).then((models) => {
-          if (this.current !== active || this.modelCatalog !== selected) throw new Error('The connection changed while loading models.')
-          selected.models = models
-          return models
-        }).catch((error: unknown) => {
-          selected.failed = true
-          throw error
-        }).finally(() => { selected.pending = undefined })
+      if (alreadyConnected && catalog?.active === active && !catalog.pending) {
+        this.modelCatalog = undefined
       }
-      const models = await catalog.pending!
+      catalog = this.ensureModelCatalog(active)
+      const models = catalog.pending ? await catalog.pending : catalog.models!
       this.diagnose('connection.models', { traceId: active.traceId, parentTraceId, status: 'ok', step, elapsedMs: performance.now() - started, count: models.length })
       return structuredClone(models)
     } catch (error) {
       this.diagnose('connection.models', { traceId, parentTraceId, status: 'error', step, elapsedMs: performance.now() - started, error })
       throw error
+    } finally {
+      this.modelWaiters--
     }
   }
 
@@ -2413,6 +2460,14 @@ export class AgentHostConnection {
     this.diagnose('connection.retry', { status: 'scheduled', attempt, retryMs })
     this.retry = setTimeout(() => { this.retry = undefined; void this.open().catch(() => undefined) }, retryMs)
     this.retry.unref()
+  }
+
+  wake(): void {
+    if (this.closed || this.connected || this.opening || this.lastSizeFailure || (!this.listeners.size && !this.retainers)) return
+    clearTimeout(this.retry)
+    this.retry = undefined
+    this.failures = 0
+    void this.open().catch(() => undefined)
   }
 
   async close(): Promise<void> {

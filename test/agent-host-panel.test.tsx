@@ -2395,4 +2395,102 @@ describe('Agent Host chat UI', () => {
     expect(currentScrollTop).toBe(1750)
     expect(screen.queryByRole('button', { name: 'New activity below' })).not.toBeInTheDocument()
   })
+
+  it('warms same-owner model catalog in 0ms, stages Enter during Connecting... with auto-dispatch when ready, and safely restores composer if read-only', async () => {
+    // 1. Session 1 populates warm model catalog for (owner, copilotcli):
+    const sharedOwner = { clientId: crypto.randomUUID(), machineName: 'Remote-DevBox' }
+    const setup1 = fixture()
+    setup1.target.owner = sharedOwner
+    setup1.view.target.owner = sharedOwner
+    setup1.view.provider = 'copilotcli'
+    saveModelPreference(sharedOwner.clientId, 'copilotcli', { id: 'gpt-6' })
+
+    const view1 = render(<AgentHostPanel task={demoTasks[1]} target={setup1.target} onDetach={vi.fn()} onClose={vi.fn()} />)
+    await screen.findByRole('option', { name: 'GPT-6' })
+    view1.unmount()
+
+    // 2. Switch to sibling Session 2 on the SAME remote owner while watch() is still Connecting... and models() hasn't resolved yet:
+    const setup2 = fixture()
+    setup2.target.sessionId = 'ahp-session:/sibling-2'
+    setup2.target.chatId = 'ahp-chat:/sibling-2/main'
+    setup2.target.owner = sharedOwner
+    setup2.view.target = structuredClone(setup2.target)
+    setup2.view.provider = 'copilotcli'
+    setup2.view.state = 'connecting'
+    setup2.view.canSend = false
+    setup2.view.chat = { resource: setup2.target.chatId, title: 'Cached sibling chat', modifiedAt: '', status: 1, turns: [] }
+
+    let resolveModels2!: (models: Awaited<ReturnType<AgentHostBridge['models']>>) => void
+    vi.mocked(setup2.bridge.models).mockImplementation(
+      () => new Promise((resolve) => { resolveModels2 = resolve }),
+    )
+
+    const view2 = render(<AgentHostPanel task={demoTasks[1]} target={setup2.target} onDetach={vi.fn()} onClose={vi.fn()} />)
+    await waitFor(() => expect(setup2.bridge.watch).toHaveBeenCalledOnce())
+
+    // Warm model catalog immediately populates GPT-6 option BEFORE setup2.bridge.models resolves!
+    expect(screen.getByRole('option', { name: 'GPT-6' })).toBeInTheDocument()
+    // Meanwhile Send button stays disabled while connecting (preserving button contract):
+    expect(screen.getByRole('button', { name: 'Send to Agent Host' })).toBeDisabled()
+
+    // User types a prompt and hits Enter while still Connecting...:
+    const input2 = screen.getByRole('textbox', { name: 'Message Agent Host' })
+    fireEvent.change(input2, { target: { value: '连接后立刻执行诊断' } })
+    fireEvent.keyDown(input2, { key: 'Enter' })
+
+    // Composer clears in 0ms and optimistic bubble shows "Connecting & sending…", without premature bridge.send:
+    expect(input2).toHaveValue('')
+    expect(setup2.bridge.send).not.toHaveBeenCalled()
+    const log2 = screen.getByRole('log')
+    expect(within(log2).getByText('连接后立刻执行诊断')).toBeInTheDocument()
+    expect(within(log2).getByText('Connecting & sending…')).toBeInTheDocument()
+
+    // Now remote connection finishes and authoritative models resolve -> staged prompt dispatches automatically!
+    await act(async () => {
+      setup2.view.state = 'connected'
+      setup2.view.canSend = true
+      setup2.view.readOnly = false
+      setup2.emit()
+      resolveModels2([{ id: 'gpt-6', name: 'GPT-6', provider: 'copilotcli' }])
+    })
+    await waitFor(() => expect(setup2.bridge.send).toHaveBeenCalledOnce())
+    expect(setup2.bridge.send).toHaveBeenCalledWith(
+      setup2.target,
+      expect.any(String),
+      '连接后立刻执行诊断',
+      undefined,
+      { id: 'gpt-6' },
+    )
+    view2.unmount()
+
+    // 3. Safety rollback: if Session 3 connects as readOnly, staged Enter NEVER sends and restores draft intact!
+    const setup3 = fixture()
+    setup3.target.sessionId = 'ahp-session:/sibling-readonly'
+    setup3.target.chatId = 'ahp-chat:/sibling-readonly/main'
+    setup3.target.owner = sharedOwner
+    setup3.view.target = structuredClone(setup3.target)
+    setup3.view.provider = 'copilotcli'
+    setup3.view.state = 'connecting'
+    setup3.view.canSend = false
+    setup3.view.chat = { resource: setup3.target.chatId, title: 'Read-only chat', modifiedAt: '', status: 1, turns: [] }
+
+    render(<AgentHostPanel task={demoTasks[1]} target={setup3.target} onDetach={vi.fn()} onClose={vi.fn()} />)
+    await waitFor(() => expect(setup3.bridge.watch).toHaveBeenCalledOnce())
+
+    const input3 = screen.getByRole('textbox', { name: 'Message Agent Host' })
+    fireEvent.change(input3, { target: { value: '只读会话草稿不能丢' } })
+    fireEvent.keyDown(input3, { key: 'Enter' })
+    expect(input3).toHaveValue('')
+
+    await act(async () => {
+      setup3.view.state = 'connected'
+      setup3.view.canSend = false
+      setup3.view.readOnly = true
+      setup3.emit()
+    })
+
+    await waitFor(() => expect(input3).toHaveValue('只读会话草稿不能丢'))
+    expect(setup3.bridge.send).not.toHaveBeenCalled()
+    expect(await screen.findByRole('alert')).toHaveTextContent('read-only')
+  })
 })

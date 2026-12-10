@@ -273,4 +273,85 @@ describe('AgentHostRegistry session listing', () => {
     ).rejects.toThrow('Authorization revoked mid-flight')
     expect(disposedSessions).toEqual(['copilotcli:/single'])
   })
+
+  it('connects directly on a single local host without a throwaway probe client, reuses cached multi-host endpoints, and falls back when stale', async () => {
+    const { mkdtemp, rm } = await import('node:fs/promises')
+    const { tmpdir } = await import('node:os')
+    const { join } = await import('node:path')
+    const dir = await mkdtemp(join(tmpdir(), 'continuum-registry-fast-'))
+    try {
+      const target = { sessionId: older.resource, chatId: 'ahp-chat:/older', owner }
+      let createdClients = 0
+      const neverEnding = () => ({ next: () => new Promise<IteratorResult<never>>(() => {}) })
+      const makeClient = (shouldFailTarget = false) => ({
+        connectionState: { status: 'open' as const },
+        connect: vi.fn(),
+        initialize: vi.fn(async () => ({ protocolVersion: '0.9.0', serverSeq: 1, snapshots: [] })),
+        stateChanges: () => ({ [Symbol.asyncIterator]: neverEnding }),
+        attachSubscription: vi.fn(() => ({ [Symbol.asyncIterator]: neverEnding, close: vi.fn() })),
+        subscribe: vi.fn(async (resource: string) => {
+          if (shouldFailTarget) throw new Error('Stale endpoint')
+          const result = resource === older.resource
+            ? { snapshot: { resource: older.resource, fromSeq: 1, state: { provider: 'copilotcli', chats: [chat('older')] } } }
+            : { snapshot: { resource: 'ahp-chat:/older', fromSeq: 1, state: { resource: 'ahp-chat:/older', title: 'older chat', status: 1, modifiedAt: '2026-09-20T00:00:00Z', turns: [] } } }
+          return { result, subscription: { [Symbol.asyncIterator]: neverEnding, close: vi.fn() } }
+        }),
+        request: vi.fn(async (method: string, params: { channel: string }) => {
+          if (shouldFailTarget) throw new Error('Stale endpoint')
+          if (method === 'initialize') return { protocolVersion: '0.9.0', serverSeq: 1, snapshots: [] }
+          if (method === 'listSessions') return { items: [{ ...older, chats: [chat('older')] }] }
+          if (method === 'subscribe' && params.channel === older.resource) return snapshot(older.resource, [chat('older')])
+          if (method === 'subscribe' && params.channel === 'ahp-chat:/older') {
+            return { snapshot: { resource: 'ahp-chat:/older', fromSeq: 1, state: { resource: 'ahp-chat:/older', title: 'older chat', status: 1, modifiedAt: '2026-09-20T00:00:00Z', turns: [] } } }
+          }
+          throw new Error(`Unexpected ${method}:${params.channel}`)
+        }),
+        onAction: vi.fn(() => ({ dispose: vi.fn() })),
+        onNotification: vi.fn(() => ({ dispose: vi.fn() })),
+        onDidClose: vi.fn(() => ({ dispose: vi.fn() })),
+        unsubscribe: vi.fn(async () => {}),
+        shutdown: vi.fn(async () => {}),
+      })
+
+      mocks.client.mockImplementation(function () {
+        createdClients++
+        return makeClient(false)
+      })
+
+      // 1. Single local host: connection() + open() connects AgentHostConnection directly (1 AhpClient total, 0 probe clients)!
+      const singleRegistry = new AgentHostRegistry(dir, ['unused'], async () => owner)
+      const conn1 = await singleRegistry.connection(target)
+      await conn1.open()
+      expect(conn1.state).toBe('connected')
+      expect(createdClients).toBe(1)
+      await singleRegistry.close()
+
+      // 2. Multi-host with stale cached instanceId falls back cleanly to resolving the second live host:
+      const secondEndpoint: AgentHostEndpoint = { ...endpoint, instanceId: 'second-live-host' }
+      mocks.discover.mockResolvedValue([endpoint, secondEndpoint])
+      let connectAttempt = 0
+      mocks.connect.mockImplementation(async (ep: AgentHostEndpoint) => ({ instanceId: ep.instanceId }))
+      mocks.client.mockImplementation(function () {
+        const idx = ++connectAttempt
+        // First list() populates cache on 'fixture-host' (idx 1 succeeds, idx 2 empty);
+        // then 'fixture-host' becomes stale (idx 3 probe fails), fallback probe on 'second-live-host' (idx 4 succeeds), final open on 'second-live-host' (idx 5 succeeds)!
+        return {
+          ...makeClient(idx === 3),
+          request: vi.fn(async (method: string, params: { channel: string }) => {
+            if (idx === 2 && method === 'listSessions') return { items: [] }
+            return makeClient(idx === 3).request(method, params)
+          }),
+        }
+      })
+
+      const multiRegistry = new AgentHostRegistry(dir, ['unused'], async () => owner)
+      await multiRegistry.list()
+      const conn2 = await multiRegistry.connection(target)
+      await conn2.open()
+      expect(conn2.state).toBe('connected')
+      await multiRegistry.close()
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
 })

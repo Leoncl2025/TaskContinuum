@@ -1,7 +1,7 @@
 import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, net, protocol, screen, shell } from 'electron'
+import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, net, powerMonitor, protocol, screen, shell } from 'electron'
 import type { IpcMainInvokeEvent } from 'electron'
 import { APP_URL, PRODUCTION_CSP, rendererSecurityPreferences, resolveRendererAsset, validateDevUrl } from './security'
 import type { registerAgentHostBridge } from './agentHostBridge'
@@ -314,6 +314,9 @@ void app.whenReady().then(async () => {
     },
   })
   backend.installIpcBridge()
+  const onPowerWake = () => backend?.notifyWake()
+  powerMonitor.on('resume', onPowerWake)
+  powerMonitor.on('unlock-screen', onPowerWake)
   registerDesktopBridge()
   sessionWindows = new SessionWindowManager({
     devUrl,

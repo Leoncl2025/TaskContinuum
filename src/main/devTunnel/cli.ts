@@ -178,6 +178,20 @@ export async function resolveDevTunnelExecutable(): Promise<string> {
   throw new Error('Install the Microsoft Dev Tunnel CLI, then refresh. No system SSH Server is needed for this mode.')
 }
 
+function parseJwtExpiryMs(rawToken: string): number | undefined {
+  const parts = rawToken.split('.')
+  if (parts.length !== 3 || !parts[1]) return undefined
+  try {
+    const payload = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8')) as { exp?: unknown }
+    if (typeof payload.exp === 'number' && Number.isFinite(payload.exp) && payload.exp > 0) {
+      return payload.exp * 1000
+    }
+  } catch {
+    // Non-JWT or opaque token.
+  }
+  return undefined
+}
+
 async function executable(): Promise<string> {
   return resolveDevTunnelExecutable()
 }
@@ -250,13 +264,34 @@ export async function runDevTunnelJson(args: string[], signal: AbortSignal): Pro
   })
 }
 
+const TOKEN_EXPIRY_BUFFER_MS = 5 * 60_000
+const MAX_OPAQUE_TOKEN_CACHE_MS = 5 * 60_000
+const MAX_JWT_TOKEN_CACHE_MS = 4 * 60 * 60_000
+
 export class DevTunnelCli {
+  private readonly tokenCache = new Map<string, { readonly token: string; readonly expiresAt: number }>()
+  private readonly pendingTokens = new Map<string, Promise<string>>()
+
   constructor(private readonly run: CliRunner = runDevTunnelJson) {}
+
+  invalidateTokens(id?: string): void {
+    if (!id) {
+      this.tokenCache.clear()
+      return
+    }
+    for (const key of [...this.tokenCache.keys()]) {
+      if (key.startsWith(`${id}:`)) this.tokenCache.delete(key)
+    }
+  }
+
   async status(signal: AbortSignal = AbortSignal.timeout(15000)): Promise<TunnelLogin> {
     if (this.run === runDevTunnelJson) { try { await executable() } catch { return { installed: false } } }
     try {
       const result = z.object({ status: z.string(), provider: z.string().optional(), username: z.string().max(300).optional(), tenantId: z.string().optional(), objectId: z.string().optional() }).parse(await this.run(['user', 'show', '--json'], signal))
-      if (result.status !== 'Logged in') return { installed: true }
+      if (result.status !== 'Logged in') {
+        this.invalidateTokens()
+        return { installed: true }
+      }
       if (result.provider !== 'microsoft' || !result.username || !result.tenantId || !result.objectId) throw new Error('Sign in to Dev Tunnel with your company Microsoft account.')
       return { installed: true, account: result.username, accountId: `${result.tenantId}:${result.objectId}` }
     } catch (error) {
@@ -264,7 +299,11 @@ export class DevTunnelCli {
       throw Object.assign(wrapped, { installed: true })
     }
   }
-  async login(signal: AbortSignal): Promise<void> { await this.run(['user', 'login', '--entra', '--use-browser-auth', '--json'], signal) }
+  async login(signal: AbortSignal): Promise<void> {
+    this.invalidateTokens()
+    await this.run(['user', 'login', '--entra', '--use-browser-auth', '--json'], signal)
+    this.invalidateTokens()
+  }
   async create(name: string, signal: AbortSignal): Promise<string> {
     z.string().regex(/^taskcontinuum-[a-f0-9]{32}$/).parse(name)
     const result = infoSchema.parse(await this.run(['create', name, '--expiration', '30d', '--json'], signal))
@@ -276,12 +315,53 @@ export class DevTunnelCli {
     if (value.tunnel.tunnelId !== id || value.tunnel.accessControl.length) throw new Error('This tunnel is no longer owner-only or its identity changed. Restore its access policy before publishing.')
     if (value.tunnel.hostConnections && !allowRunningHost) throw new Error('This tunnel already has a running host. Stop it in the owning desktop first.')
   }
-  async token(id: string, scope: 'host' | 'connect' | 'manage:ports', signal: AbortSignal): Promise<string> {
-    const value = await this.run(['token', devTunnelIdSchema.parse(id), '--scopes', scope, '--json'], signal)
-    return z.object({ token: z.string().min(20).max(16384) }).parse(value).token
+  async token(id: string, scope: 'host' | 'connect' | 'manage:ports', signal: AbortSignal, forceRefresh = false): Promise<string> {
+    const validId = devTunnelIdSchema.parse(id)
+    signal.throwIfAborted()
+    const cacheKey = `${validId}:${scope}`
+    const now = Date.now()
+    if (!forceRefresh) {
+      const cached = this.tokenCache.get(cacheKey)
+      if (cached && cached.expiresAt > now) {
+        return cached.token
+      }
+      const inFlight = this.pendingTokens.get(cacheKey)
+      if (inFlight && !signal.aborted) {
+        return inFlight
+      }
+    }
+    const fetchOp = (async () => {
+      const value = await this.run(['token', validId, '--scopes', scope, '--json'], signal)
+      const parsedToken = z.object({ token: z.string().min(20).max(16384) }).parse(value).token
+      const jwtExpMs = parseJwtExpiryMs(parsedToken)
+      const fetchNow = Date.now()
+      const expiresAt = jwtExpMs !== undefined
+        ? Math.min(fetchNow + MAX_JWT_TOKEN_CACHE_MS, jwtExpMs - TOKEN_EXPIRY_BUFFER_MS)
+        : fetchNow + MAX_OPAQUE_TOKEN_CACHE_MS
+      if (expiresAt > fetchNow) {
+        if (this.tokenCache.size >= 128 && !this.tokenCache.has(cacheKey)) {
+          const oldest = this.tokenCache.keys().next().value
+          if (oldest) this.tokenCache.delete(oldest)
+        }
+        this.tokenCache.set(cacheKey, { token: parsedToken, expiresAt })
+      } else {
+        this.tokenCache.delete(cacheKey)
+      }
+      return parsedToken
+    })().finally(() => {
+      if (this.pendingTokens.get(cacheKey) === fetchOp) {
+        this.pendingTokens.delete(cacheKey)
+      }
+    })
+    if (!forceRefresh) {
+      this.pendingTokens.set(cacheKey, fetchOp)
+    }
+    return fetchOp
   }
 
   async remove(id: string, signal: AbortSignal): Promise<void> {
-    await this.run(['delete', devTunnelIdSchema.parse(id), '--force', '--json'], signal)
+    const validId = devTunnelIdSchema.parse(id)
+    this.invalidateTokens(validId)
+    await this.run(['delete', validId, '--force', '--json'], signal)
   }
 }

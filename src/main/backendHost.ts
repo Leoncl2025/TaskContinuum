@@ -423,6 +423,10 @@ parentPort.on('message', (event: ParentPortEvent) => {
       detachWindow(msg.windowId)
       return
     }
+    case 'wake': {
+      remoteVSCode?.wake()
+      return
+    }
     case 'platform-reply': {
       const pending = pendingPlatformCalls.get(msg.id)
       if (!pending) return

@@ -114,4 +114,66 @@ describe('Dev Tunnel CLI process policy', () => {
       vi.unstubAllEnvs()
     }
   })
+
+  it('caches unexpired Dev Tunnel JWT tokens in memory, deduplicates concurrent lookups, and refreshes near expiry or on logout', async () => {
+    const makeJwt = (expSec: number, tag: string) => {
+      const header = Buffer.from(JSON.stringify({ alg: 'none', typ: 'JWT' })).toString('base64url')
+      const payload = Buffer.from(JSON.stringify({ exp: expSec, tag })).toString('base64url')
+      return `${header}.${payload}.sig`
+    }
+
+    let nowMs = 1_700_000_000_000
+    const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => nowMs)
+    try {
+      const sig = AbortSignal.timeout(5000)
+      let calls = 0
+      let loggedIn = true
+      let currentExpSec = Math.floor((nowMs + 60 * 60_000) / 1000) // +60m
+      const cli = new DevTunnelCli(async (args) => {
+        if (args[0] === 'user' && args[1] === 'show') {
+          return loggedIn
+            ? { status: 'Logged in', provider: 'microsoft', username: 'user@example.com', tenantId: 't1', objectId: 'o1' }
+            : { status: 'Not logged in' }
+        }
+        calls++
+        await new Promise((r) => setTimeout(r, 10))
+        return { token: makeJwt(currentExpSec, `tok-${calls}`) }
+      })
+
+      // 1. Two concurrent token() calls for the same tunnel+scope share one CLI invocation:
+      const [firstA, firstB] = await Promise.all([
+        cli.token('fast-tunnel.usw2', 'connect', sig),
+        cli.token('fast-tunnel.usw2', 'connect', sig),
+      ])
+      expect(firstA).toBe(firstB)
+      expect(calls).toBe(1)
+
+      // 2. Subsequent call 30 minutes later hits memory cache in 0 subprocesses:
+      nowMs += 30 * 60_000
+      const cached = await cli.token('fast-tunnel.usw2', 'connect', sig)
+      expect(cached).toBe(firstA)
+      expect(calls).toBe(1)
+
+      // 3. Within the 5-minute expiry safety buffer (+56m elapsed of 60m), refreshes automatically:
+      nowMs += 26 * 60_000
+      currentExpSec = Math.floor((nowMs + 60 * 60_000) / 1000)
+      const refreshedNearExpiry = await cli.token('fast-tunnel.usw2', 'connect', sig)
+      expect(refreshedNearExpiry).not.toBe(firstA)
+      expect(calls).toBe(2)
+
+      // 4. forceRefresh bypasses cache (e.g. tunnel SDK token-refresh callback or 401 retry):
+      const forced = await cli.token('fast-tunnel.usw2', 'connect', sig, true)
+      expect(forced).not.toBe(refreshedNearExpiry)
+      expect(calls).toBe(3)
+
+      // 5. Signed-out status() or invalidateTokens() evicts cached tokens immediately:
+      loggedIn = false
+      await cli.status(sig)
+      const afterSignOut = await cli.token('fast-tunnel.usw2', 'connect', sig)
+      expect(afterSignOut).not.toBe(forced)
+      expect(calls).toBe(4)
+    } finally {
+      nowSpy.mockRestore()
+    }
+  })
 })

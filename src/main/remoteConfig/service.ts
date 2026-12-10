@@ -599,6 +599,17 @@ export class WorkspaceSyncService {
     }
   }
 
+  wake(): void {
+    if (this.closed) return
+    for (const runtime of this.runtimes.values()) {
+      if (!runtime.enrollment.enabled || runtime.closed) continue
+      this.reconcilePeers(runtime)
+      if (this.activeWorkspaceRoot === undefined || runtime.root === this.activeWorkspaceRoot) {
+        runtime.scheduler.request('wake')
+      }
+    }
+  }
+
   async whenConnectionsSettled(root: string): Promise<void> {
     const runtime = await this.ensure(root, false)
     if (!runtime) return

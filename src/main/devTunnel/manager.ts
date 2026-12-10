@@ -77,6 +77,16 @@ export class ManagedDevTunnels {
     recover()
   }
 
+  wake(): void {
+    if (!this.recoveryEnabled || this.operation || this.cloudHost?.connected()) return
+    this.failures = 0
+    this.retryAfter = 0
+    void this.publish().catch(() => {
+      this.failures++
+      this.retryAfter = Date.now() + Math.min(60000, 2000 * 2 ** Math.min(this.failures, 5))
+    })
+  }
+
   private run(state: 'signing-in' | 'starting', action: (signal: AbortSignal) => Promise<void>): Promise<void> {
     if (this.operation) return Promise.reject(new Error('A Dev Tunnel operation is already running. Cancel it before starting another.'))
     const abort = new AbortController()

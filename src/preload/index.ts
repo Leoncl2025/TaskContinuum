@@ -224,6 +224,10 @@ if (directPortAvailable) {
       attachDirectBackendPort(transferred, meta?.overrides)
     }
   })
+  const rendererTarget = globalThis as { addEventListener?: (type: string, listener: () => void) => void }
+  rendererTarget.addEventListener?.('online', () => {
+    ipcRenderer.send('backend-port:wake')
+  })
   ipcRenderer.send('backend-port:request')
 }
 

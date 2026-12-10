@@ -178,8 +178,19 @@ export const LOCAL_AGENT_HOST_LIMITS = {
 export class AgentHostRegistry {
   private readonly connections = new Map<string, AgentHostConnection>()
   private readonly closing = new Map<string, Promise<void>>()
+  private readonly targetEndpoints = new Map<string, string>()
   private closed = false
   private readonly knownCreationHosts = new Map<string, AgentHostCreationHost>()
+
+  private rememberTargetEndpoint(targetKey: string, instanceId: string): void {
+    if (this.targetEndpoints.has(targetKey)) {
+      this.targetEndpoints.delete(targetKey)
+    } else if (this.targetEndpoints.size >= 1024) {
+      const oldest = this.targetEndpoints.keys().next().value
+      if (oldest) this.targetEndpoints.delete(oldest)
+    }
+    this.targetEndpoints.set(targetKey, instanceId)
+  }
 
   constructor(
     private readonly directory: string,
@@ -538,7 +549,7 @@ export class AgentHostRegistry {
           abort.abort()
           await client?.shutdown()
         }
-        return { hostSessions, hostWarnings }
+        return { instanceId: endpoint.instanceId, hostSessions, hostWarnings }
       }))
     })()
 
@@ -548,18 +559,34 @@ export class AgentHostRegistry {
     ])
 
     const nativeCodexKeys = new Set(codexResult.sessions.map((session) => agentHostKey(session)))
+    if (this.codexHost) {
+      for (const session of codexResult.sessions) {
+        this.rememberTargetEndpoint(agentHostKey(session), this.codexHost.hostId)
+      }
+    }
     const sessions: AgentHostSession[] = [...codexResult.sessions]
+    const sessionInstanceIds = new Map<string, string>()
     const warnings = new Set<string>(codexResult.warnings)
-    for (const { hostSessions, hostWarnings } of hostResults) {
+    for (const { instanceId, hostSessions, hostWarnings } of hostResults) {
       for (const warning of hostWarnings) warnings.add(warning)
       for (const session of hostSessions) {
         // Native CodexAhpHost owns codex:/ sessions when available; ignore duplicate VS Code scans of ~/.codex.
-        if (nativeCodexKeys.has(agentHostKey(session))) continue
+        const key = agentHostKey(session)
+        if (nativeCodexKeys.has(key)) continue
+        sessionInstanceIds.set(key, instanceId)
         if (sessions.length < 1000) sessions.push(session)
       }
     }
     const counts = new Map<string, number>()
     for (const session of sessions) counts.set(agentHostKey(session), (counts.get(agentHostKey(session)) ?? 0) + 1)
+    for (const [key, count] of counts) {
+      if (count > 1) {
+        this.targetEndpoints.delete(key)
+      } else {
+        const mappedId = sessionInstanceIds.get(key)
+        if (mappedId) this.rememberTargetEndpoint(key, mappedId)
+      }
+    }
     if ([...counts.values()].some((count) => count > 1)) warnings.add('Some chats are available on multiple local Agent Hosts. Close duplicate Hosts on the owner device before selecting those chats.')
     return { sessions: sessions.filter((session) => counts.get(agentHostKey(session)) === 1), warnings: [...warnings] }
   }
@@ -629,27 +656,39 @@ export class AgentHostRegistry {
     return { sessions, warnings }
   }
 
+  private async probeEndpoint(target: AgentHostTarget, endpoint: AgentHostEndpoint, signal: AbortSignal): Promise<boolean> {
+    const probe = await this.creationClient(endpoint.instanceId, signal, endpoint)
+    try {
+      const { snapshot } = await probe.client.request('subscribe', { channel: target.sessionId })
+      const session = snapshot?.state as SessionState | undefined
+      if (snapshot?.resource !== target.sessionId || !isSupportedAgentHostProvider(session?.provider)
+        || !session.chats?.some((chat) => chat.resource === target.chatId && chat.interactivity !== 'hidden')) {
+        return false
+      }
+      const chat = await probe.client.request('subscribe', { channel: target.chatId })
+      return chat.snapshot?.resource === target.chatId
+    } finally {
+      await probe.close()
+    }
+  }
+
   private async resolveEndpoint(target: AgentHostTarget, endpoints: AgentHostEndpoint[], signal: AbortSignal): Promise<AgentHostEndpoint> {
     const failures: unknown[] = []
     const candidates = await Promise.all(endpoints.map(async (endpoint) => {
       try {
-        const probe = await this.creationClient(endpoint.instanceId, signal, endpoint)
-        try {
-          const { snapshot } = await probe.client.request('subscribe', { channel: target.sessionId })
-          const session = snapshot?.state as SessionState | undefined
-          if (snapshot?.resource !== target.sessionId || !isSupportedAgentHostProvider(session?.provider)
-            || !session.chats?.some((chat) => chat.resource === target.chatId && chat.interactivity !== 'hidden')) return undefined
-          const chat = await probe.client.request('subscribe', { channel: target.chatId })
-          return chat.snapshot?.resource === target.chatId ? endpoint : undefined
-        } finally { await probe.close() }
+        return (await this.probeEndpoint(target, endpoint, signal)) ? endpoint : undefined
       } catch (error) { failures.push(error); return undefined }
     }))
     signal.throwIfAborted()
     const matches = candidates.filter((endpoint) => endpoint !== undefined)
     const limit = failures.map(agentHostSizeLimit).find((error) => error !== undefined)
     if (limit) throw limit
-    if (matches.length !== 1) throw new Error(matches.length ? 'The original chat is available on multiple local Agent Hosts. Close duplicate Hosts on the owner device before reconnecting.'
-      : 'The original chat is unavailable on the current local Agent Hosts. No replacement session was selected.')
+    if (matches.length !== 1) {
+      this.targetEndpoints.delete(agentHostKey(target))
+      throw new Error(matches.length ? 'The original chat is available on multiple local Agent Hosts. Close duplicate Hosts on the owner device before reconnecting.'
+        : 'The original chat is unavailable on the current local Agent Hosts. No replacement session was selected.')
+    }
+    this.rememberTargetEndpoint(agentHostKey(target), matches[0].instanceId)
     return matches[0]
   }
 
@@ -693,10 +732,43 @@ export class AgentHostRegistry {
       throw new Error('Agent Host connection limit reached.')
     }
     connection = new AgentHostConnection(target, this.directory, async (signal) => {
-      if (this.codexHost && await this.canConnectViaCodexHost(target, signal)) {
-        return this.codexHost.connectClient()
+      if (this.codexHost && target.sessionId.startsWith('codex:/')) {
+        const check = await this.codexHost.checkAvailability()
+        if (check.available) {
+          const vsEndpoints = await discoverAgentHosts(this.discovery)
+          if (vsEndpoints.length === 0 || this.targetEndpoints.get(key) === this.codexHost.hostId) {
+            this.rememberTargetEndpoint(key, this.codexHost.hostId)
+            return this.codexHost.connectClient()
+          }
+          if (await this.canConnectViaCodexHost(target, signal)) {
+            this.rememberTargetEndpoint(key, this.codexHost.hostId)
+            return this.codexHost.connectClient()
+          }
+        }
       }
       const endpoints = await discoverAgentHosts(this.discovery)
+      if (endpoints.length === 1) {
+        this.rememberTargetEndpoint(key, endpoints[0].instanceId)
+        return connectLocalAgentHost(endpoints[0], signal)
+      }
+      if (endpoints.length > 1) {
+        const cachedId = this.targetEndpoints.get(key)
+        const cachedEndpoint = cachedId ? endpoints.find((item) => item.instanceId === cachedId) : undefined
+        if (cachedEndpoint) {
+          try {
+            if (await this.probeEndpoint(target, cachedEndpoint, signal)) {
+              return connectLocalAgentHost(cachedEndpoint, signal)
+            }
+          } catch (error) {
+            const limit = agentHostSizeLimit(error)
+            if (limit) throw limit
+          }
+          this.targetEndpoints.delete(key)
+          const remaining = endpoints.filter((item) => item.instanceId !== cachedEndpoint.instanceId)
+          const endpoint = await this.resolveEndpoint(target, remaining, signal)
+          return connectLocalAgentHost(endpoint, signal)
+        }
+      }
       const endpoint = await this.resolveEndpoint(target, endpoints, signal)
       return connectLocalAgentHost(endpoint, signal)
     }, true)
@@ -1019,6 +1091,13 @@ export class AgentHostRegistry {
       }
     } finally {
       await probe.close()
+    }
+  }
+
+  wakeAll(): void {
+    if (this.closed) return
+    for (const connection of this.connections.values()) {
+      connection.wake()
     }
   }
 

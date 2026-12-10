@@ -57,6 +57,9 @@ export type MainToBackendControlMessage =
       readonly windowId: number
     }
   | {
+      readonly type: 'wake'
+    }
+  | {
       readonly type: 'main-call'
       readonly id: number
       readonly method:

@@ -52,6 +52,7 @@ export class BackendSupervisor {
   private stopping = false
   private nextCallId = 1
   private backendPid?: number
+  private lastWakeAt = 0
   private cachedUserProfile?: { expiresAt: number; value: LocalUserProfile | undefined }
   private readonly expectedExitChildren = new WeakSet<UtilityProcess>()
   private readonly pendingCalls = new Map<number, {
@@ -127,13 +128,33 @@ export class BackendSupervisor {
       void this.connectWindowPort(window, this.options.isMainWindow(window))
     }
 
+    const onWakeRequest = (event: IpcMainEvent) => {
+      if (this.stopping) return
+      try {
+        this.options.requireTrustedWindow(event as unknown as IpcMainInvokeEvent)
+      } catch {
+        return
+      }
+      this.notifyWake()
+    }
+
     ipcMain.on('backend-port:request', onPortRequest)
+    ipcMain.on('backend-port:wake', onWakeRequest)
 
     this.restoreIpcHooks = () => {
       ipcMain.handle = origHandle
       ipcMain.removeHandler = origRemove
       ipcMain.removeListener('backend-port:request', onPortRequest)
+      ipcMain.removeListener('backend-port:wake', onWakeRequest)
     }
+  }
+
+  notifyWake(): void {
+    if (this.stopping || !this.child) return
+    const now = Date.now()
+    if (now - this.lastWakeAt < 250) return
+    this.lastWakeAt = now
+    this.postToSpecificBackend(this.child, { type: 'wake' })
   }
 
   async start(): Promise<void> {

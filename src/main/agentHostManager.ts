@@ -229,6 +229,14 @@ export class AgentHostManager {
     this.closing.set(key, operation)
   }
 
+  wakeAll(): void {
+    if (this.closed) return
+    this.local.wakeAll()
+    for (const connection of this.remote.values()) {
+      connection.wake()
+    }
+  }
+
   async close(): Promise<void> {
     this.closed = true
     this.access.close()

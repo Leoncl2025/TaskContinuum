@@ -1173,9 +1173,30 @@ const PendingQueuedCard = memo(function PendingQueuedCard({
   )
 })
 
+type CachedModelList = Awaited<ReturnType<AgentHostBridge['models']>>
+const warmSessionProviders = new Map<string, string>()
+const warmOwnerProviderModels = new Map<string, CachedModelList>()
+
+function rememberWarmModelCatalog(ownerClientId: string, sessionId: string, models: CachedModelList): void {
+  const provider = models[0]?.provider
+  if (!provider || !models.length) return
+  const sessionKey = `${ownerClientId}:${sessionId}`
+  if (!warmSessionProviders.has(sessionKey) && warmSessionProviders.size >= 128) {
+    const oldest = warmSessionProviders.keys().next().value
+    if (oldest) warmSessionProviders.delete(oldest)
+  }
+  warmSessionProviders.set(sessionKey, provider)
+  const catalogKey = `${ownerClientId}:${provider}`
+  if (!warmOwnerProviderModels.has(catalogKey) && warmOwnerProviderModels.size >= 64) {
+    const oldest = warmOwnerProviderModels.keys().next().value
+    if (oldest) warmOwnerProviderModels.delete(oldest)
+  }
+  warmOwnerProviderModels.set(catalogKey, models)
+}
+
 interface OptimisticSubmission {
   readonly viewKey: string
-  readonly mode: 'send' | 'queue' | 'steer'
+  readonly mode: 'send' | 'queue' | 'steer' | 'presend'
   readonly id: string
   readonly text: string
   readonly images: ChatImageAttachment[]
@@ -1190,6 +1211,7 @@ const OptimisticUserTurn = memo(function OptimisticUserTurn({
   userProfile,
   aliases,
   localDevice,
+  statusLabel = 'Sending…',
 }: {
   readonly text: string
   readonly images: ChatImageAttachment[]
@@ -1198,6 +1220,7 @@ const OptimisticUserTurn = memo(function OptimisticUserTurn({
   readonly userProfile: UserProfileValue
   readonly aliases: Readonly<Record<string, string>>
   readonly localDevice?: { deviceId: string; machineName: string }
+  readonly statusLabel?: string
 }) {
   const resolvedActor = useMemo(
     () => resolveTurnActorName(
@@ -1245,7 +1268,7 @@ const OptimisticUserTurn = memo(function OptimisticUserTurn({
         <ChatImages images={images} />
       </article>
       <div className="message-turn-meta message-turn-meta-user">
-        <span>Sending…</span>
+        <span>{statusLabel}</span>
       </div>
     </div>
   )
@@ -1301,7 +1324,7 @@ const ChatTranscript = memo(function ChatTranscript({
     || view?.chat?.turns.some((turn) => turn.id === optimistic.id || turn.message._meta?.[SUBMISSION_META_KEY] === optimistic.id)
   ))
   const liveOptimistic = optimistic && !optimisticSettled ? optimistic : undefined
-  const optimisticSend = liveOptimistic?.mode === 'send' ? liveOptimistic : undefined
+  const optimisticSend = liveOptimistic?.mode === 'send' || liveOptimistic?.mode === 'presend' ? liveOptimistic : undefined
   const optimisticSteerItem = useMemo<PendingMessage | undefined>(
     () => !steering && liveOptimistic?.mode === 'steer'
       ? {
@@ -1364,6 +1387,7 @@ const ChatTranscript = memo(function ChatTranscript({
         userProfile={userProfile}
         aliases={aliases}
         localDevice={localDevice}
+        statusLabel={optimisticSend.mode === 'presend' ? 'Connecting & sending…' : 'Sending…'}
       />
     )}
     {hasPendingMessages && <section className="ahp-pending-messages" aria-label="Pending session messages">
@@ -1513,6 +1537,7 @@ interface AgentHostComposerProps {
   readonly shouldQueue: boolean
   readonly queueSupported: boolean
   readonly canSubmit: boolean
+  readonly canStageOnConnect: boolean
   readonly canQueue: boolean
   readonly canSteer: boolean
   readonly controlBusy: boolean
@@ -1538,6 +1563,7 @@ interface AgentHostComposerProps {
   readonly deliveryReview?: { id: string; status: 'checking' | 'not-found' | 'abandoning' | 'failed'; acknowledged: boolean; error?: string }
   readonly onDraftChange?: (draft: string) => void
   readonly onSubmitMessage: (rawDraft: string, trimmedDraft: string, images: ChatImageAttachment[]) => boolean
+  readonly onStageSendOnConnect: (rawDraft: string, trimmedDraft: string, images: ChatImageAttachment[]) => boolean
   readonly onSteerMessage: (rawDraft: string, trimmedDraft: string, images: ChatImageAttachment[]) => boolean
   readonly onScrollToBottom: () => void
   readonly onCancel: () => void
@@ -1567,6 +1593,7 @@ const AgentHostComposer = memo(function AgentHostComposer({
   shouldQueue,
   queueSupported,
   canSubmit,
+  canStageOnConnect,
   canQueue,
   canSteer,
   controlBusy,
@@ -1592,6 +1619,7 @@ const AgentHostComposer = memo(function AgentHostComposer({
   deliveryReview,
   onDraftChange,
   onSubmitMessage,
+  onStageSendOnConnect,
   onSteerMessage,
   onScrollToBottom,
   onCancel,
@@ -1752,18 +1780,26 @@ const AgentHostComposer = memo(function AgentHostComposer({
     flushDraftSyncNow('')
   }
 
-  function trySubmitSendOrQueue(): void {
+  function trySubmitSendOrQueue(allowStageOnConnect = false): void {
     const rawDraft = composerRef.current?.value ?? draftRef.current
     const trimmed = rawDraft.trim()
     if (!trimmed && !images.length) {
       onScrollToBottom()
       return
     }
-    if (!canSubmit || imageInput.isReading()) return
+    if (imageInput.isReading()) return
     const imagesSnapshot = images
-    if (!onSubmitMessage(rawDraft, trimmed, imagesSnapshot)) return
-    clearInputImmediately()
-    if (imagesSnapshot.length > 0) setImages([])
+    if (canSubmit) {
+      if (!onSubmitMessage(rawDraft, trimmed, imagesSnapshot)) return
+      clearInputImmediately()
+      if (imagesSnapshot.length > 0) setImages([])
+      return
+    }
+    if (allowStageOnConnect && canStageOnConnect) {
+      if (!onStageSendOnConnect(rawDraft, trimmed, imagesSnapshot)) return
+      clearInputImmediately()
+      if (imagesSnapshot.length > 0) setImages([])
+    }
   }
 
   function trySubmitSteer(): void {
@@ -1835,7 +1871,7 @@ const AgentHostComposer = memo(function AgentHostComposer({
             if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing && !isComposingRef.current) {
               event.preventDefault()
               if (hasActiveTurn && !canQueue && canSteer) trySubmitSteer()
-              else trySubmitSendOrQueue()
+              else trySubmitSendOrQueue(true)
             }
           }}
         />
@@ -1935,17 +1971,34 @@ export const AgentHostPanel = memo(function AgentHostPanel({ task, workspace, ta
   const currentCatalog = catalog?.key === catalogKey ? catalog : undefined
   const loadedCatalogKeyRef = useRef<string | undefined>(undefined)
   const watchId = watch?.key === watchKey ? watch.id : undefined
-  const models = currentCatalog?.models ?? EMPTY_MODELS
-  const modelId = selection?.key === key ? selection.id : ''
-  const selectedModel = models.find((model) => model.id === modelId && model.provider === selection?.provider)
+  const warmProviderHint = warmSessionProviders.get(`${clientId}:${sessionId}`) ?? inferAgentHostProvider(sessionId, view?.provider)
+  const warmModels = !currentCatalog && revision === 0 && !error && view?.state !== 'offline'
+    ? warmOwnerProviderModels.get(`${clientId}:${warmProviderHint}`)
+    : undefined
+  const models = currentCatalog?.models ?? warmModels ?? EMPTY_MODELS
+  const seededSelection = useMemo(() => {
+    if (selection?.key === key) return selection
+    const warmProv = warmModels?.[0]?.provider
+    if (!warmProv) return undefined
+    const saved = readModelPreference(clientId, warmProv)
+    return {
+      key,
+      provider: warmProv,
+      id: saved.model?.id ?? '',
+      config: saved.model?.config,
+      preferenceError: saved.error,
+    }
+  }, [selection, key, warmModels, clientId])
+  const modelId = seededSelection?.key === key ? seededSelection.id : ''
+  const selectedModel = models.find((model) => model.id === modelId && model.provider === seededSelection?.provider)
   const modelReady = Boolean(selectedModel)
-  const config = selection?.key === key ? selection.config ?? EMPTY_MODEL_CONFIG : EMPTY_MODEL_CONFIG
+  const config = seededSelection?.key === key ? seededSelection.config ?? EMPTY_MODEL_CONFIG : EMPTY_MODEL_CONFIG
   const configErrors = useMemo(() => {
     if (!selectedModel) return EMPTY_CONFIG_ERRORS
     const errs = modelConfigErrors(selectedModel.configSchema, config)
     return errs.length ? errs : EMPTY_CONFIG_ERRORS
   }, [selectedModel, config])
-  const preferenceError = selection?.key === key ? selection.preferenceError : undefined
+  const preferenceError = seededSelection?.key === key ? seededSelection.preferenceError : undefined
   const operating = useRef(false)
   const mounted = useRef(false)
   const following = useRef(true)
@@ -1956,6 +2009,13 @@ export const AgentHostPanel = memo(function AgentHostPanel({ task, workspace, ta
   const historyRequest = useRef<string | undefined>(undefined)
   const historyAnchor = useRef<{ key: string; turnId?: string; offset: number; top: number; height: number; count: number } | undefined>(undefined)
   const attempted = useRef<{ id: string; text: string; draft: string; rawDraft: string; images: ChatImageAttachment[] } | undefined>(undefined)
+  const stagedOnConnectRef = useRef<{
+    viewKey: string
+    id: string
+    rawDraft: string
+    trimmedDraft: string
+    images: ChatImageAttachment[]
+  } | undefined>(undefined)
   const firstMessageSent = useRef(false)
   useEffect(() => {
     mounted.current = true
@@ -1979,6 +2039,9 @@ export const AgentHostPanel = memo(function AgentHostPanel({ task, workspace, ta
       let failed = false
       void bridge.models(selected).then((models) => {
         loadedModels = true
+        if (models.length > 0) {
+          rememberWarmModelCatalog(clientId, sessionId, models)
+        }
         if (active) {
           if (models.length > 0) loadedCatalogKeyRef.current = catalogKey
           else if (loadedCatalogKeyRef.current === catalogKey) loadedCatalogKeyRef.current = undefined
@@ -1994,6 +2057,7 @@ export const AgentHostPanel = memo(function AgentHostPanel({ task, workspace, ta
       }).catch((failure: unknown) => {
         failed = true
         loadedModels = false
+        warmOwnerProviderModels.delete(`${clientId}:${warmSessionProviders.get(`${clientId}:${sessionId}`) ?? inferAgentHostProvider(sessionId)}`)
         if (loadedCatalogKeyRef.current === catalogKey) loadedCatalogKeyRef.current = undefined
         if (active) setCatalog({ key: catalogKey, models: [], error: failure instanceof Error ? failure.message : 'The owner model catalog is unavailable. Reconnect to retry.' })
       }).finally(() => {
@@ -2193,6 +2257,16 @@ export const AgentHostPanel = memo(function AgentHostPanel({ task, workspace, ta
   const canSendImmediate = Boolean(bridge && watchId && modelReady && !configErrors.length && !busy && !pending && !activeTurn && queuedCount === 0 && !viewReadOnly && (view?.canSend || view?.state === 'offline'))
   const canQueue = Boolean(bridge?.queue && queueSupported && watchId && modelReady && !configErrors.length && !busy && !pending && shouldQueue && !viewReadOnly && viewConnected && queuedCount < MAX_QUEUED_CHAT_MESSAGES)
   const canSubmit = shouldQueue ? canQueue : canSendImmediate
+  const canStageOnConnect = Boolean(
+    bridge
+    && !busy
+    && !pending
+    && !viewReadOnly
+    && !error
+    && !currentCatalog?.error
+    && !configErrors.length
+    && (!view || view.state === 'connecting' || (view.state === 'connected' && !currentCatalog)),
+  )
   const canRemoveQueued = Boolean(bridge?.removeQueued && queueSupported && watchId && !busy && !pending && !viewReadOnly && viewConnected)
   const canSteer = Boolean(bridge?.steer && watchId && activeTurnId && !busy && !viewReadOnly && viewConnected)
   const firstModelProvider = models[0]?.provider
@@ -2204,18 +2278,16 @@ export const AgentHostPanel = memo(function AgentHostPanel({ task, workspace, ta
     const preferenceError = saveModelPreference(clientId, firstModelProvider, id ? { id, ...(nextConfig ? { config: nextConfig } : {}) } : undefined)
     setSelection({ key, provider: firstModelProvider, id, config: nextConfig, preferenceError })
   }, [firstModelProvider, clientId, key])
-  const handleSubmitMessage = useCallback((rawDraft: string, trimmedDraft: string, sentImages: ChatImageAttachment[]): boolean => {
-    const queueMode = shouldQueue
-    if (!(queueMode ? canQueue : canSendImmediate) || !bridge || operating.current || (!trimmedDraft && !sentImages.length)) return false
-    const requestViewKey = viewKey
-    const requestTarget = stableTarget
-    const modelSelection = { id: modelId, ...(Object.keys(config).length ? { config } : {}) }
-    const command = { id: crypto.randomUUID(), text: trimmedDraft, draft: trimmedDraft, rawDraft, images: sentImages }
-    operating.current = true
-    scrollToBottomAndFollow()
-    setSending(true)
-    setError(undefined)
-    setRemoveError(undefined)
+
+  const dispatchAuthoritativeSubmission = useCallback((
+    command: { id: string; text: string; draft: string; rawDraft: string; images: ChatImageAttachment[] },
+    queueMode: boolean,
+    requestViewKey: string,
+    requestTarget: AgentHostTarget,
+    modelSelection: { id: string; config?: ModelConfig },
+    emptyBeforeSend: boolean,
+  ) => {
+    if (!bridge) return
     setOptimistic({
       viewKey: requestViewKey,
       mode: queueMode ? 'queue' : 'send',
@@ -2227,7 +2299,7 @@ export const AgentHostPanel = memo(function AgentHostPanel({ task, workspace, ta
     attempted.current = command
     void (async () => {
       try {
-        if (!queueMode && prepareFirstMessage && !firstMessageSent.current && isEmptyChat) {
+        if (!queueMode && prepareFirstMessage && !firstMessageSent.current && emptyBeforeSend) {
           command.text = await prepareFirstMessage(command.draft)
           if (!mounted.current) {
             if (currentViewKeyRef.current === requestViewKey) {
@@ -2258,8 +2330,125 @@ export const AgentHostPanel = memo(function AgentHostPanel({ task, workspace, ta
         setSending(false)
       }
     })()
+  }, [bridge, prepareFirstMessage, dispatchComposerCommand, confirmSubmission])
+
+  const handleSubmitMessage = useCallback((rawDraft: string, trimmedDraft: string, sentImages: ChatImageAttachment[]): boolean => {
+    const queueMode = shouldQueue
+    if (!(queueMode ? canQueue : canSendImmediate) || !bridge || operating.current || (!trimmedDraft && !sentImages.length)) return false
+    const requestViewKey = viewKey
+    const requestTarget = stableTarget
+    const modelSelection = { id: modelId, ...(Object.keys(config).length ? { config } : {}) }
+    const command = { id: crypto.randomUUID(), text: trimmedDraft, draft: trimmedDraft, rawDraft, images: sentImages }
+    operating.current = true
+    scrollToBottomAndFollow()
+    setSending(true)
+    setError(undefined)
+    setRemoveError(undefined)
+    dispatchAuthoritativeSubmission(command, queueMode, requestViewKey, requestTarget, modelSelection, isEmptyChat)
     return true
-  }, [shouldQueue, canQueue, canSendImmediate, bridge, viewKey, stableTarget, modelId, config, prepareFirstMessage, isEmptyChat, dispatchComposerCommand, confirmSubmission, scrollToBottomAndFollow])
+  }, [shouldQueue, canQueue, canSendImmediate, bridge, viewKey, stableTarget, modelId, config, isEmptyChat, scrollToBottomAndFollow, dispatchAuthoritativeSubmission])
+
+  const handleStageSendOnConnect = useCallback((rawDraft: string, trimmedDraft: string, sentImages: ChatImageAttachment[]): boolean => {
+    if (!canStageOnConnect || !bridge || operating.current || (!trimmedDraft && !sentImages.length)) return false
+    const id = crypto.randomUUID()
+    const provisionalModel = modelId ? { id: modelId, ...(Object.keys(config).length ? { config } : {}) } : undefined
+    stagedOnConnectRef.current = {
+      viewKey,
+      id,
+      rawDraft,
+      trimmedDraft,
+      images: sentImages,
+    }
+    operating.current = true
+    scrollToBottomAndFollow()
+    setSending(true)
+    setError(undefined)
+    setRemoveError(undefined)
+    setOptimistic({
+      viewKey,
+      mode: 'presend',
+      id,
+      text: trimmedDraft,
+      images: sentImages,
+      ...(provisionalModel ? { model: provisionalModel } : {}),
+    })
+    return true
+  }, [canStageOnConnect, bridge, viewKey, modelId, config, scrollToBottomAndFollow])
+
+  useEffect(() => {
+    const staged = stagedOnConnectRef.current
+    if (!staged) return
+    const abortAndRestore = (notice?: string) => {
+      stagedOnConnectRef.current = undefined
+      operating.current = false
+      setSending(false)
+      setOptimistic((current) => current?.id === staged.id ? undefined : current)
+      if (currentViewKeyRef.current === staged.viewKey) {
+        dispatchComposerCommand({ kind: 'restore-failed', rawDraft: staged.rawDraft, images: staged.images })
+      }
+      if (notice) setError(notice)
+    }
+    if (staged.viewKey !== viewKey) {
+      abortAndRestore()
+      return
+    }
+    if (error || currentCatalog?.error) {
+      abortAndRestore()
+      return
+    }
+    if (view?.state === 'offline' || view?.readOnly || view?.pendingTurn) {
+      abortAndRestore(view.readOnly
+        ? 'This chat is read-only; your message was not sent.'
+        : view.pendingTurn
+          ? 'Resolve the previous uncertain delivery before sending.'
+          : 'Agent Host disconnected before sending; your message was restored.')
+      return
+    }
+    if (!watchId || view?.state !== 'connected' || !currentCatalog) {
+      return
+    }
+    if (!modelId || !modelReady || configErrors.length > 0) {
+      abortAndRestore(!modelId
+        ? 'Choose a model below before sending; your draft was restored.'
+        : 'The selected model or options are unavailable; your draft was restored.')
+      return
+    }
+    const queueMode = Boolean(view.chat?.activeTurn || (view.chat?.queuedMessages?.length ?? 0) > 0)
+    if (!queueMode && !view.canSend) {
+      abortAndRestore('The owner chat has an unsent draft or cannot accept a message right now; your draft was restored.')
+      return
+    }
+    if (queueMode && !(bridge?.queue && queueSupported && (view.chat?.queuedMessages?.length ?? 0) < MAX_QUEUED_CHAT_MESSAGES)) {
+      abortAndRestore('Queueing is unavailable or full for this session; your draft was restored.')
+      return
+    }
+    stagedOnConnectRef.current = undefined
+    const modelSelection = { id: modelId, ...(Object.keys(config).length ? { config } : {}) }
+    const command = {
+      id: staged.id,
+      text: staged.trimmedDraft,
+      draft: staged.trimmedDraft,
+      rawDraft: staged.rawDraft,
+      images: staged.images,
+    }
+    const emptyBeforeSend = !view.chat?.turns.length && !view.chat?.activeTurn && !(view.chat?.queuedMessages?.length)
+    dispatchAuthoritativeSubmission(command, queueMode, staged.viewKey, stableTarget, modelSelection, emptyBeforeSend)
+  }, [
+    view,
+    currentCatalog,
+    error,
+    watchId,
+    modelId,
+    modelReady,
+    config,
+    configErrors,
+    queueSupported,
+    viewKey,
+    bridge,
+    stableTarget,
+    dispatchAuthoritativeSubmission,
+    dispatchComposerCommand,
+  ])
   const hasRemoveQueued = Boolean(bridge?.removeQueued && queueSupported)
   const handleRemoveQueued = useCallback((queuedId: string) => {
     if (!bridge?.removeQueued || !queueSupported || !watchId || viewReadOnly || !viewConnected || operating.current) return
@@ -2404,7 +2593,7 @@ export const AgentHostPanel = memo(function AgentHostPanel({ task, workspace, ta
   const catalogError = currentCatalog?.error !== connectionError ? currentCatalog?.error : undefined
   const historyFailure = view?.history?.error ?? (historyLoadError?.key === watchKey ? historyLoadError.message : undefined)
   const stateLabel = !bridge ? 'Desktop update required' : !view && (error || currentCatalog?.error) ? 'Connection failed' : !view || view.state === 'connecting' ? view?.historyTransfer ? historyTransferLabel(view.historyTransfer) : 'Connecting...' : view.state === 'offline' ? 'Offline history' : pending ? 'Delivery pending' : activeTurn ? 'Agent responding' : historyBusy ? 'Loading earlier history...' : view.readOnly ? 'Read only' : 'Connected'
-  const modelStatus = !bridge ? 'Desktop update required.' : view?.state !== 'connected' ? undefined : !currentCatalog ? 'Loading models from the owner Host...' : currentCatalog.error ? undefined : !modelId ? 'Choose a model below to enable sending.' : !modelReady ? 'The selected model is unavailable. Choose another model or retry loading models.' : undefined
+  const modelStatus = !bridge ? 'Desktop update required.' : view?.state !== 'connected' ? undefined : !currentCatalog && !warmModels ? 'Loading models from the owner Host...' : currentCatalog?.error ? undefined : !modelId ? 'Choose a model below to enable sending.' : !modelReady ? 'The selected model is unavailable. Choose another model or retry loading models.' : undefined
   const liveHostTitle = view && agentHostKey(view.target) === key ? hostViewTitle(view) : undefined
   const displayTitle = customTitle || liveHostTitle || cachedTitle || 'Original Host chat'
   const editingTitle = editingTitleKey === key
@@ -2566,6 +2755,7 @@ export const AgentHostPanel = memo(function AgentHostPanel({ task, workspace, ta
       shouldQueue={shouldQueue}
       queueSupported={queueSupported}
       canSubmit={canSubmit}
+      canStageOnConnect={canStageOnConnect}
       canQueue={canQueue}
       canSteer={Boolean(canSteer)}
       controlBusy={controlBusy}
@@ -2573,7 +2763,7 @@ export const AgentHostPanel = memo(function AgentHostPanel({ task, workspace, ta
       pending={pending}
       readOnly={viewReadOnly}
       connected={viewConnected}
-      hasCatalog={Boolean(currentCatalog)}
+      hasCatalog={Boolean(currentCatalog || warmModels)}
       models={models}
       modelId={modelId}
       selectedModel={selectedModel}
@@ -2591,6 +2781,7 @@ export const AgentHostPanel = memo(function AgentHostPanel({ task, workspace, ta
       deliveryReview={deliveryReview}
       onDraftChange={onDraftChange}
       onSubmitMessage={handleSubmitMessage}
+      onStageSendOnConnect={handleStageSendOnConnect}
       onSteerMessage={handleSteerMessage}
       onScrollToBottom={scrollToBottomAndFollow}
       onCancel={handleCancel}

@@ -268,6 +268,16 @@ export class VSCodeDeviceClient {
     await this.disconnect(root, id)
     await this.update(() => { this.peers = this.peers.filter((item) => item !== peer) })
   }
+  wake(): void {
+    if (this.closed) return
+    this.retry.clear()
+    for (const peer of this.peers) {
+      if (peer.enabled && !this.active.has(peer.id) && !this.connecting.has(peer.id) && Date.parse(peer.invitation.expiresAt) > Date.now()) {
+        void this.ensure(peer).catch(() => undefined)
+      }
+    }
+  }
+
   async agentHostSessions(root: string): Promise<{ sessions: AgentHostSession[]; warnings: string[] }> {
     await this.load()
     const canonical = await this.root(root)
@@ -280,6 +290,7 @@ export class VSCodeDeviceClient {
         const pending = this.connecting.get(peer.id)
         if (pending) await abortable(pending, deadline)
         if (!this.active.has(peer.id)) {
+          this.retry.delete(peer.id)
           const warming = this.ensure(peer)
           void warming.catch(() => undefined)
           await abortable(warming, deadline)
@@ -345,6 +356,7 @@ export class VSCodeDeviceClient {
     const pending = this.connecting.get(peer.id)
     if (pending) await abortable(pending, connectDeadline)
     if (!this.active.has(peer.id)) {
+      this.retry.delete(peer.id)
       const warming = this.ensure(peer)
       void warming.catch(() => undefined)
       await abortable(warming, connectDeadline)
@@ -380,6 +392,7 @@ export class VSCodeDeviceClient {
     const pending = this.connecting.get(peer.id)
     if (pending) await abortable(pending, connectDeadline)
     if (!this.active.has(peer.id)) {
+      this.retry.delete(peer.id)
       const warming = this.ensure(peer)
       void warming.catch(() => undefined)
       await abortable(warming, connectDeadline)
@@ -521,7 +534,10 @@ export class VSCodeDeviceClient {
     }
     await this.validateRecipient(peer.invitation)
     await this.connecting.get(peer.id)
-    if (!this.active.has(peer.id)) await this.ensure(peer)
+    if (!this.active.has(peer.id)) {
+      this.retry.delete(peer.id)
+      await this.ensure(peer)
+    }
     const active = this.active.get(peer.id)
     this.currentPeer(peer, active)
     const result = await fileDeviceRequest(active.tunnel.port, peer.invitation.port, peer.invitation.token, route, body, AbortSignal.any([signal, active.abort.signal]))

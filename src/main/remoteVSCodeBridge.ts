@@ -185,6 +185,12 @@ export function registerRemoteVSCodeBridge<W extends BackendWindowHandle = Backe
   })
   let closing: Promise<void> | undefined
   return { agentHosts, gitSync, filesReady, chatLinks, nativeTools, groupSessions,
+    wake: () => {
+      tunnels.wake()
+      devices.wake()
+      gitSync.wake()
+      agentHosts.wakeAll()
+    },
     hasActiveWork: () => agentHosts.hasActiveWork || host.hasActiveWork || files.hasActiveWork || fileSource.hasActiveWork || collaboration.hasActiveWork || groupSessions.hasActiveWork,
     close: () => closing ??= (async () => {
       const safeClose = async (label: string, step: () => Promise<unknown> | void): Promise<void> => {
