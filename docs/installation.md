@@ -6,7 +6,20 @@ Task Continuum connects your **local machine** to **VS Code Copilot** sessions r
 
 **Self-contained:** No relay or backend server needed—uses only your private GitHub EMU repo and Microsoft Dev Tunnel.
 
-> **Where to run each step:** Complete **Steps 1–6** on your **Dev Box**, then complete **Step 7** on your **local machine**.
+## Contents
+
+- **Setup on both machines (Dev Box + local machine)**
+  - [Prerequisites](#prerequisites)
+  - [Install Task Continuum](#install-task-continuum)
+- **Configure on your Dev Box (Steps 1–6)**
+  - [1. Create the task repository](#1-create-the-task-repository)
+  - [2. Create the GitHub repository](#2-create-the-github-repository)
+  - [3. Paste the repository URL](#3-paste-the-repository-url)
+  - [4. Push from PowerShell](#4-push-from-powershell)
+  - [5. Set up connections](#5-set-up-connections)
+  - [6. Link to your session](#6-link-to-your-session)
+- **Connect from your local machine (Step 7)**
+  - [7. Connect your local machine to the Dev Box](#7-connect-your-local-machine-to-the-dev-box) ([Verify the connection](#verify-the-connection))
 
 ## Prerequisites
 
