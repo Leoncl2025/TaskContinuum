@@ -1,12 +1,13 @@
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
-import { createConnection } from 'node:net'
+import { createConnection, createServer as createNetServer } from 'node:net'
 import { createHash, randomUUID } from 'node:crypto'
 import { access, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { WorkspaceSyncService } from '../src/main/remoteConfig/service'
 import type { WorkspaceSyncOptions } from '../src/main/remoteConfig/service'
+import { PeerControlServer } from '../src/main/remoteConfig/peerControl'
 import { newSshKeyPair, openSessionSshBridge, startSessionSshHost } from '../src/main/devTunnel/sessionSsh'
 import { VSCodeDeviceHost } from '../src/main/vscodeDeviceHost'
 import { VSCodeDeviceClient } from '../src/main/vscodeDeviceClient'
@@ -919,3 +920,74 @@ it('serves repeated activeStatus and readRepositorySessionLinks polls from memor
   }
   expect(performance.now() - started).toBeLessThan(200)
 }, 60000)
+
+it('recovers when persisted runtime.json controlPort fails with EADDRINUSE or EACCES on restart and republishes updated routes', async () => {
+  const { peers } = await fixture(2)
+  const [a, b] = peers
+  await a.service.enable(a.folder)
+  const target = {
+    sessionId: 'copilotcli:/port-recovery-session',
+    chatId: 'ahp-chat:/port-recovery-chat',
+    owner: { clientId: a.identity.clientId, machineName: a.identity.machineName },
+  }
+  const initial = await readRepositorySessionLinks(a.folder)
+  const linked = await updateRepositoryAgentHostLink(a.folder, 'T-0001', target, initial.revision)
+  await recordLocalLink(a.data, a.folder, 'T-0001', linked.document.bindings['T-0001'], target.owner)
+  await b.service.enable(b.folder)
+  await settle(peers)
+
+  const syncSubdir = (await readdir(join(a.data, 'workspace-sync')))[0]
+  const runtimePath = join(a.data, 'workspace-sync', syncSubdir, 'runtime.json')
+  const blocker = createNetServer((socket) => socket.destroy())
+  cleanup.push(async () => {
+    await new Promise<void>((resolve) => { if (blocker.listening) blocker.close(() => resolve()); else resolve() })
+  })
+
+  // 1. Restart with EADDRINUSE on persisted controlPort
+  const stalePort1 = (JSON.parse(await readFile(runtimePath, 'utf8')) as { controlPort: number }).controlPort
+  await a.service.close()
+  await new Promise<void>((resolve) => blocker.listen(stalePort1, '127.0.0.1', resolve))
+
+  a.service = await a.restart()
+  await a.service.restore()
+  expect((await readRepositorySessionLinks(a.folder)).document.bindings['T-0001']).toEqual([{ provider: 'agent-host', ...target }])
+  const rotatedPort1 = (JSON.parse(await readFile(runtimePath, 'utf8')) as { controlPort: number }).controlPort
+  expect(rotatedPort1).not.toBe(stalePort1)
+  a.service.startRestored()
+  await settle(peers)
+
+  // 2. Restart with Windows excludedportrange EACCES on the newly persisted controlPort
+  await a.service.close()
+  const originalStart = PeerControlServer.prototype.start
+  let failedOnce = false
+  const startSpy = vi.spyOn(PeerControlServer.prototype, 'start').mockImplementation(async function (this: PeerControlServer) {
+    if (!failedOnce && Reflect.get(this, 'listenPort') === rotatedPort1) {
+      failedOnce = true
+      throw Object.assign(new Error(`listen EACCES: permission denied 127.0.0.1:${rotatedPort1}`), { code: 'EACCES' })
+    }
+    return originalStart.call(this)
+  })
+
+  try {
+    a.service = await a.restart()
+    await a.service.restore()
+    expect(failedOnce).toBe(true)
+    expect((await readRepositorySessionLinks(a.folder)).document.bindings['T-0001']).toEqual([{ provider: 'agent-host', ...target }])
+    const rotatedPort2 = (JSON.parse(await readFile(runtimePath, 'utf8')) as { controlPort: number }).controlPort
+    expect(rotatedPort2).not.toBe(rotatedPort1)
+
+    a.service.startRestored()
+    await settle(peers)
+
+    const records = await readRecords(a.folder)
+    const publishedDevice = records.filter((record) => record.kind === 'device'
+      && record.payload.action === 'publish'
+      && record.payload.deviceId === a.identity.clientId)
+    expect(publishedDevice.some((record) => record.payload.action === 'publish' && record.payload.routes[0]?.controlPort === rotatedPort1)).toBe(true)
+    expect(publishedDevice.some((record) => record.payload.action === 'publish' && record.payload.routes[0]?.controlPort === rotatedPort2)).toBe(true)
+    expect((await a.service.status(a.folder)).peers).toEqual([expect.objectContaining({ deviceId: b.identity.clientId, state: 'linked' })])
+    expect((await b.service.status(b.folder)).peers).toEqual([expect.objectContaining({ deviceId: a.identity.clientId, state: 'linked' })])
+  } finally {
+    startSpy.mockRestore()
+  }
+}, 300000)

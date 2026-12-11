@@ -143,7 +143,7 @@ export function registerRemoteVSCodeBridge<W extends BackendWindowHandle = Backe
       for (const pair of pairs) tunnels.authorize(pair, pair.publicKey, port)
     }
     await gitSync.restoreControlGrants()
-  })).then(() => gitSync.startRestored())
+  }, () => gitSync.reconcilePublishedEndpoint())).then(() => gitSync.startRestored())
   void recovery.catch((error: unknown) => console.error('Automatic workspace recovery failed:', error instanceof Error ? error.message : 'Invalid saved state'))
   const id = (value: unknown) => z.uuid().parse(value)
   function handle(channel: string, action: (window: W, ...values: unknown[]) => unknown): void {

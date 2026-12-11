@@ -2,7 +2,8 @@
 import { mkdtemp, mkdir, writeFile, readFile, rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import { randomBytes, randomUUID } from 'node:crypto'
-import { request } from 'node:http'
+import { createServer, request } from 'node:http'
+import { Server as NetServer } from 'node:net'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { VSCodeDeviceHost } from '../src/main/vscodeDeviceHost'
 import { newSshKeyPair } from '../src/main/devTunnel/sessionSsh'
@@ -180,5 +181,46 @@ describe('device-scoped native Agent Host gateway', () => {
     await expect(invalid.ownerId()).rejects.toThrow('not replaced')
     expect(await readFile(file, 'utf8')).toBe('{"encrypted":"not-readable"}')
     await invalid.close()
+  })
+
+  it.each(['EADDRINUSE', 'EACCES'] as const)('falls back to a fresh loopback port when persisted state.port fails with %s', async (code) => {
+    const root = await mkdtemp(join(process.cwd(), '.test-ah-device-port-fallback-'))
+    let host = new VSCodeDeviceHost(root, protector)
+    const blocker = createServer()
+    cleanup.push(async () => {
+      await host.close()
+      await new Promise<void>((resolve) => { if (blocker.listening) blocker.close(() => resolve()); else resolve() })
+      await rm(root, { recursive: true, force: true })
+    })
+    const pair = await host.pair({ clientId: randomUUID(), username: 'Alice', machineName: 'Client-A' }, newSshKeyPair().publicKey)
+    const initialPort = await host.start()
+    await host.close()
+
+    let listenSpy: ReturnType<typeof vi.spyOn> | undefined
+    if (code === 'EADDRINUSE') {
+      await new Promise<void>((resolve) => blocker.listen(initialPort, '127.0.0.1', resolve))
+    } else {
+      const originalListen = NetServer.prototype.listen
+      listenSpy = vi.spyOn(NetServer.prototype, 'listen').mockImplementation(function (this: NetServer, ...args: unknown[]) {
+        if (args[0] === initialPort) {
+          queueMicrotask(() => {
+            this.emit('error', Object.assign(new Error(`listen EACCES: permission denied 127.0.0.1:${initialPort}`), { code: 'EACCES' }))
+          })
+          return this
+        }
+        return Reflect.apply(originalListen, this, args)
+      })
+    }
+
+    try {
+      host = new VSCodeDeviceHost(root, protector)
+      const rotatedPort = await host.start()
+      expect(rotatedPort).not.toBe(initialPort)
+      expect(await deviceRequest(rotatedPort, rotatedPort, pair.token, '/device/identity', {}, AbortSignal.timeout(2000))).toMatchObject({ deviceId: pair.id })
+      const stored = JSON.parse(protector.decrypt(Buffer.from(JSON.parse(await readFile(join(root, 'remote-vscode-device-host.json'), 'utf8')).encrypted, 'base64')))
+      expect(stored.port).toBe(rotatedPort)
+    } finally {
+      listenSpy?.mockRestore()
+    }
   })
 })

@@ -400,3 +400,189 @@ it('refreshes a rotated private pairing token via metadata link when reconnectOw
     headers: expect.objectContaining({ Authorization: `Bearer ${rotatedToken}` }),
   }), expect.any(AbortSignal))
 })
+
+it('refreshes a cached invitation via metadata link without dialing the stale tunnel when the owner sshPort rotated', fixtureOptions, async () => {
+  const f = await fixture(true)
+  const updatedSshPort = f.b.route.sshPort + 500
+  await appendRecord(f.recordsRoot, await f.record({
+    kind: 'device',
+    parents: [f.identities[1].operationId],
+    payload: {
+      ...(f.identities[1].payload.action === 'publish' ? f.identities[1].payload : (() => { throw new Error('Expected publish') })()),
+      routes: [{ ...f.b.route, sshPort: updatedSshPort }],
+    },
+  }))
+  const latestRecords = await readRecords(f.recordsRoot)
+  const latestB = latestRecords.find((item) => item.kind === 'device' && item.payload.deviceId === f.b.identity.clientId && item.operationId !== f.identities[1].operationId)!
+  const previousGrant = f.grants[0]
+  if (previousGrant.kind !== 'invitation' || previousGrant.payload.action !== 'grant') throw new Error('Expected grant')
+  await appendRecord(f.recordsRoot, await f.record({
+    kind: 'invitation',
+    parents: [previousGrant.operationId],
+    payload: {
+      ...previousGrant.payload,
+      issuerIdentityRef: latestB.operationId,
+      routeRef: { identityRef: latestB.operationId, routeIndex: 0 },
+    },
+  }))
+  await f.service.status(f.root)
+  const sshRotatedInvitation = {
+    ...f.invitations[0],
+    devTunnel: { ...f.invitations[0].devTunnel, sshPort: updatedSshPort },
+  }
+  f.link.mockResolvedValue(sshRotatedInvitation)
+  expect(await f.devices.agentHostTransport(f.root, f.target, new AbortController().signal)).toBe(f.socket)
+  expect(f.link).toHaveBeenCalledOnce()
+  expect(f.transport).toHaveBeenCalledOnce()
+  expect(f.transport).toHaveBeenCalledWith(
+    expect.objectContaining({ devTunnel: expect.objectContaining({ sshPort: updatedSshPort }) }),
+    expect.any(AbortSignal),
+  )
+})
+
+it('refreshes a cached invitation via metadata link when the owner device gateway port rotated (cold and warm >10s)', fixtureOptions, async () => {
+  const f = await fixture(true)
+  // Establish an active warm connection first
+  expect(await f.devices.agentHostTransport(f.root, f.target, new AbortController().signal)).toBe(f.socket)
+  expect(f.link).not.toHaveBeenCalled()
+
+  // Advance past the 10s identity refresh threshold while the owner rotates its VSCodeDeviceHost.port
+  const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 15_000)
+  try {
+    const rotatedGatewayPort = f.invitations[0].port + 700
+    const portRotatedInvitation = { ...f.invitations[0], port: rotatedGatewayPort }
+    f.link.mockResolvedValue(portRotatedInvitation)
+    f.requests.mockImplementation(async (_localBridgePort, remotePort) => {
+      if (remotePort !== rotatedGatewayPort) {
+        throw Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' })
+      }
+      return { ownerId: portRotatedInvitation.ownerId, deviceId: portRotatedInvitation.id }
+    })
+    expect(await f.devices.agentHostTransport(f.root, f.target, new AbortController().signal)).toBe(f.socket)
+    expect(f.link).toHaveBeenCalledOnce()
+    expect(f.requests.mock.calls.at(-1)?.[1]).toBe(rotatedGatewayPort)
+  } finally {
+    nowSpy.mockRestore()
+  }
+})
+
+it('syncs updated route from Git and connects without disabling the owner when cached controlPort/sshPort is stale', fixtureOptions, async () => {
+  const f = await fixture(true)
+  const rotatedControlPort = f.b.route.controlPort + 900
+  const rotatedSshPort = f.b.route.sshPort + 900
+  const rotatedInvitation = {
+    ...f.invitations[0],
+    devTunnel: { ...f.invitations[0].devTunnel, sshPort: rotatedSshPort },
+  }
+  f.requests.mockImplementation(async () => {
+    if (!f.link.mock.calls.some((call) => call[0].targetPort === rotatedControlPort)) {
+      throw Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' })
+    }
+    return { ownerId: rotatedInvitation.ownerId, deviceId: rotatedInvitation.id }
+  })
+  f.link.mockImplementation(async (options) => {
+    if (options.targetPort !== rotatedControlPort) {
+      throw new peerControl.PeerControlError('transport-failed')
+    }
+    return rotatedInvitation
+  })
+  let syncedOnce = false
+  f.sync.mockImplementation(async (_files, options) => {
+    if (!syncedOnce) {
+      syncedOnce = true
+      const updatedDevice = await f.record({
+        kind: 'device',
+        parents: [f.identities[1].operationId],
+        payload: {
+          ...(f.identities[1].payload.action === 'publish' ? f.identities[1].payload : (() => { throw new Error('Expected publish') })()),
+          routes: [{ ...f.b.route, sshPort: rotatedSshPort, controlPort: rotatedControlPort }],
+        },
+      })
+      const previousGrant = f.grants[0]
+      if (previousGrant.kind !== 'invitation' || previousGrant.payload.action !== 'grant') throw new Error('Expected grant')
+      const updatedGrant = await f.record({
+        kind: 'invitation',
+        parents: [previousGrant.operationId],
+        payload: {
+          ...previousGrant.payload,
+          grantId: randomUUID(),
+          issuerIdentityRef: updatedDevice.operationId,
+          routeRef: { identityRef: updatedDevice.operationId, routeIndex: 0 },
+        },
+      })
+      await appendRecord(f.root, updatedDevice)
+      await appendRecord(f.root, updatedGrant)
+    }
+    await options?.validateReplica?.(f.root)
+    return { pushed: false, head: 'rotated-head', publishedPaths: [], attempts: 1 }
+  })
+
+  // Exercise the real post-startup flow where startRestored() kicks off background PeerLinks against the stale cache first
+  f.service.startRestored()
+  await vi.waitFor(() => expect(f.link).toHaveBeenCalled(), { timeout: 5000 })
+
+  expect(await f.devices.agentHostTransport(f.root, f.target, new AbortController().signal)).toBe(f.socket)
+  expect(f.sync).toHaveBeenCalled()
+  expect(f.link.mock.calls.some((call) => call[0].targetPort === rotatedControlPort)).toBe(true)
+  expect(await f.devices.ownerConnected(f.root, f.target.owner.clientId)).toBe(true)
+})
+
+it('preserves in-flight agentHostTransport when background preserveReadiness import runs mid-reconnect (identical or port-rotated)', fixtureOptions, async () => {
+  for (const mode of ['identical', 'port-rotated'] as const) {
+    const f = await fixture(true)
+    const transportGate = deferred()
+    const rotatedPort = f.invitations[0].port + 555
+    const nextInvitation = mode === 'identical' ? f.invitations[0] : { ...f.invitations[0], port: rotatedPort }
+    f.link.mockResolvedValue(nextInvitation)
+    let firstDial = true
+    f.transport.mockImplementation(async () => {
+      if (firstDial) {
+        firstDial = false
+        await transportGate.promise
+      }
+      return { port: 33001, close: vi.fn() }
+    })
+    let activeRemotePort = rotatedPort
+    f.requests.mockImplementation(async (_localPort, remotePort) => {
+      if (mode === 'port-rotated' && remotePort !== activeRemotePort) {
+        throw Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' })
+      }
+      return { ownerId: nextInvitation.ownerId, deviceId: nextInvitation.id }
+    })
+
+    const pending = f.devices.agentHostTransport(f.root, f.target, new AbortController().signal)
+    await vi.waitFor(() => expect(f.transport).toHaveBeenCalledOnce(), { timeout: 5000 })
+    // Simulate background PeerLinks importing the same or rotated invitation while reconnectOwner is mid-flight
+    await f.devices.import(f.root, nextInvitation, true, true)
+    transportGate.resolve()
+
+    expect(await pending).toBe(f.socket)
+    expect(await f.devices.ownerConnected(f.root, f.target.owner.clientId)).toBe(true)
+
+    if (mode === 'port-rotated') {
+      // Also verify a warm client whose active WebSocket dial races a second preserveReadiness port rotation
+      const wsGate = deferred()
+      const rotatedPort2 = rotatedPort + 111
+      const nextInvitation2 = { ...nextInvitation, port: rotatedPort2 }
+      let firstWs = true
+      f.websocket.mockImplementation(async (_url, _opts, wsSignal) => {
+        if (firstWs) {
+          firstWs = false
+          await new Promise<void>((resolve, reject) => {
+            wsSignal.addEventListener('abort', () => reject(new Error('Aborted by reimport')), { once: true })
+            void wsGate.promise.then(resolve)
+          })
+        }
+        return f.socket
+      })
+      const warmPending = f.devices.agentHostTransport(f.root, f.target, new AbortController().signal)
+      await vi.waitFor(() => expect(firstWs).toBe(false), { timeout: 5000 })
+      activeRemotePort = rotatedPort2
+      f.link.mockResolvedValue(nextInvitation2)
+      await f.devices.import(f.root, nextInvitation2, true, true)
+      wsGate.resolve()
+      expect(await warmPending).toBe(f.socket)
+      expect(f.websocket.mock.calls.at(-1)?.[1]?.headers?.Host).toBe(`127.0.0.1:${rotatedPort2}`)
+    }
+  }
+})

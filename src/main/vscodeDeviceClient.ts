@@ -116,6 +116,13 @@ export class VSCodeDeviceClient {
         const sameIdentity = preserveReadiness && prior.invitation.id === invitation.id
           && prior.invitation.devTunnel.clientPublicKey === invitation.devTunnel.clientPublicKey
           && JSON.stringify(prior.invitation.participant) === JSON.stringify(invitation.participant)
+        const unchanged = sameIdentity && prior.enabled && autoConnect
+          && JSON.stringify(prior.invitation) === JSON.stringify(invitation)
+          && !this.active.get(prior.id)?.abort.signal.aborted
+        if (unchanged) {
+          this.retry.delete(prior.id)
+          return
+        }
         logAgentHostDiagnostic('device.identity', { ownerId: invitation.ownerClientId, status: 'begin', step: 'configuration', reason: 'reimport' })
         this.drop(prior.id, 'reimport', 'configuration', !sameIdentity)
         this.retry.delete(prior.id)
@@ -593,12 +600,17 @@ export class VSCodeDeviceClient {
     } catch (error) {
       if (signal.aborted) return false
       if (error instanceof DeviceRequestError) return error.status === 401 || error.status === 403
-      return error instanceof Error && 'code' in error && error.code === 'ECONNREFUSED'
+      return error instanceof Error && 'code' in error && (error.code === 'ECONNREFUSED' || error.code === 'ECONNRESET')
     }
   }
 
   /** Reuse an enabled private invitation without enabling, replacing, or discovering any other device. */
-  async reconnectOwner(root: string, value: AgentHostTarget['owner'], signal: AbortSignal): Promise<boolean> {
+  async reconnectOwner(
+    root: string,
+    value: AgentHostTarget['owner'],
+    signal: AbortSignal,
+    expectedRoute?: { tunnelId: string; sshPort: number },
+  ): Promise<boolean> {
     const owner = agentHostTargetSchema.shape.owner.parse(value)
     signal.throwIfAborted()
     await abortable(this.load(), signal)
@@ -606,14 +618,21 @@ export class VSCodeDeviceClient {
     const peer = this.ownerPeer(canonical, owner)
     if (!peer) return false
     if (Date.parse(peer.invitation.expiresAt) <= Date.now()) return false
+    if (expectedRoute && (peer.invitation.devTunnel.tunnelId !== expectedRoute.tunnelId
+      || peer.invitation.devTunnel.sshPort !== expectedRoute.sshPort)) return false
     const current = AbortSignal.any([signal, this.lifetime.signal, this.peerChangeSignal(peer)])
-    await abortable(this.validateRecipient(peer.invitation), current)
-    this.checkPeer(peer)
-    this.retry.delete(peer.id)
-    await abortable(this.ensure(peer), current)
-    current.throwIfAborted()
-    this.currentPeer(peer, this.active.get(peer.id))
-    return true
+    try {
+      await abortable(this.validateRecipient(peer.invitation), current)
+      this.checkPeer(peer)
+      this.retry.delete(peer.id)
+      await abortable(this.ensure(peer), current)
+      current.throwIfAborted()
+      this.currentPeer(peer, this.active.get(peer.id))
+      return true
+    } catch (error) {
+      if (!current.aborted && !this.peers.includes(peer)) return false
+      throw error
+    }
   }
 
   async agentHostTransport(root: string, value: AgentHostTarget, signal: AbortSignal, traceId?: string) {
@@ -653,51 +672,69 @@ export class VSCodeDeviceClient {
           || selected.invitation.devTunnel.clientPublicKey !== peer.invitation.devTunnel.clientPublicKey
           || JSON.stringify(selected.invitation.participant) !== JSON.stringify(peer.invitation.participant))) throw new Error('The selected device connection or identity changed.')
         readiness = AbortSignal.any([readiness, this.peerChangeSignal(peer)])
-        step = 'tunnel'
-        await abortable(this.validateRecipient(peer.invitation), readiness)
-        if (this.connecting.has(peer.id)) await abortable(this.connecting.get(peer.id)!, readiness)
-        if (!this.active.get(peer.id)?.refreshed || Date.now() - this.active.get(peer.id)!.refreshed > 10000) {
-          this.retry.delete(peer.id)
-          await abortable(this.ensure(peer), readiness)
-        }
-        readiness.throwIfAborted()
-        const active = this.active.get(peer.id)
-        this.currentPeer(peer, active)
-        if (await abortable(this.root(root), readiness) !== canonical) throw new Error('The task workspace changed while reconnecting.')
-        readiness.throwIfAborted()
-        this.currentPeer(peer, active)
-        const combined = AbortSignal.any([signal, active.abort.signal])
-        const encoded = Buffer.from(JSON.stringify(target)).toString('base64url')
-        step = 'websocket'
-        const websocketStarted = performance.now()
-        let transport: Awaited<ReturnType<typeof connectAgentHostWebSocket>>
         try {
-          transport = await connectAgentHostWebSocket(`ws://127.0.0.1:${active.tunnel.port}/device/agent-host?target=${encoded}`, { headers: {
-            Host: `127.0.0.1:${peer.invitation.port}`, Authorization: `Bearer ${peer.invitation.token}`,
-            ...(traceId ? { [AGENT_HOST_TRACE_HEADER]: traceId } : {}),
-          } }, combined)
+          step = 'tunnel'
+          await abortable(this.validateRecipient(peer.invitation), readiness)
+          try {
+            if (this.connecting.has(peer.id)) await abortable(this.connecting.get(peer.id)!, readiness)
+            if (!this.active.get(peer.id)?.refreshed || Date.now() - this.active.get(peer.id)!.refreshed > 10000) {
+              this.retry.delete(peer.id)
+              await abortable(this.ensure(peer), readiness)
+            }
+          } catch (error) {
+            const code = (error as NodeJS.ErrnoException | undefined)?.code
+            const recoverable = (error instanceof DeviceRequestError && (error.status === 401 || error.status === 403))
+              || code === 'ECONNREFUSED' || code === 'ECONNRESET'
+            if (attempt === 0 && hadActive && this.recoverOwner && recoverable && !readiness.aborted
+              && this.peers.includes(peer) && peer.enabled) {
+              continue
+            }
+            throw error
+          }
+          readiness.throwIfAborted()
+          const active = this.active.get(peer.id)
+          this.currentPeer(peer, active)
+          if (await abortable(this.root(root), readiness) !== canonical) throw new Error('The task workspace changed while reconnecting.')
+          readiness.throwIfAborted()
+          this.currentPeer(peer, active)
+          const combined = AbortSignal.any([signal, active.abort.signal])
+          const encoded = Buffer.from(JSON.stringify(target)).toString('base64url')
+          step = 'websocket'
+          const websocketStarted = performance.now()
+          let transport: Awaited<ReturnType<typeof connectAgentHostWebSocket>>
+          try {
+            transport = await connectAgentHostWebSocket(`ws://127.0.0.1:${active.tunnel.port}/device/agent-host?target=${encoded}`, { headers: {
+              Host: `127.0.0.1:${peer.invitation.port}`, Authorization: `Bearer ${peer.invitation.token}`,
+              ...(traceId ? { [AGENT_HOST_TRACE_HEADER]: traceId } : {}),
+            } }, combined)
+          } catch (error) {
+            if (attempt === 0 && hadActive && reusedActive === active && !readiness.aborted
+              && this.peers.includes(peer) && peer.enabled && this.active.get(peer.id) === active
+              && !(error instanceof AgentHostSizeLimitError)
+              && (!(error instanceof AgentHostUpgradeError) || error.status === 401 || error.status === 403)
+              && await this.deviceTunnelFailed(peer, active, readiness)
+              && !readiness.aborted && this.peers.includes(peer) && peer.enabled && this.active.get(peer.id) === active) {
+              this.resetActive(peer.id, active)
+              continue
+            }
+            throw error
+          }
+          try {
+            combined.throwIfAborted()
+            this.currentPeer(peer, active)
+            if (await this.root(root) !== canonical) throw new Error('The task workspace changed while reconnecting.')
+            combined.throwIfAborted()
+            this.currentPeer(peer, active)
+          } catch (error) { await transport.close(); throw error }
+          clearTimeout(timeout)
+          logAgentHostDiagnostic('device.transport', { target, traceId, status: 'ok', step, elapsedMs: performance.now() - websocketStarted })
+          return transport
         } catch (error) {
-          if (attempt === 0 && hadActive && reusedActive === active && !readiness.aborted
-            && this.peers.includes(peer) && peer.enabled && this.active.get(peer.id) === active
-            && !(error instanceof AgentHostSizeLimitError)
-            && (!(error instanceof AgentHostUpgradeError) || error.status === 401 || error.status === 403)
-            && await this.deviceTunnelFailed(peer, active, readiness)
-            && !readiness.aborted && this.peers.includes(peer) && peer.enabled && this.active.get(peer.id) === active) {
-            this.resetActive(peer.id, active)
+          if (attempt === 0 && !readiness.aborted && !this.peers.includes(peer)) {
             continue
           }
           throw error
         }
-        clearTimeout(timeout)
-        try {
-          combined.throwIfAborted()
-          this.currentPeer(peer, active)
-          if (await this.root(root) !== canonical) throw new Error('The task workspace changed while reconnecting.')
-          combined.throwIfAborted()
-          this.currentPeer(peer, active)
-        } catch (error) { await transport.close(); throw error }
-        logAgentHostDiagnostic('device.transport', { target, traceId, status: 'ok', step, elapsedMs: performance.now() - websocketStarted })
-        return transport
       }
       throw new Error('Agent Host connection failed.')
     } catch (error) {

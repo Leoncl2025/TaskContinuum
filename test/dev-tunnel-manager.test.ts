@@ -9,7 +9,10 @@ import { describe, expect, it, vi } from 'vitest'
 import { ManagedDevTunnels } from '../src/main/devTunnel/manager'
 import { DeviceSshKeys } from '../src/main/devTunnel/identity'
 import { DevTunnelCli } from '../src/main/devTunnel/cli'
+import { SdkTunnelCloud } from '../src/main/devTunnel/cloud'
 import type { TunnelCloud } from '../src/main/devTunnel/cloud'
+import { ConnectionStatus, TunnelRelayTunnelHost } from '@microsoft/dev-tunnels-connections'
+import { TunnelManagementHttpClient } from '@microsoft/dev-tunnels-management'
 
 describe('managed Dev Tunnel lifecycle', () => {
   it('recovers an enabled publication, restores grants after restart, and honors explicit stop', async () => {
@@ -220,6 +223,136 @@ describe('managed Dev Tunnel lifecycle', () => {
     } finally {
       await manager.close()
       await rm(root, { recursive: true, force: true })
+    }
+  })
+
+  it('rotates a persisted sshPort on EADDRINUSE or EACCES and preserves previousSshPorts across transient cloud failures', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'continuum-sshport-recovery-'))
+    const protector = { available: () => true, encrypt: (value: string) => Buffer.from(value), decrypt: (value: Buffer) => value.toString() }
+    const tunnelId = `taskcontinuum-${'f'.repeat(32)}.jpe1`
+    const cli = new DevTunnelCli(async (args) => args[0] === 'user'
+      ? { status: 'Logged in', provider: 'microsoft', username: 'owner@example.test', tenantId: 'tenant', objectId: 'owner' }
+      : { tunnel: { tunnelId, accessControl: [], hostConnections: 0 } })
+    let online = false
+    let failNextCloud = false
+    const cloud: TunnelCloud = {
+      host: vi.fn(async () => {
+        if (failNextCloud) {
+          failNextCloud = false
+          throw new Error('Transient relay failure')
+        }
+        online = true
+        return { close: async () => { online = false }, connected: () => online }
+      }),
+      connect: vi.fn(),
+    }
+    const keys = new DeviceSshKeys(root, protector)
+    let manager = new ManagedDevTunnels(root, keys, cli, cloud)
+    const blocker = createServer()
+    try {
+      await manager.publish()
+      const firstPort = manager.publicEndpoint()!.sshPort
+      await manager.close()
+
+      // Occupy the previously persisted sshPort (EADDRINUSE) and inject one transient cloud failure
+      await new Promise<void>((resolve) => blocker.listen(firstPort, '127.0.0.1', resolve))
+      failNextCloud = true
+      manager = new ManagedDevTunnels(root, keys, cli, cloud)
+      let publishedEndpointDuringCallback: ReturnType<ManagedDevTunnels['publicEndpoint']>
+      let releaseRestoreGrants!: () => void
+      const restoreGrantsGate = new Promise<void>((resolve) => { releaseRestoreGrants = resolve })
+      let holdRestoreGrants = false
+      const onPublished = vi.fn(() => { publishedEndpointDuringCallback = manager.publicEndpoint() })
+      await manager.startRecovery(async () => {
+        if (holdRestoreGrants) await restoreGrantsGate
+      }, onPublished)
+      // Wait for initial startRecovery background attempt to fail
+      await vi.waitFor(async () => expect((await manager.status()).state).toBe('offline'))
+      expect(onPublished).not.toHaveBeenCalled()
+
+      const midFailurePub = JSON.parse(await readFile(join(root, 'dev-tunnel-publication.json'), 'utf8'))
+      expect(midFailurePub.sshPort).not.toBe(firstPort)
+      expect(midFailurePub.previousSshPorts).toEqual([firstPort])
+
+      // Hold inside restoreGrants() (after cloudHost.connected() === true, before state === 'hosting')
+      // and verify a concurrent publish() waits until publicEndpoint() is actually live
+      holdRestoreGrants = true
+      const firstPublish = manager.publish()
+      await vi.waitFor(() => expect(online).toBe(true))
+      expect(manager.publicEndpoint()).toBeUndefined()
+      let secondResolved = false
+      const secondPublish = manager.publish().then(() => {
+        secondResolved = true
+        expect(manager.publicEndpoint()).toBeDefined()
+      })
+      await new Promise((resolve) => setTimeout(resolve, 20))
+      expect(secondResolved).toBe(false)
+      releaseRestoreGrants()
+      await Promise.all([firstPublish, secondPublish])
+      const secondPort = manager.publicEndpoint()!.sshPort
+      expect(secondPort).not.toBe(firstPort)
+      expect(onPublished).toHaveBeenCalledOnce()
+      expect(publishedEndpointDuringCallback).toMatchObject({ tunnelId, sshPort: secondPort })
+      expect(cloud.host).toHaveBeenLastCalledWith(tunnelId, secondPort, expect.any(AbortSignal), { replacePorts: [firstPort] })
+      const settledPub = JSON.parse(await readFile(join(root, 'dev-tunnel-publication.json'), 'utf8'))
+      expect(settledPub).toEqual({ tunnelId, sshPort: secondPort, accountId: 'tenant:owner', enabled: true })
+    } finally {
+      await manager.close()
+      await new Promise<void>((resolve) => { if (blocker.listening) blocker.close(() => resolve()); else resolve() })
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
+  it('SdkTunnelCloud.host deletes only replaced app-owned ports and still rejects foreign ports', async () => {
+    const tunnelId = `taskcontinuum-${'9'.repeat(32)}.jpe1`
+    const cli = {
+      token: vi.fn(async () => 'token'),
+      inspect: vi.fn(),
+    } as unknown as DevTunnelCli
+    const portsState = [{ portNumber: 50089 }]
+    const getTunnel = vi.spyOn(TunnelManagementHttpClient.prototype, 'getTunnel').mockImplementation(async () => ({
+      tunnelId: `taskcontinuum-${'9'.repeat(32)}`,
+      clusterId: 'jpe1',
+      accessControl: { entries: [] },
+      ports: portsState.map((item) => ({ ...item, accessControl: { entries: [] } })),
+      endpoints: [],
+    }))
+    const deletePort = vi.spyOn(TunnelManagementHttpClient.prototype, 'deleteTunnelPort').mockImplementation(async (_tunnel, portNumber) => {
+      const idx = portsState.findIndex((item) => item.portNumber === portNumber)
+      if (idx >= 0) portsState.splice(idx, 1)
+      return true
+    })
+    const upsertPort = vi.spyOn(TunnelManagementHttpClient.prototype, 'createOrUpdateTunnelPort').mockImplementation(async (_tunnel, tunnelPort) => {
+      if (!portsState.some((item) => item.portNumber === tunnelPort.portNumber)) portsState.push({ portNumber: tunnelPort.portNumber! })
+      return tunnelPort
+    })
+    const connectHost = vi.spyOn(TunnelRelayTunnelHost.prototype, 'connect').mockResolvedValue(undefined)
+    const statusSpy = vi.spyOn(TunnelRelayTunnelHost.prototype, 'connectionStatus', 'get').mockReturnValue(ConnectionStatus.Connected)
+    const disposeHost = vi.spyOn(TunnelRelayTunnelHost.prototype, 'dispose').mockResolvedValue(undefined)
+    try {
+      const sdk = new SdkTunnelCloud(cli)
+      // Without replacePorts, a leftover port is rejected as unexpected
+      await expect(sdk.host(tunnelId, 58200, new AbortController().signal)).rejects.toThrow('This app-owned tunnel contains other ports.')
+      expect(deletePort).not.toHaveBeenCalled()
+
+      // With replacePorts: [50089], old port is deleted and 58200 is registered
+      const conn = await sdk.host(tunnelId, 58200, new AbortController().signal, { replacePorts: [50089] })
+      expect(deletePort).toHaveBeenCalledOnce()
+      expect(deletePort.mock.calls[0]?.[1]).toBe(50089)
+      expect(upsertPort).toHaveBeenCalledOnce()
+      expect(portsState).toEqual([{ portNumber: 58200 }])
+      await conn.close()
+
+      // Foreign port not in replacePorts is still rejected
+      portsState.push({ portNumber: 9999 })
+      await expect(sdk.host(tunnelId, 58200, new AbortController().signal, { replacePorts: [50089] })).rejects.toThrow('This app-owned tunnel contains other ports.')
+    } finally {
+      getTunnel.mockRestore()
+      deletePort.mockRestore()
+      upsertPort.mockRestore()
+      connectHost.mockRestore()
+      statusSpy.mockRestore()
+      disposeHost.mockRestore()
     }
   })
 })

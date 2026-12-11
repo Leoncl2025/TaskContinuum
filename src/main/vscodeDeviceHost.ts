@@ -4,6 +4,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 import { join } from 'node:path'
 import { z } from 'zod'
 import { readJsonBounded, writeJsonAtomic } from './shared/storage'
+import { isLocalPortUnavailableError, listenLoopback } from './shared/loopbackPort'
 import { abortable } from './shared/abortable'
 import { remoteClientSchema } from './vscodeRemoteProtocol'
 import { sshPublicKeySchema } from './devTunnel/protocol'
@@ -633,7 +634,13 @@ export class VSCodeDeviceHost {
       if (this.agentHosts) this.agentHostGateway = attachAgentHostGateway(server, { port: () => this.state?.port, operations: this.operations,
         authorize: (token, target, send) => this.authorizedAgentHost(token, target, send), connection: (target) => this.agentHosts!.registry.connection(target),
         nativeTools: this.agentHosts.nativeTools })
-      await new Promise<void>((resolve, reject) => { server.once('error', reject); server.listen(this.state!.port ?? 0, '127.0.0.1', resolve) })
+      const savedPort = this.state!.port
+      try {
+        await listenLoopback(server, savedPort ?? 0)
+      } catch (error) {
+        if (savedPort === undefined || !isLocalPortUnavailableError(error)) throw error
+        await listenLoopback(server, 0)
+      }
       const address = server.address()
       if (!address || typeof address === 'string') throw new Error('Device gateway could not listen.')
       await this.update((state) => { state.port = address.port })

@@ -3,6 +3,7 @@ import { rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import { z } from 'zod'
 import type { DevTunnelStatus } from '../../shared/devTunnel'
+import { isLocalPortUnavailableError } from '../shared/loopbackPort'
 import { readJsonBounded, writeJsonAtomic } from '../shared/storage'
 import { DevTunnelCli } from './cli'
 import { SdkTunnelCloud } from './cloud'
@@ -12,11 +13,18 @@ import { devTunnelIdSchema, devTunnelRouteSchema, sshFingerprint } from './proto
 import type { DevTunnelRoute } from './protocol'
 import { openSessionSshBridge, startSessionSshHost } from './sessionSsh'
 
-const publicationSchema = z.object({ tunnelId: devTunnelIdSchema, sshPort: z.number().int().min(1024).max(65535), accountId: z.string().min(1).max(300), enabled: z.boolean().optional() }).strict()
+const publicationSchema = z.object({
+  tunnelId: devTunnelIdSchema,
+  sshPort: z.number().int().min(1024).max(65535),
+  previousSshPorts: z.array(z.number().int().min(1024).max(65535)).max(8).optional(),
+  accountId: z.string().min(1).max(300),
+  enabled: z.boolean().optional(),
+}).strict()
 type Publication = z.infer<typeof publicationSchema>
 
 export class ManagedDevTunnels {
   private operation?: { abort: AbortController; promise: Promise<void> }
+  private publishing?: Promise<void>
   private refreshing?: Promise<void>
   private failedOperation?: 'signing-in' | 'starting'
   private publication?: Publication
@@ -27,6 +35,7 @@ export class ManagedDevTunnels {
   private readonly clients = new Set<() => void>()
   private recovery?: ReturnType<typeof setInterval>
   private restoreGrants?: () => Promise<void>
+  private onPublished?: () => void
   private recoveryEnabled = false
   private retryAfter = 0
   private failures = 0
@@ -64,8 +73,9 @@ export class ManagedDevTunnels {
     return structuredClone(this.state)
   }
 
-  async startRecovery(restoreGrants: () => Promise<void>): Promise<void> {
+  async startRecovery(restoreGrants: () => Promise<void>, onPublished?: () => void): Promise<void> {
     this.restoreGrants = restoreGrants
+    this.onPublished = onPublished
     try { this.recoveryEnabled = publicationSchema.parse(await readJsonBounded(this.file, 4096)).enabled === true } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') { this.state.state = 'offline'; this.state.error = 'Saved publication is unreadable. It was not replaced.'; return }
     }
@@ -106,8 +116,9 @@ export class ManagedDevTunnels {
   }
 
   publish(): Promise<void> {
-    if (this.cloudHost?.connected()) return Promise.resolve()
-    return this.run('starting', async (signal) => {
+    if (this.publishing) return this.publishing
+    if (this.publicEndpoint()) return Promise.resolve()
+    const work = this.run('starting', async (signal) => {
       const login = await this.cli.status(signal)
       if (!login.accountId) throw new Error('Sign in with your company account before publishing.')
       let saved: Publication | undefined
@@ -120,31 +131,55 @@ export class ManagedDevTunnels {
       const previousCloud = this.cloudHost
       this.cloudHost = undefined
       await previousCloud?.close().catch(() => undefined)
-      const ssh = this.host ?? await startSessionSshHost(key, saved?.sshPort)
+      let ssh = this.host
+      if (!ssh) {
+        try {
+          ssh = await startSessionSshHost(key, saved?.sshPort)
+        } catch (error) {
+          if (saved?.sshPort === undefined || !isLocalPortUnavailableError(error)) throw error
+          ssh = await startSessionSshHost(key, 0)
+        }
+      }
       this.host = ssh
       try {
         signal.throwIfAborted()
         const tunnelId = saved?.tunnelId ?? await this.cli.create(`taskcontinuum-${randomUUID().replaceAll('-', '')}`, signal)
-        this.publication = { tunnelId, sshPort: ssh.port, accountId: login.accountId, enabled: saved?.enabled ?? false }
+        const replacePorts = saved?.tunnelId
+          ? [...new Set([saved.sshPort, ...(saved.previousSshPorts ?? [])])].filter((port) => port !== ssh.port).slice(0, 8)
+          : []
+        this.publication = {
+          tunnelId,
+          sshPort: ssh.port,
+          ...(replacePorts.length ? { previousSshPorts: replacePorts } : {}),
+          accountId: login.accountId,
+          enabled: saved?.enabled ?? false,
+        }
         this.state.tunnelId = tunnelId
         await writeJsonAtomic(this.file, this.publication)
         await this.cli.inspect(tunnelId, signal)
-        this.cloudHost = await this.cloud.host(tunnelId, ssh.port, signal)
+        this.cloudHost = replacePorts.length
+          ? await this.cloud.host(tunnelId, ssh.port, signal, { replacePorts })
+          : await this.cloud.host(tunnelId, ssh.port, signal)
         signal.throwIfAborted()
         await this.restoreGrants?.()
         signal.throwIfAborted()
-        this.publication.enabled = true
+        this.publication = { tunnelId, sshPort: ssh.port, accountId: login.accountId, enabled: true }
         await writeJsonAtomic(this.file, this.publication)
         this.recoveryEnabled = true
         this.failures = 0
         this.retryAfter = 0
         this.state = { installed: true, account: login.account, state: 'hosting', tunnelId, hostFingerprint: sshFingerprint(key.publicKey) }
+        this.onPublished?.()
       } catch (error) {
         if (!recovering) await this.releaseHost()
         else { const cloud = this.cloudHost; this.cloudHost = undefined; await cloud?.close() }
         throw error
       }
+    }).finally(() => {
+      if (this.publishing === work) this.publishing = undefined
     })
+    this.publishing = work
+    return work
   }
 
   publicEndpoint(): { tunnelId: string; sshPort: number; hostPublicKey: string } | undefined {

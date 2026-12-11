@@ -7,6 +7,7 @@ import ssh2 from 'ssh2'
 import type { Connection } from 'ssh2'
 import { z } from 'zod'
 import { sshPublicKeySchema } from './protocol'
+import { listenLoopback } from '../shared/loopbackPort'
 import { DEVICE_TRUST_LIMITS, PRIVATE_DEVICE_LIFETIME_MS } from '../../shared/deviceTrust'
 
 type Access = { id: string; key: Buffer; port: number } & (
@@ -108,7 +109,7 @@ export async function startSessionSshHost(key: SshKeyPair, port = 0) {
       })
     })
   })
-  await new Promise<void>((resolve, reject) => { server.once('error', reject); server.listen(port, '127.0.0.1', resolve) })
+  await listenLoopback(server, port)
   const address = server.address()
   if (!address || typeof address === 'string') { server.close(); throw new Error('The private SSH endpoint could not bind.') }
   function register(access: Access): void {

@@ -94,4 +94,102 @@ describe('reciprocal peer orchestration', () => {
       expect(links.status().map((item) => item.state)).toEqual(['linked', 'linked'])
     } finally { await links.close() }
   })
+
+  it('retains readiness across recoverable PeerControlError, then disconnects cleanly on grant revocation or pause', async () => {
+    const disconnected = vi.fn(async () => {})
+    let failTransport = false
+    const links = new PeerLinks({
+      localId: 'A',
+      localIdentityRevision: () => 'identity-A',
+      authorize: async () => {},
+      issue: async () => {},
+      connect: async () => {
+        if (failTransport) {
+          const err = new Error('The authenticated SSH metadata connection failed.')
+          err.name = 'PeerControlError'
+          Object.assign(err, { code: 'transport-failed' })
+          throw err
+        }
+        return { notify: async () => {}, close: () => {}, connected: async () => false }
+      },
+      disconnected,
+      onChanged: () => {},
+      onError: (error) => { throw error },
+    })
+    try {
+      await links.reconcile([peer('B')], [grant('B')])
+      expect(disconnected).not.toHaveBeenCalled()
+
+      // Transient/stale-route PeerControlError keeps readiness retained without calling disconnected
+      failTransport = true
+      await links.reconcile([peer('B')], [grant('B')])
+      expect(links.status()).toEqual([expect.objectContaining({ deviceId: 'B', state: 'offline' })])
+      expect(disconnected).not.toHaveBeenCalled()
+
+      // Subsequent grant revocation still calls disconnected for the retained peer
+      await links.reconcile([peer('B')], [])
+      expect(disconnected).toHaveBeenCalledTimes(1)
+
+      // Re-enter retained failure state and verify pause() also disconnects cleanly
+      await links.reconcile([peer('B')], [grant('B')])
+      expect(disconnected).toHaveBeenCalledTimes(1)
+      await links.pause()
+      expect(disconnected).toHaveBeenCalledTimes(2)
+      expect(links.status()).toEqual([])
+    } finally {
+      await links.close()
+    }
+  })
+
+  it('does not drop microtask-queued reconciliations or resurrect peers removed during async connected() checks', async () => {
+    let resolveConnected!: (value: boolean) => void
+    let suspendConnected = false
+    const connectedRevisions: string[] = []
+    const disconnected = vi.fn(async () => {})
+    const links = new PeerLinks({
+      localId: 'A',
+      localIdentityRevision: () => 'identity-A',
+      authorize: async () => {},
+      issue: async () => {},
+      connect: async (p) => {
+        connectedRevisions.push(p.identityRevision)
+        return {
+          notify: async () => {},
+          close: () => {},
+          connected: () => suspendConnected
+            ? new Promise<boolean>((resolve) => { resolveConnected = resolve })
+            : Promise.resolve(true),
+        }
+      },
+      disconnected,
+      onChanged: () => {},
+      onError: (error) => { throw error },
+    })
+    try {
+      // 1. Trigger a second reconcile in the exact microtask as the first reconcile finishes
+      const first = links.reconcile([peer('B')], [])
+      const second = first.then(() => links.reconcile(
+        [{ ...peer('B'), identityRevision: 'identity-B-v2' }],
+        [{ ...grant('B'), operationId: 'grant-B-v2', issuerIdentityRef: 'identity-B-v2' }],
+      ))
+      await second
+      expect(connectedRevisions).toEqual(['identity-B-v2'])
+      expect(links.status()).toEqual([expect.objectContaining({ deviceId: 'B', state: 'linked' })])
+
+      // 2. Remove peer B while prior.connection.connected() is suspended -> must not redial or resurrect state
+      suspendConnected = true
+      const inFlight = links.reconcile(
+        [{ ...peer('B'), identityRevision: 'identity-B-v2' }],
+        [{ ...grant('B'), operationId: 'grant-B-v2', issuerIdentityRef: 'identity-B-v2' }],
+      )
+      await vi.waitFor(() => expect(resolveConnected).toBeTypeOf('function'))
+      await links.reconcile([], [])
+      resolveConnected(false)
+      await inFlight
+      expect(connectedRevisions).toEqual(['identity-B-v2'])
+      expect(links.status()).toEqual([])
+    } finally {
+      await links.close()
+    }
+  })
 })

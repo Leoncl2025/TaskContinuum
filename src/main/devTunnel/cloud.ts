@@ -7,8 +7,11 @@ import { devTunnelIdSchema } from './protocol'
 
 type Cancellation = NonNullable<Parameters<TunnelRelayTunnelClient['connect']>[2]>
 export interface CloudConnection { close(): Promise<void>; connected(): boolean }
+export interface TunnelHostOptions {
+  replacePorts?: readonly number[]
+}
 export interface TunnelCloud {
-  host(id: string, port: number, signal: AbortSignal): Promise<CloudConnection>
+  host(id: string, port: number, signal: AbortSignal, options?: TunnelHostOptions): Promise<CloudConnection>
   connect(id: string, port: number, signal: AbortSignal): Promise<CloudConnection & { stream: Duplex }>
 }
 
@@ -57,7 +60,7 @@ function boundedDispose(work: () => Promise<unknown>, timeoutMs = 2_500): Promis
 
 export class SdkTunnelCloud implements TunnelCloud {
   constructor(private readonly cli: DevTunnelCli) {}
-  async host(id: string, port: number, signal: AbortSignal): Promise<CloudConnection> {
+  async host(id: string, port: number, signal: AbortSignal, options?: TunnelHostOptions): Promise<CloudConnection> {
     const management = new TunnelManagementHttpClient({ name: 'TaskContinuum', version: '0.1.0' }, ManagementApiVersions.Version20230927preview)
     management.trace = () => {}
     management.enableEventsReporting = false
@@ -77,8 +80,16 @@ export class SdkTunnelCloud implements TunnelCloud {
       const portsToken = await this.cli.token(id, 'manage:ports', signal)
       stage = 'tunnel lookup'
       let tunnel = privateTunnel(await management.getTunnel(reference(id), { accessToken: portsToken, includePorts: true }, token), id)
-      if ((tunnel.ports ?? []).some((item) => item.portNumber !== port)) throw new Error('This app-owned tunnel contains other ports. No local service was exposed.')
+      const replaceable = new Set((options?.replacePorts ?? []).filter((item) => item !== port))
+      if ((tunnel.ports ?? []).some((item) => item.portNumber !== port && (item.portNumber === undefined || !replaceable.has(item.portNumber)))) {
+        throw new Error('This app-owned tunnel contains other ports. No local service was exposed.')
+      }
       stage = 'port registration'
+      for (const item of tunnel.ports ?? []) {
+        if (item.portNumber !== undefined && item.portNumber !== port && replaceable.has(item.portNumber)) {
+          await management.deleteTunnelPort(tunnel, item.portNumber, { accessToken: portsToken }, token)
+        }
+      }
       await management.createOrUpdateTunnelPort(tunnel, { portNumber: port, protocol: 'auto' }, { accessToken: portsToken }, token)
       stage = 'host authorization'
       const hostToken = await this.cli.token(id, 'host', signal)

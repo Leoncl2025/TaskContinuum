@@ -17,6 +17,7 @@ import type { ManagedDevTunnels } from '../devTunnel/manager'
 import { sshFingerprint } from '../devTunnel/protocol'
 import { canonicalPolicyRoot } from '../linkedSessionPolicy'
 import { registerRepositorySessionLinksBackend } from '../repositorySessionLinks'
+import { isLocalPortUnavailableError } from '../shared/loopbackPort'
 import { readJsonBounded, writeJsonAtomic } from '../shared/storage'
 import { deviceInvitationSchema } from '../vscodeDeviceProtocol'
 import { agentHostTargetSchema } from '../agentHostProtocol'
@@ -59,6 +60,21 @@ import {
   assertMigrationReady, baselineAllowsRecord, baselineDescriptor, baselineFile, baselineGrant, migrationGateFile,
   planHash, readWorkspaceDescriptor, type BaselinePin,
 } from './trustBaseline'
+
+function isRecoverableOwnerInvitationError(error: unknown): boolean {
+  if (error instanceof DeviceRequestError) return error.status === 401 || error.status === 403
+  const code = (error as NodeJS.ErrnoException | undefined)?.code
+  if (code === 'ECONNRESET' || code === 'ECONNREFUSED') return true
+  return error instanceof Error && (
+    error.message === 'The invited tunnel port is no longer published.'
+    || error.message.startsWith('SSH identity or public-key authentication failed.')
+  )
+}
+
+function isRecoverablePeerLinkError(error: unknown): boolean {
+  if (error instanceof PeerControlError) return error.code === 'transport-failed' || error.code === 'invalid-grant'
+  return error instanceof Error && /changed while linking/.test(error.message)
+}
 
 const runtimeSchema = z.object({
   schemaVersion: z.union([z.literal(2), z.literal(3)]), workspaceId: z.uuid(), recordsRoot: z.string().min(1),
@@ -649,8 +665,7 @@ export class WorkspaceSyncService {
     if (!runtime) return
     await abortable(this.refresh(runtime), signal)
     const generation = runtime.generation
-    let identityRevision: string | undefined
-    let grantRevision: string | undefined
+    let hadGrant = false
     const invalid = new AbortController()
     const current = AbortSignal.any([signal, runtime.connectionAbort.signal, invalid.signal])
     const selected = () => {
@@ -662,19 +677,24 @@ export class WorkspaceSyncService {
       const record = snapshot.resolution.devices[owner.clientId]
       if (pin?.blocked || entity && entity.state !== 'active') throw new Error('The selected owner is revoked, conflicted, or inactive.')
       const peer = record && this.publicPeer(runtime, record)
-      if (identityRevision && peer?.identityRevision !== identityRevision) throw new Error('The selected owner identity changed while reconnecting.')
       if (!peer) return undefined
       if (!pin || pin.clientPublicKey !== peer.clientPublicKey || pin.hostPublicKey !== peer.hostPublicKey
         || peer.machineName.toLowerCase() !== owner.machineName.toLowerCase()) throw new Error('The selected owner does not match the pinned device identity.')
-      identityRevision ??= peer.identityRevision
+      const grantKey = `invitation:${owner.clientId}:${runtime.local.clientId}`
+      const grantEntity = snapshot.resolution.entities[grantKey]
+      const grantRevoked = grantEntity && (
+        grantEntity.state === 'deleted'
+        || grantEntity.state === 'needs-resolution'
+        || (grantEntity.state === 'blocked' && snapshot.resolution.diagnostics.some((issue) => issue.entityKey === grantKey && issue.code !== 'stale-identity'))
+      )
+      if (hadGrant && grantRevoked) throw new Error('The selected owner grant changed while reconnecting.')
       const own = snapshot.resolution.devices[runtime.local.clientId]
       const invitation = Object.values(snapshot.resolution.invitations).find((record) => record.payload.action === 'grant'
         && record.payload.issuerId === owner.clientId && record.payload.recipientId === runtime.local.clientId)
       const grant = invitation?.payload.action === 'grant'
         && invitation.payload.issuerIdentityRef === peer.identityRevision && invitation.payload.recipientIdentityRef === own?.operationId
         ? { operationId: invitation.operationId, ...invitation.payload } : undefined
-      if (grantRevision && grant?.operationId !== grantRevision) throw new Error('The selected owner grant changed while reconnecting.')
-      if (grant) grantRevision ??= grant.operationId
+      if (grant) hadGrant = true
       return { peer, grant }
     }
     let version = 0
@@ -688,6 +708,7 @@ export class WorkspaceSyncService {
     listeners.add(changed)
     this.connectionChanges.set(root, listeners)
     let requested = false
+    let syncRetried = false
     try {
       for (;;) {
         const before = version
@@ -701,12 +722,33 @@ export class WorkspaceSyncService {
           // A targeted startup may authenticate before PeerLinks has registered this owner.
           runtime.recoveredOwners.add(owner.clientId)
           let reconnected = false
-          try { reconnected = await abortable(this.options.devices.reconnectOwner(root, owner, current), current) }
+          try { reconnected = await abortable(this.options.devices.reconnectOwner(root, owner, current, target.peer.route), current) }
           catch (error) {
-            if (!(error instanceof DeviceRequestError) || (error.status !== 401 && error.status !== 403) || current.aborted) throw error
+            if (current.aborted || !isRecoverableOwnerInvitationError(error)) throw error
           }
           if (!reconnected) {
-            await abortable(this.connectPeer(runtime, target.peer, target.grant), current)
+            try {
+              await abortable(this.connectPeer(runtime, target.peer, target.grant), current)
+            } catch (connectError) {
+              if (current.aborted || !isRecoverablePeerLinkError(connectError)) throw connectError
+              if (version !== before) continue
+              if (syncRetried) throw connectError
+              syncRetried = true
+              const staleIdentity = target.peer.identityRevision
+              const staleGrant = target.grant.operationId
+              if (!requested) {
+                requested = true
+                runtime.scheduler.start()
+              }
+              runtime.scheduler.request('owner-recovery')
+              await abortable(runtime.scheduler.whenIdle(), current)
+              await abortable(this.refresh(runtime), current)
+              const refreshed = selected()
+              if (refreshed?.peer.identityRevision !== staleIdentity || refreshed?.grant?.operationId !== staleGrant) {
+                continue
+              }
+              throw connectError
+            }
           }
           selected()
           if (!await abortable(this.options.devices.ownerConnected(root, owner.clientId), current)) throw new Error('The selected owner did not establish an authenticated device connection.')
@@ -753,6 +795,22 @@ export class WorkspaceSyncService {
         runtime.control.allow({ id: grantId }, grant.payload.recipientId, pin.clientPublicKey, current)
         this.options.tunnels.authorizeTrust(grantId, pin.clientPublicKey, runtime.metadata.controlPort, current)
         runtime.grants.set(grantId, grant.payload.recipientId)
+      }
+    }
+  }
+
+  reconcilePublishedEndpoint(): void {
+    if (this.closed || this.restoring) return
+    const endpoint = this.options.tunnels.publicEndpoint?.()
+    if (!endpoint) return
+    for (const runtime of this.runtimes.values()) {
+      if (!this.networkAllowed(runtime)) continue
+      const recorded = runtime.snapshot?.resolution.devices[runtime.local.clientId]?.payload
+      if (recorded?.action !== 'publish'
+        || recorded.routes[0]?.tunnelId !== endpoint.tunnelId
+        || recorded.routes[0]?.sshPort !== endpoint.sshPort
+        || recorded.routes[0]?.controlPort !== runtime.metadata.controlPort) {
+        this.reconcilePeers(runtime)
       }
     }
   }
@@ -901,8 +959,8 @@ export class WorkspaceSyncService {
       },
       onError: (error) => this.error(runtime, error),
     })
-    const control = new PeerControlServer({
-      workspaceId: enrollment.workspaceId, localId: local.clientId, keyPair: client, port: metadata.controlPort,
+    const createControl = (port: number | undefined) => new PeerControlServer({
+      workspaceId: enrollment.workspaceId, localId: local.clientId, keyPair: client, port,
       authorize: async (senderId, publicKey) => {
         const generation = runtime.generation
         if (!this.networkAllowed(runtime, generation) || !runtime.enrollment.pins[senderId]
@@ -918,6 +976,7 @@ export class WorkspaceSyncService {
         return acknowledgement
       },
     })
+    let control = createControl(metadata.controlPort)
     const peers = new PeerLinks({
       localId: local.clientId, localIdentityRevision: () => runtime.ownRevision,
       authorize: async (peer) => {
@@ -983,7 +1042,16 @@ export class WorkspaceSyncService {
       await mkdir(groupRecordsRoot, { recursive: true })
       await mkdir(groupOutboxRoot, { recursive: true })
       await this.admitRecords(runtime, unionRecords(await readRecords(metadata.recordsRoot), await readRecords(config.options.outboxRoot)))
-      const endpoint = await control.start()
+      let endpoint: { port: number }
+      try {
+        endpoint = await control.start()
+      } catch (error) {
+        if (metadata.controlPort === undefined || !isLocalPortUnavailableError(error)) throw error
+        await control.close()
+        control = createControl(undefined)
+        runtime.control = control
+        endpoint = await control.start()
+      }
       metadata.controlPort = endpoint.port
       await writeJsonAtomic(join(directory, 'runtime.json'), metadata)
       await config.initialize()
@@ -1034,7 +1102,7 @@ export class WorkspaceSyncService {
       clearTimeout(runtime.refreshTimer)
       for (const watcher of runtime.recordWatchers) watcher.close()
       runtime.disposeBackend()
-      await control.close()
+      await runtime.control.close()
       await config.close()
       await replica?.close()
       throw error
@@ -1345,6 +1413,7 @@ export class WorkspaceSyncService {
     const enabled = () => this.networkAllowed(runtime, generation) && !runtime.enrollment.pins[peer.deviceId]?.blocked
     if (!enabled()) throw new Error('Peer admission is disabled.')
     const snapshot = await this.refresh(runtime)
+    if (snapshot.resolution.devices[peer.deviceId]?.operationId !== peer.identityRevision) return
     const entity = snapshot.resolution.entities[`invitation:${runtime.local.clientId}:${peer.deviceId}`]
     // A tombstone is an explicit decision, never a request for automatic reenrollment.
     if (entity && ['deleted', 'needs-resolution'].includes(entity.state)) return
