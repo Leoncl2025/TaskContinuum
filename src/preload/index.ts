@@ -23,6 +23,7 @@ interface ManagedWatchEntry {
   readonly clientWatchId: string
   readonly target: AgentHostTarget
   backendWatchId?: string
+  needsRebind: boolean
   lastView?: AgentHostView
   closed: boolean
   readonly terminals: Map<string, { readonly resource: string; readonly leaseId: string }>
@@ -30,6 +31,7 @@ interface ManagedWatchEntry {
 
 const directPortAvailable = typeof ipcRenderer.send === 'function'
 let activePort: PreloadMessagePort | undefined
+let portRequestInFlight = false
 let hadConnectedPort = false
 let portGeneration = 0
 let nextRequestId = 1
@@ -40,7 +42,10 @@ const pendingRequests = new Map<number, {
   reject(error: Error): void
 }>()
 const portEventListeners = new Map<string, Set<(...args: unknown[]) => void>>()
-let waitingPortResolvers: Array<(port: PreloadMessagePort) => void> = []
+let waitingPortResolvers: Array<{
+  resolve(port: PreloadMessagePort): void
+  reject(error: Error): void
+}> = []
 const managedWatches = new Map<string, ManagedWatchEntry>()
 const backendToClientWatchId = new Map<string, string>()
 const earlyBackendViews = new Map<string, AgentHostView>()
@@ -62,6 +67,9 @@ function markManagedWatchesOffline(reason: string): void {
   earlyBackendViews.clear()
   for (const entry of managedWatches.values()) {
     if (entry.closed) continue
+    if (entry.backendWatchId !== undefined) {
+      entry.needsRebind = true
+    }
     entry.backendWatchId = undefined
     const baseView: AgentHostView = entry.lastView ?? {
       target: entry.target,
@@ -84,10 +92,16 @@ function markManagedWatchesOffline(reason: string): void {
 function handleBackendDisconnected(): void {
   const previous = activePort
   activePort = undefined
+  portRequestInFlight = false
   if (previous) {
     try { previous.close() } catch { /* Ignore */ }
   }
   const err = new Error('Backend service restarted; retry your action.')
+  const waiters = waitingPortResolvers
+  waitingPortResolvers = []
+  for (const waiter of waiters) {
+    waiter.reject(err)
+  }
   for (const pending of pendingRequests.values()) {
     pending.reject(err)
   }
@@ -103,6 +117,7 @@ function rebindManagedWatch(entry: ManagedWatchEntry, generation: number): void 
         void invokeBackend('agent-host:unwatch', newBackendId).catch(() => undefined)
         return
       }
+      entry.needsRebind = false
       entry.backendWatchId = newBackendId
       backendToClientWatchId.set(newBackendId, entry.clientWatchId)
       const buffered = earlyBackendViews.get(newBackendId)
@@ -173,6 +188,7 @@ function attachDirectBackendPort(port: PreloadMessagePort, overrides?: readonly 
     markManagedWatchesOffline('Backend service restarted; reconnecting...')
   }
   activePort = port
+  portRequestInFlight = false
 
   port.onmessage = (event: PreloadPortMessageEvent) => {
     const msg = event.data
@@ -193,8 +209,8 @@ function attachDirectBackendPort(port: PreloadMessagePort, overrides?: readonly 
 
   const resolvers = waitingPortResolvers
   waitingPortResolvers = []
-  for (const resolve of resolvers) {
-    resolve(port)
+  for (const waiter of resolvers) {
+    waiter.resolve(port)
   }
 
   if (isReconnect) {
@@ -202,7 +218,7 @@ function attachDirectBackendPort(port: PreloadMessagePort, overrides?: readonly 
     dispatchPortEvent('remote-vscode:git-bindings-changed', [])
     dispatchPortEvent('group-sessions:changed', [])
     for (const entry of managedWatches.values()) {
-      if (!entry.closed) {
+      if (!entry.closed && entry.needsRebind) {
         rebindManagedWatch(entry, generation)
       }
     }
@@ -224,14 +240,18 @@ if (directPortAvailable) {
       attachDirectBackendPort(transferred, meta?.overrides)
     }
   })
+  portRequestInFlight = true
   ipcRenderer.send('backend-port:request')
 }
 
 function ensureBackendPort(): Promise<PreloadMessagePort> {
   if (activePort) return Promise.resolve(activePort)
-  return new Promise<PreloadMessagePort>((resolve) => {
-    waitingPortResolvers.push(resolve)
-    ipcRenderer.send('backend-port:request')
+  return new Promise<PreloadMessagePort>((resolve, reject) => {
+    waitingPortResolvers.push({ resolve, reject })
+    if (!portRequestInFlight) {
+      portRequestInFlight = true
+      ipcRenderer.send('backend-port:request')
+    }
   })
 }
 
@@ -380,6 +400,7 @@ const agentHost: AgentHostBridge = {
     const entry: ManagedWatchEntry = {
       clientWatchId,
       target,
+      needsRebind: false,
       closed: false,
       terminals: new Map(),
     }

@@ -42,16 +42,40 @@ let rendererSessionConfigured = false
 let quitting = false
 let cleanupComplete = false
 let cleanupPromise: Promise<void> | undefined
+let pendingSecondInstanceFocus = false
 let updateRestart: UpdateRestartGuard | undefined
 let updates: Awaited<ReturnType<typeof createDesktopUpdateService>> | undefined
 const primaryInstance = app.requestSingleInstanceLock()
 
-if (!primaryInstance) app.quit()
-else app.on('second-instance', () => {
-  if (!mainWindow || mainWindow.isDestroyed()) return
+function focusMainWindow(): void {
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    pendingSecondInstanceFocus = true
+    return
+  }
+  pendingSecondInstanceFocus = false
   if (mainWindow.isMinimized()) mainWindow.restore()
   mainWindow.show()
   mainWindow.focus()
+}
+
+function failFatalStartup(error: unknown): void {
+  if (quitting || cleanupComplete) return
+  console.error('Task Continuum failed to start:', error)
+  const detail = error instanceof Error ? error.message : 'An unexpected startup error occurred.'
+  try {
+    dialog.showErrorBox(
+      'Task Continuum could not start',
+      `Background services failed to initialize.\n\n${detail}`,
+    )
+  } catch {
+    // Ignore if native error dialog cannot be shown.
+  }
+  app.exit(1)
+}
+
+if (!primaryInstance) app.quit()
+else app.on('second-instance', () => {
+  focusMainWindow()
 })
 
 function cleanupDesktop(): Promise<void> {
@@ -282,7 +306,14 @@ async function createWindow(): Promise<void> {
     mainWindow = undefined
   })
   await window.loadURL(devUrl ?? APP_URL)
-  if (!window.isDestroyed()) window.show()
+  if (!window.isDestroyed()) {
+    window.show()
+    if (pendingSecondInstanceFocus) {
+      pendingSecondInstanceFocus = false
+      if (window.isMinimized()) window.restore()
+      window.focus()
+    }
+  }
 }
 
 void app.whenReady().then(async () => {
@@ -334,11 +365,6 @@ void app.whenReady().then(async () => {
     onSessionWindowClosed: (window) => backend?.detachWindow(window.id),
     onAnyWindowClosedDuringInstall: () => { if (updateRestart?.preparing) updateRestart.abort() },
   })
-  await Promise.all([
-    sessionWindows.load(),
-    backend.start(),
-  ])
-  if (quitting || cleanupComplete) return
   const installCoordinator = new MultiWindowInstallCoordinator(
     () => sessionWindows?.liveWindows() ?? [],
     (parentId, blockers) => updateRestart?.respond(parentId, blockers),
@@ -376,18 +402,36 @@ void app.whenReady().then(async () => {
     })
     if (windowLoaded) service.start()
   }).catch((error: unknown) => console.error('Application updates could not initialize:', error))
+
+  const backendReady = backend.start()
+  backendReady.catch(() => {})
+
+  await sessionWindows.load()
+  if (quitting || cleanupComplete) return
+
   await createWindow()
+  if (quitting || cleanupComplete) return
+  windowLoaded = true
+  updates?.start()
+
+  await backendReady
   if (!quitting && !cleanupComplete) {
     await sessionWindows.restoreSavedWindows().catch((error: unknown) => console.error('Session window restore failed:', error))
   }
-  windowLoaded = true
-  if (!quitting && !cleanupComplete) updates?.start()
   app.on('activate', () => {
     if (!quitting && !cleanupComplete && BrowserWindow.getAllWindows().length === 0) {
-      void backend?.start().then(() => createWindow()).then(() => sessionWindows?.restoreSavedWindows()).catch((error: unknown) => { console.error(error); app.exit(1) })
+      const restarted = backend?.start()
+      restarted?.catch(() => {})
+      void createWindow()
+        .then(() => restarted)
+        .then(() => {
+          if (!quitting && !cleanupComplete) return sessionWindows?.restoreSavedWindows()
+          return undefined
+        })
+        .catch((error: unknown) => failFatalStartup(error))
     }
   })
-}).catch((error: unknown) => { console.error(error); app.exit(1) })
+}).catch((error: unknown) => failFatalStartup(error))
 
 app.on('window-all-closed', () => { if (process.platform !== 'darwin') app.quit() })
 app.on('before-quit', (event) => {

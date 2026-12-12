@@ -77,7 +77,7 @@ vi.mock('electron', () => ({
   },
 }))
 
-import { BackendSupervisor } from '../src/main/backendSupervisor'
+import { BACKEND_STARTUP_TIMEOUT_MS, BackendSupervisor } from '../src/main/backendSupervisor'
 
 beforeEach(() => {
   mocks.forked.length = 0
@@ -225,5 +225,77 @@ describe('BackendSupervisor process lifecycle and isolation', () => {
     await vi.advanceTimersByTimeAsync(7_000)
     await hungAssertion
     expect(childB.killed).toBe(true)
+  })
+
+  it('allows cold-start initialization past 15s up to 60s, connects early windows once ready, and avoids caching failed getUserProfile', async () => {
+    expect(BACKEND_STARTUP_TIMEOUT_MS).toBe(60_000)
+    vi.useFakeTimers()
+    mocks.autoReady = false
+    const mainWin = mockWindow(1)
+    const supervisor = new BackendSupervisor({
+      requireTrustedWindow: () => mainWin,
+      isMainWindow: (w) => w === mainWin,
+      onWorkspaceRootChanged: () => {},
+    })
+
+    // Start backend in background and immediately send duplicate connectWindowPort calls before ready
+    // (matching preload initial backend-port:request + early renderer mount RPC)
+    const starting = supervisor.start()
+    const connectingPort1 = supervisor.connectWindowPort(mainWin, true)
+    const connectingPort2 = supervisor.connectWindowPort(mainWin, true)
+    await vi.advanceTimersByTimeAsync(25_000)
+    const child = mocks.forked[0]
+    expect(child.killed).toBe(false)
+    expect(mainWin.webContents.postMessage).not.toHaveBeenCalled()
+
+    // Backend finishes cold-start at 25s -> deduplicated into a single MessagePort attachment
+    child.emit('message', { type: 'ready', pid: child.pid })
+    await Promise.all([starting, connectingPort1, connectingPort2])
+    expect(mainWin.webContents.postMessage).toHaveBeenCalledOnce()
+
+    // Transient getUserProfile failure must NOT cache undefined for 60s
+    let failProfileOnce = true
+    child.postMessage = (msg: unknown) => {
+      child.posted.push(msg)
+      const call = msg as { type?: string; id?: number; method?: string }
+      if (call.type === 'main-call' && call.method === 'getUserProfile') {
+        if (failProfileOnce) {
+          failProfileOnce = false
+          queueMicrotask(() => child.emit('message', {
+            type: 'main-reply',
+            id: call.id,
+            ok: false,
+            error: { name: 'Error', message: 'Transient failure' },
+          }))
+        } else {
+          queueMicrotask(() => child.emit('message', {
+            type: 'main-reply',
+            id: call.id,
+            ok: true,
+            value: { alias: 'lianc', displayName: 'Liang Chen' },
+          }))
+        }
+      } else if (call.type === 'main-call' && call.method === 'shutdown') {
+        queueMicrotask(() => child.emit('message', { type: 'main-reply', id: call.id, ok: true, value: undefined }))
+      }
+    }
+    expect(await supervisor.getUserProfile()).toBeUndefined()
+    expect(await supervisor.getUserProfile()).toEqual({ alias: 'lianc', displayName: 'Liang Chen' })
+    await supervisor.close()
+
+    // Closing mid-startup kills the pending child immediately without waiting 60s
+    const slowSupervisor = new BackendSupervisor({
+      requireTrustedWindow: () => mainWin,
+      isMainWindow: () => true,
+      onWorkspaceRootChanged: () => {},
+    })
+    const pendingStart = slowSupervisor.start()
+    pendingStart.catch(() => {})
+    const slowChild = mocks.forked[1]
+    expect(slowChild.killed).toBe(false)
+    const fastClose = slowSupervisor.close()
+    await vi.advanceTimersByTimeAsync(100)
+    await fastClose
+    expect(slowChild.killed).toBe(true)
   })
 })

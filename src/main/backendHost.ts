@@ -21,12 +21,14 @@ import { registerRemoteVSCodeBridge } from './remoteVSCodeBridge'
 import { resolveLocalUserProfile } from './userProfile'
 import { registerWorkspaceBridge } from './workspaceBridge'
 
-// Run background services at BELOW_NORMAL priority so foreground window & renderer threads always preempt CPU.
-if (process.platform === 'win32') {
-  try {
-    os.setPriority(0, os.constants.priority.PRIORITY_BELOW_NORMAL)
-  } catch {
-    // Best-effort scheduling hint.
+function lowerBackendProcessPriority(): void {
+  // Run steady-state background services at BELOW_NORMAL priority after startup completes so foreground UI preempts CPU.
+  if (process.platform === 'win32') {
+    try {
+      os.setPriority(0, os.constants.priority.PRIORITY_BELOW_NORMAL)
+    } catch {
+      // Best-effort scheduling hint.
+    }
   }
 }
 
@@ -406,7 +408,10 @@ parentPort.on('message', (event: ParentPortEvent) => {
     case 'init': {
       initReadyPromise ??= initializeBackend(msg.config)
       void initReadyPromise.then(
-        () => postToMain({ type: 'ready', pid: process.pid }),
+        () => {
+          postToMain({ type: 'ready', pid: process.pid })
+          lowerBackendProcessPriority()
+        },
         (error: unknown) => {
           console.error('Backend Host initialization failed:', error)
           process.exit(1)

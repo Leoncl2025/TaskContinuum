@@ -1,7 +1,7 @@
 // @vitest-environment node
 import { execFile } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { chmod, copyFile, link, lstat, mkdir, readFile, rm, symlink, unlink, writeFile } from 'node:fs/promises'
+import { chmod, copyFile, link, lstat, mkdir, readFile, rm, symlink, unlink, utimes, writeFile } from 'node:fs/promises'
 import { request as httpRequest } from 'node:http'
 import { join, resolve } from 'node:path'
 import { promisify } from 'node:util'
@@ -15,7 +15,7 @@ import {
 import type { FileTransferApi, ReadFileRequest, TransferDevice, TransferStatus } from '../src/shared/fileTransfer'
 import { startFileTransferMcpBridge } from '../src/main/fileTransferMcpBridge'
 import { createBridgeApi } from '../src/main/fileTransferMcp/client'
-import { defaultDataDirectory, readEndpoint } from '../src/main/fileTransferMcp/descriptor'
+import { defaultDataDirectory, isOwnerOnlyWindowsDacl, parseSddlDacl, readEndpoint, writeEndpoint } from '../src/main/fileTransferMcp/descriptor'
 import type { LocalFileEndpoint } from '../src/main/fileTransferMcp/descriptor'
 import { MAX_BRIDGE_REQUEST_BYTES, MAX_BRIDGE_REQUESTS } from '../src/main/fileTransferMcp/protocol'
 import { createFileTransferMcpServer } from '../src/main/fileTransferMcp/server'
@@ -421,5 +421,52 @@ describe('file transfer MCP tools', () => {
     expect(defaultDataDirectory({ APPDATA: join(root, 'Roaming') }, 'win32')).toBe(join(root, 'Roaming', 'Task Continuum'))
     expect(defaultDataDirectory({ XDG_CONFIG_HOME: join(root, '.config') }, 'linux')).toBe(join(root, '.config', 'Task Continuum'))
     expect(defaultDataDirectory({ TASKCONTINUUM_DATA_DIR: root }, 'win32')).toBe(root)
+  })
+
+  it('validates language-independent SDDL DACLs strictly and cleans only stale 0-byte pending descriptors', async () => {
+    const ownerSid = 'S-1-12-1-2473162564-1213641737-1103248298-3929761040'
+    expect(isOwnerOnlyWindowsDacl(`D:PAI(A;;FA;;;${ownerSid})`, ownerSid)).toBe(true)
+    expect(isOwnerOnlyWindowsDacl(`D:PAI(A;;0x1200a9;;;${ownerSid})`, ownerSid)).toBe(true)
+    expect(isOwnerOnlyWindowsDacl('D:PAI(A;;FA;;;LA)', 'S-1-5-21-111-222-333-500', { isLocalMachineAccount: true })).toBe(true)
+    expect(isOwnerOnlyWindowsDacl('D:PAI(A;;FA;;;LA)', 'S-1-5-21-111-222-333-500', { isLocalMachineAccount: false })).toBe(false)
+    expect(isOwnerOnlyWindowsDacl(`D:PAI(A;;FA;;;${ownerSid})(A;;FR;;;WD)`, ownerSid)).toBe(false)
+    expect(isOwnerOnlyWindowsDacl(`D:PAI(A;;FA;;;${ownerSid})(A;;FA;;;BA)`, ownerSid)).toBe(false)
+    expect(isOwnerOnlyWindowsDacl(`D:PAI(A;;FA;;;${ownerSid})(A;;FA;;;SY)`, ownerSid)).toBe(false)
+    expect(isOwnerOnlyWindowsDacl(`D:PAI(A;;FA;;;${ownerSid})(A;;FR;;;MU)`, ownerSid)).toBe(false)
+    expect(isOwnerOnlyWindowsDacl(`D:PAI(D;;FR;;;${ownerSid})(A;;FA;;;${ownerSid})`, ownerSid)).toBe(false)
+    expect(isOwnerOnlyWindowsDacl('D:PAI', ownerSid)).toBe(false)
+    expect(isOwnerOnlyWindowsDacl('not-sddl', ownerSid)).toBe(false)
+    expect(parseSddlDacl(`D:PAI(A;;FA;;;SY)(A;;FR;;;${ownerSid})`).map((ace) => ace.trusteeSid)).toEqual([
+      'S-1-5-18',
+      ownerSid,
+    ])
+
+    const root = await directory()
+    const data = join(root, 'profile')
+    await mkdir(data, { recursive: true, mode: 0o700 })
+    const staleZero = join(data, `.${FILE_MCP_DESCRIPTOR}.${randomUUID()}`)
+    const freshZero = join(data, `.${FILE_MCP_DESCRIPTOR}.${randomUUID()}`)
+    const staleNonEmpty = join(data, `.${FILE_MCP_DESCRIPTOR}.${randomUUID()}`)
+    await writeFile(staleZero, '')
+    await writeFile(freshZero, '')
+    await writeFile(staleNonEmpty, '{"partial":true}')
+    const twoMinutesAgo = new Date(Date.now() - 120_000)
+    await utimes(staleZero, twoMinutesAgo, twoMinutesAgo)
+    await utimes(staleNonEmpty, twoMinutesAgo, twoMinutesAgo)
+
+    vi.stubEnv('DIRCMD', '/b /w /-n')
+    try {
+      const startedMs = performance.now()
+      await writeEndpoint(data, { schemaVersion: 1, port: 43210, token: 'a'.repeat(43) })
+      expect(await readEndpoint(data)).toEqual({ schemaVersion: 1, port: 43210, token: 'a'.repeat(43) })
+      if (process.platform === 'win32') {
+        expect(performance.now() - startedMs).toBeLessThan(1500)
+      }
+    } finally {
+      vi.unstubAllEnvs()
+    }
+    await expect(lstat(staleZero)).rejects.toMatchObject({ code: 'ENOENT' })
+    expect((await lstat(freshZero)).isFile()).toBe(true)
+    expect((await lstat(staleNonEmpty)).isFile()).toBe(true)
   })
 })

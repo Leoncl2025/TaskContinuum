@@ -35,7 +35,7 @@ import type { WorkspaceState } from '../shared/workspace'
 
 type LocalUserProfile = DesktopInfo['userProfile']
 
-const BACKEND_STARTUP_TIMEOUT_MS = 15_000
+export const BACKEND_STARTUP_TIMEOUT_MS = 60_000
 const BACKEND_SHUTDOWN_RPC_TIMEOUT_MS = 5_000
 const BACKEND_EXIT_TIMEOUT_MS = 1_500
 
@@ -49,6 +49,7 @@ export class BackendSupervisor {
   private child?: UtilityProcess
   private starting?: Promise<void>
   private closing?: Promise<void>
+  private started = false
   private stopping = false
   private nextCallId = 1
   private backendPid?: number
@@ -63,6 +64,7 @@ export class BackendSupervisor {
     window: BrowserWindow
     isMain: boolean
   }>()
+  private readonly connectingWindows = new Map<number, Promise<void>>()
   private readonly overriddenChannels = new Set<string>()
   private restoreIpcHooks?: () => void
 
@@ -117,14 +119,18 @@ export class BackendSupervisor {
     }) as typeof ipcMain.removeHandler
 
     const onPortRequest = (event: IpcMainEvent) => {
-      if (this.stopping) return
+      if (this.stopping || !this.started) return
       let window: BrowserWindow
       try {
         window = this.options.requireTrustedWindow(event as unknown as IpcMainInvokeEvent)
       } catch {
         return
       }
-      void this.connectWindowPort(window, this.options.isMainWindow(window))
+      void this.connectWindowPort(window, this.options.isMainWindow(window)).catch(() => {
+        if (!this.stopping && !window.isDestroyed() && !window.webContents.isDestroyed()) {
+          window.webContents.send('backend-port:disconnected')
+        }
+      })
     }
 
     ipcMain.on('backend-port:request', onPortRequest)
@@ -138,6 +144,7 @@ export class BackendSupervisor {
 
   async start(): Promise<void> {
     if (this.stopping) throw new Error('Backend Host supervisor is stopping.')
+    this.started = true
     if (this.child && !this.starting) return
     if (this.starting) return this.starting
 
@@ -262,16 +269,22 @@ export class BackendSupervisor {
   private async recoverAfterCrash(): Promise<void> {
     if (this.stopping) return
     try {
-      await this.start()
+      const liveEntries: Array<{ window: BrowserWindow; isMain: boolean }> = []
       for (const [windowId, entry] of [...this.attachedWindows.entries()]) {
         if (entry.window.isDestroyed() || entry.window.webContents.isDestroyed()) {
           this.attachedWindows.delete(windowId)
           continue
         }
-        await this.connectWindowPort(entry.window, entry.isMain)
+        liveEntries.push(entry)
       }
+      const starting = this.start()
+      await Promise.all([
+        starting,
+        ...liveEntries.map((entry) => this.connectWindowPort(entry.window, entry.isMain)),
+      ])
     } catch (error) {
       console.error('Backend Host crash recovery failed:', error)
+      this.notifyWindowsBackendDisconnected()
     }
   }
 
@@ -302,24 +315,35 @@ export class BackendSupervisor {
 
   async connectWindowPort(window: BrowserWindow, isMain: boolean): Promise<void> {
     if (this.stopping || window.isDestroyed() || window.webContents.isDestroyed()) return
-    await this.start()
-    if (this.stopping || window.isDestroyed() || window.webContents.isDestroyed() || !this.child) return
-
     const windowId = window.id
-    if (!this.attachedWindows.has(windowId)) {
-      window.once('closed', () => {
-        this.detachWindow(windowId)
-      })
-    }
-    this.attachedWindows.set(windowId, { window, isMain })
+    const existing = this.connectingWindows.get(windowId)
+    if (existing) return existing
 
-    const { port1, port2 } = new MessageChannelMain()
-    this.postToBackend({ type: 'attach-window', windowId, isMain }, [port2])
-    window.webContents.postMessage(
-      'backend-port:connect',
-      { windowId, isMain, overrides: [...this.overriddenChannels] },
-      [port1],
-    )
+    const work = (async () => {
+      await this.start()
+      if (this.stopping || window.isDestroyed() || window.webContents.isDestroyed() || !this.child) return
+
+      if (!this.attachedWindows.has(windowId)) {
+        window.once('closed', () => {
+          this.detachWindow(windowId)
+        })
+      }
+      this.attachedWindows.set(windowId, { window, isMain })
+
+      const { port1, port2 } = new MessageChannelMain()
+      this.postToBackend({ type: 'attach-window', windowId, isMain }, [port2])
+      window.webContents.postMessage(
+        'backend-port:connect',
+        { windowId, isMain, overrides: [...this.overriddenChannels] },
+        [port1],
+      )
+    })().finally(() => {
+      if (this.connectingWindows.get(windowId) === work) {
+        this.connectingWindows.delete(windowId)
+      }
+    })
+    this.connectingWindows.set(windowId, work)
+    return work
   }
 
   detachWindow(windowId: number): void {
@@ -451,9 +475,13 @@ export class BackendSupervisor {
     if (this.cachedUserProfile && this.cachedUserProfile.expiresAt > now) {
       return this.cachedUserProfile.value
     }
-    const value = await this.callBackend<LocalUserProfile | undefined>('getUserProfile').catch(() => undefined)
-    this.cachedUserProfile = { expiresAt: now + 60_000, value }
-    return value
+    try {
+      const value = await this.callBackend<LocalUserProfile | undefined>('getUserProfile')
+      this.cachedUserProfile = { expiresAt: Date.now() + 60_000, value }
+      return value
+    } catch {
+      return undefined
+    }
   }
 
   acquireInstallLock = (drainTimeoutMs?: number): Promise<void> =>
@@ -469,9 +497,12 @@ export class BackendSupervisor {
     this.restoreIpcHooks?.()
     this.restoreIpcHooks = undefined
     this.closing = (async () => {
-      await this.starting?.catch(() => undefined)
+      const wasStarting = Boolean(this.starting)
       const child = this.child
-      if (!child) return
+      if (!child) {
+        await this.starting?.catch(() => undefined)
+        return
+      }
       this.expectedExitChildren.add(child)
       let exited = false
       const exitPromise = new Promise<void>((resolve) => {
@@ -480,6 +511,27 @@ export class BackendSupervisor {
           resolve()
         })
       })
+
+      if (wasStarting) {
+        if (this.child === child) {
+          this.child = undefined
+          this.backendPid = undefined
+        }
+        try { child.kill() } catch { /* Already exited */ }
+        await this.starting?.catch(() => undefined)
+        if (!exited) {
+          let exitTimer: ReturnType<typeof setTimeout> | undefined
+          await Promise.race([
+            exitPromise,
+            new Promise<void>((resolve) => {
+              exitTimer = setTimeout(resolve, BACKEND_EXIT_TIMEOUT_MS)
+              exitTimer.unref?.()
+            }),
+          ])
+          if (exitTimer !== undefined) clearTimeout(exitTimer)
+        }
+        return
+      }
 
       let shutdownFailure: unknown
       let shutdownTimedOut = false
