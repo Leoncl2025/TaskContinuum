@@ -8,18 +8,35 @@ import { DevTunnelCli } from './cli'
 import { SdkTunnelCloud } from './cloud'
 import type { TunnelCloud, CloudConnection } from './cloud'
 import { DeviceSshKeys } from './identity'
-import { devTunnelIdSchema, devTunnelRouteSchema, sshFingerprint } from './protocol'
-import type { DevTunnelRoute } from './protocol'
+import {
+  devTunnelIdSchema,
+  devTunnelRouteSchema,
+  encodeTunnelPeerBeacon,
+  meshSshUsernamePrefix,
+  sshFingerprint,
+  type DevTunnelRoute,
+  type TunnelPeerBeacon,
+} from './protocol'
 import { openSessionSshBridge, startSessionSshHost } from './sessionSsh'
 
 const publicationSchema = z.object({ tunnelId: devTunnelIdSchema, sshPort: z.number().int().min(1024).max(65535), accountId: z.string().min(1).max(300), enabled: z.boolean().optional() }).strict()
 type Publication = z.infer<typeof publicationSchema>
+
+export interface DevTunnelMeshCallbacks {
+  getLocalBeacon?(): Promise<{ deviceId: string; username: string; machineName: string; controlPort?: number } | undefined>
+  acceptMeshPeer?(beacon: TunnelPeerBeacon): Promise<{ id: string; port: number; current: () => boolean } | undefined>
+  onSignedIn?(): void
+}
 
 export class ManagedDevTunnels {
   private operation?: { abort: AbortController; promise: Promise<void> }
   private refreshing?: Promise<void>
   private failedOperation?: 'signing-in' | 'starting'
   private publication?: Publication
+  private explicitStop = false
+  private lastPublishedBeacon?: string
+  private meshCallbacks?: DevTunnelMeshCallbacks
+  private readonly verifiedPeerBeacons = new Map<string, { beacon: TunnelPeerBeacon; verifiedAt: number }>()
   private host?: Awaited<ReturnType<typeof startSessionSshHost>>
   private cloudHost?: CloudConnection
   private state: DevTunnelStatus = { installed: false, state: 'idle' }
@@ -31,8 +48,21 @@ export class ManagedDevTunnels {
   private retryAfter = 0
   private failures = 0
 
-  constructor(directory: string, readonly keys: DeviceSshKeys, private readonly cli = new DevTunnelCli(), private readonly cloud: TunnelCloud = new SdkTunnelCloud(cli)) {
+  constructor(
+    directory: string,
+    readonly keys: DeviceSshKeys,
+    private readonly cli = new DevTunnelCli(undefined, join(directory, 'bin')),
+    private readonly cloud: TunnelCloud = new SdkTunnelCloud(cli),
+  ) {
     this.file = join(directory, 'dev-tunnel-publication.json')
+  }
+
+  setMeshCallbacks(callbacks?: DevTunnelMeshCallbacks): void {
+    this.meshCallbacks = callbacks
+  }
+
+  isExplicitlyStopped(): boolean {
+    return this.explicitStop
   }
 
   async status(refresh = false): Promise<DevTunnelStatus> {
@@ -66,7 +96,11 @@ export class ManagedDevTunnels {
 
   async startRecovery(restoreGrants: () => Promise<void>): Promise<void> {
     this.restoreGrants = restoreGrants
-    try { this.recoveryEnabled = publicationSchema.parse(await readJsonBounded(this.file, 4096)).enabled === true } catch (error) {
+    try {
+      const saved = publicationSchema.parse(await readJsonBounded(this.file, 4096))
+      this.recoveryEnabled = saved.enabled === true
+      this.explicitStop = saved.enabled === false
+    } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') { this.state.state = 'offline'; this.state.error = 'Saved publication is unreadable. It was not replaced.'; return }
     }
     const recover = () => {
@@ -75,6 +109,14 @@ export class ManagedDevTunnels {
     }
     if (!this.recovery) { this.recovery = setInterval(recover, 5000); this.recovery.unref() }
     recover()
+  }
+
+  wake(): void {
+    this.retryAfter = 0
+    this.failures = 0
+    if (this.recoveryEnabled && !this.operation && !this.cloudHost?.connected()) {
+      void this.publish().catch(() => undefined)
+    }
   }
 
   private run(state: 'signing-in' | 'starting', action: (signal: AbortSignal) => Promise<void>): Promise<void> {
@@ -101,13 +143,77 @@ export class ManagedDevTunnels {
       await this.cli.login(signal)
       const login = await this.cli.status(signal)
       if (!login.account) throw new Error('Company sign-in did not complete.')
+      this.explicitStop = false
       this.state = { installed: true, account: login.account, state: 'idle' }
+      queueMicrotask(() => this.meshCallbacks?.onSignedIn?.())
     })
+  }
+
+  private async resolveIncomingMeshPeer(
+    clientTunnelId: string,
+    keyBlob: Buffer,
+  ): Promise<{ id: string; port: number; current: () => boolean } | undefined> {
+    if (!this.meshCallbacks?.acceptMeshPeer || clientTunnelId === this.publication?.tunnelId) {
+      return undefined
+    }
+    const now = Date.now()
+    let beacon: TunnelPeerBeacon | undefined
+    const cached = this.verifiedPeerBeacons.get(clientTunnelId)
+    if (cached && now - cached.verifiedAt < 30_000) {
+      const cachedBlob = Buffer.from(cached.beacon.clientPublicKey.split(' ')[1], 'base64')
+      if (cachedBlob.equals(keyBlob)) {
+        beacon = cached.beacon
+      }
+    }
+    if (!beacon) {
+      beacon = await this.cli.inspectPeerBeacon(clientTunnelId, AbortSignal.timeout(8000)).catch(() => undefined)
+      if (!beacon) return undefined
+      this.verifiedPeerBeacons.set(clientTunnelId, { beacon, verifiedAt: Date.now() })
+    }
+    const expectedBlob = Buffer.from(beacon.clientPublicKey.split(' ')[1], 'base64')
+    if (!expectedBlob.equals(keyBlob)) {
+      return undefined
+    }
+    return this.meshCallbacks.acceptMeshPeer(beacon)
+  }
+
+  async syncBeacon(signal: AbortSignal = AbortSignal.timeout(15000)): Promise<void> {
+    if (!this.publication || !this.host || !this.cloudHost?.connected() || !this.meshCallbacks?.getLocalBeacon) return
+    const localInfo = await this.meshCallbacks.getLocalBeacon()
+    if (!localInfo) return
+    const clientKey = await this.keys.get('client')
+    const encoded = encodeTunnelPeerBeacon({
+      deviceId: localInfo.deviceId,
+      username: localInfo.username,
+      machineName: localInfo.machineName,
+      hostPublicKey: this.host.publicKey,
+      clientPublicKey: clientKey.publicKey,
+      sshPort: this.host.port,
+      controlPort: localInfo.controlPort,
+    })
+    if (encoded === this.lastPublishedBeacon) return
+    await this.cli.updateBeacon(this.publication.tunnelId, encoded, signal)
+    this.lastPublishedBeacon = encoded
+  }
+
+  async discoverPeers(signal: AbortSignal = AbortSignal.timeout(15000)): Promise<TunnelPeerBeacon[]> {
+    const login = await this.cli.status(signal)
+    if (!login.accountId) return []
+    const peers = await this.cli.listPeers(signal)
+    const now = Date.now()
+    const filtered: TunnelPeerBeacon[] = []
+    for (const peer of peers) {
+      if (peer.tunnelId === this.publication?.tunnelId) continue
+      this.verifiedPeerBeacons.set(peer.tunnelId, { beacon: peer, verifiedAt: now })
+      filtered.push(peer)
+    }
+    return filtered
   }
 
   publish(): Promise<void> {
     if (this.cloudHost?.connected()) return Promise.resolve()
     return this.run('starting', async (signal) => {
+      await this.cli.ensureRuntime(signal)
       const login = await this.cli.status(signal)
       if (!login.accountId) throw new Error('Sign in with your company account before publishing.')
       let saved: Publication | undefined
@@ -120,11 +226,32 @@ export class ManagedDevTunnels {
       const previousCloud = this.cloudHost
       this.cloudHost = undefined
       await previousCloud?.close().catch(() => undefined)
-      const ssh = this.host ?? await startSessionSshHost(key, saved?.sshPort)
+      const ssh = this.host ?? await startSessionSshHost(
+        key,
+        saved?.sshPort,
+        (tunnelId, keyBlob) => this.resolveIncomingMeshPeer(tunnelId, keyBlob),
+      )
       this.host = ssh
       try {
         signal.throwIfAborted()
-        const tunnelId = saved?.tunnelId ?? await this.cli.create(`taskcontinuum-${randomUUID().replaceAll('-', '')}`, signal)
+        let initialBeacon: string | undefined
+        if (!saved?.tunnelId && this.meshCallbacks?.getLocalBeacon) {
+          const localInfo = await this.meshCallbacks.getLocalBeacon().catch(() => undefined)
+          if (localInfo) {
+            const clientKey = await this.keys.get('client')
+            initialBeacon = encodeTunnelPeerBeacon({
+              deviceId: localInfo.deviceId,
+              username: localInfo.username,
+              machineName: localInfo.machineName,
+              hostPublicKey: ssh.publicKey,
+              clientPublicKey: clientKey.publicKey,
+              sshPort: ssh.port,
+              controlPort: localInfo.controlPort,
+            })
+          }
+        }
+        const tunnelId = saved?.tunnelId ?? await this.cli.create(`taskcontinuum-${randomUUID().replaceAll('-', '')}`, signal, initialBeacon)
+        if (initialBeacon) this.lastPublishedBeacon = initialBeacon
         this.publication = { tunnelId, sshPort: ssh.port, accountId: login.accountId, enabled: saved?.enabled ?? false }
         this.state.tunnelId = tunnelId
         await writeJsonAtomic(this.file, this.publication)
@@ -134,11 +261,13 @@ export class ManagedDevTunnels {
         await this.restoreGrants?.()
         signal.throwIfAborted()
         this.publication.enabled = true
+        this.explicitStop = false
         await writeJsonAtomic(this.file, this.publication)
         this.recoveryEnabled = true
         this.failures = 0
         this.retryAfter = 0
         this.state = { installed: true, account: login.account, state: 'hosting', tunnelId, hostFingerprint: sshFingerprint(key.publicKey) }
+        await this.syncBeacon(signal).catch(() => undefined)
       } catch (error) {
         if (!recovering) await this.releaseHost()
         else { const cloud = this.cloudHost; this.cloudHost = undefined; await cloud?.close() }
@@ -196,11 +325,26 @@ export class ManagedDevTunnels {
     } catch (error) { clearTimeout(timeout); await outer.close().catch(() => undefined); throw error }
   }
 
+  async connectMesh(peer: TunnelPeerBeacon, targetPort: number, signal: AbortSignal): Promise<{ port: number; close(): void }> {
+    if (!this.publication?.tunnelId) {
+      throw new Error('Publish this machine on Dev Tunnel before connecting to a mesh peer.')
+    }
+    const route: DevTunnelRoute = {
+      kind: 'dev-tunnel',
+      tunnelId: peer.tunnelId,
+      sshPort: peer.sshPort,
+      hostPublicKey: peer.hostPublicKey,
+      clientPublicKey: (await this.keys.get('client')).publicKey,
+    }
+    return this.connect(route, `${meshSshUsernamePrefix}${this.publication.tunnelId}`, targetPort, signal)
+  }
+
   private async releaseHost(): Promise<void> {
     const cloud = this.cloudHost
     const ssh = this.host
     this.cloudHost = undefined
     this.host = undefined
+    this.lastPublishedBeacon = undefined
     await Promise.allSettled([ssh?.close(), cloud?.close()])
   }
 
@@ -214,6 +358,7 @@ export class ManagedDevTunnels {
 
   async stop(): Promise<void> {
     this.recoveryEnabled = false
+    this.explicitStop = true
     await this.cancel()
     await this.releaseHost()
     if (this.publication) { this.publication.enabled = false; await writeJsonAtomic(this.file, this.publication) }
@@ -223,11 +368,14 @@ export class ManagedDevTunnels {
 
   reset(): Promise<void> {
     this.recoveryEnabled = false
+    this.explicitStop = false
     return this.run('starting', async (signal) => {
       await this.releaseHost()
       signal.throwIfAborted()
       await rm(this.file, { force: true })
       this.publication = undefined
+      this.lastPublishedBeacon = undefined
+      this.verifiedPeerBeacons.clear()
       this.state = { installed: this.state.installed, account: this.state.account, state: 'idle' }
     })
   }

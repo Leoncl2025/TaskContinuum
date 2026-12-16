@@ -33,6 +33,7 @@ import type { GroupSessionId, GroupSessionMessage } from '../shared/groupSession
 const workspacePolicySchema = z.object({ root: z.string().min(1), canSend: z.boolean() }).strict()
 const pairingSchema = z.object({ id: z.uuid(), participant: remoteClientSchema, publicKey: sshPublicKeySchema,
   token: z.string().regex(/^[a-zA-Z0-9_-]{43}$/), expiresAt: z.iso.datetime(),
+  meshTrusted: z.boolean().optional(),
   // Preserve retired grants as opaque data, never as authorization or session discovery.
   sessions: z.array(z.unknown()).max(32).optional(),
   workspaces: z.array(workspacePolicySchema).max(DEVICE_TRUST_LIMITS.workspaces).default([]),
@@ -65,13 +66,23 @@ export class VSCodeDeviceHost {
   private fileSource?: FileTransferSource
   private fileBudget = new FileTransferBudget()
   private groupSessionReader?: (root: string, groupId: GroupSessionId) => Promise<GroupSessionMessage[] | undefined>
+  private meshGroupSessionReader?: (groupId: GroupSessionId) => Promise<GroupSessionMessage[] | undefined>
+  private meshWorkspaceProvisioner?: (taskId?: string) => Promise<string>
 
   constructor(private readonly directory: string, private readonly protector: DeviceProtector, private readonly operations?: DesktopOperations) {}
 
   get hasActiveWork(): boolean { return !!this.agentHostCreations?.hasActiveWork || !!this.agentHostGateway?.hasActiveWork() }
 
-  setGroupSessionReader(reader: (root: string, groupId: GroupSessionId) => Promise<GroupSessionMessage[] | undefined>): void {
+  setGroupSessionReader(
+    reader: (root: string, groupId: GroupSessionId) => Promise<GroupSessionMessage[] | undefined>,
+    meshReader?: (groupId: GroupSessionId) => Promise<GroupSessionMessage[] | undefined>,
+  ): void {
     this.groupSessionReader = reader
+    this.meshGroupSessionReader = meshReader
+  }
+
+  setMeshWorkspaceProvisioner(provisioner: (taskId?: string) => Promise<string>): void {
+    this.meshWorkspaceProvisioner = provisioner
   }
 
   setFileTransferSource(source: FileTransferSource, budget = new FileTransferBudget()): void {
@@ -111,6 +122,17 @@ export class VSCodeDeviceHost {
       if (this.closed || !this.permitted(pairId) || !current?.workspaces.some((item) => item.root === policy.root && item.canSend)) throw new AgentHostCreationRequestError(403, 'Workspace send permission changed.')
       return canonical
     }
+    if (pair.meshTrusted && this.meshWorkspaceProvisioner) {
+      const meshRoot = await canonicalPolicyRoot(await this.meshWorkspaceProvisioner())
+      if (await agentHostCreationWorkspaceId(meshRoot) === workspaceId) {
+        await this.writing
+        const current = this.state!.pairs.find((item) => item.id === pairId)
+        if (this.closed || !this.permitted(pairId) || !current?.meshTrusted) {
+          throw new AgentHostCreationRequestError(403, 'Mesh send permission changed.')
+        }
+        return meshRoot
+      }
+    }
     throw new AgentHostCreationRequestError(403, 'The paired workspace does not currently grant send permission.')
   }
 
@@ -124,12 +146,23 @@ export class VSCodeDeviceHost {
   private async agentHostWorkers(pair: Pairing, taskId: string, callerProviders: Set<string> = new Set(['copilotcli', 'codex'])) {
     if (!this.agentHosts || !this.agentHostCreations) throw new DeviceRequestError(404, true)
     await this.agentHostCreations.checkReady()
-    const policies = JSON.stringify(pair.workspaces)
+    const policies = JSON.stringify({ workspaces: pair.workspaces, meshTrusted: pair.meshTrusted })
     const workspaces: AgentHostCreationWorkspace[] = []
     for (const policy of pair.workspaces) {
       const workspace = await describeAgentHostCreationWorkspace(policy.root, taskId, policy.canSend)
       if (workspaces.some((existing) => existing.id === workspace.id)) continue
       workspaces.push(workspace)
+    }
+    if (pair.meshTrusted && this.meshWorkspaceProvisioner && !workspaces.some((w) => w.canSend && (w.taskState === 'available' || w.taskState === 'bound'))) {
+      try {
+        const meshRoot = await this.meshWorkspaceProvisioner(taskId)
+        const meshWs = await describeAgentHostCreationWorkspace(meshRoot, taskId, true)
+        if (!workspaces.some((existing) => existing.id === meshWs.id)) {
+          workspaces.push(meshWs)
+        }
+      } catch {
+        // Ignore provisioning error and return available workspaces.
+      }
     }
     const rawHosts = await this.agentHosts.registry.creationHosts(AbortSignal.any([this.abort.signal, AbortSignal.timeout(8000)]))
     const supportsMultiProvider = callerProviders.has('codex')
@@ -152,7 +185,7 @@ export class VSCodeDeviceHost {
     const owner = await this.agentHosts.registry.creationOwner()
     await this.writing
     const current = this.state!.pairs.find((item) => item.id === pair.id)
-    if (this.closed || !current || !this.permitted(pair.id) || JSON.stringify(current.workspaces) !== policies) throw new AgentHostCreationRequestError(403, 'The device pairing or authorized workspace policy changed.')
+    if (this.closed || !current || !this.permitted(pair.id) || JSON.stringify({ workspaces: current.workspaces, meshTrusted: current.meshTrusted }) !== policies) throw new AgentHostCreationRequestError(403, 'The device pairing or authorized workspace policy changed.')
     return agentHostWorkerCatalogSchema.parse({ ownerId: this.state!.ownerId, deviceId: pair.id, owner, hosts, workspaces })
   }
 
@@ -192,6 +225,33 @@ export class VSCodeDeviceHost {
         },
       } : {}) }
     }
+    if (pair.meshTrusted) {
+      const localOwner = await this.agentHosts.registry.creationOwner()
+      if (target.owner.clientId === localOwner.clientId) {
+        await this.writing
+        const current = this.state!.pairs.find((item) => item.id === pair.id)
+        if (!current || !this.permitted(pair.id) || !current.meshTrusted) {
+          throw new Error('Device mesh policy changed.')
+        }
+        const actor = JSON.stringify(pair.participant)
+        const authority = this.agentHosts
+        return {
+          canSend: true,
+          actor: pair.participant,
+          canReferenceSource: () => true,
+          current: () => {
+            const latest = this.state?.pairs.find((item) => item.id === pair.id)
+            return !this.closed
+              && this.agentHosts === authority
+              && !!latest
+              && latest.token === token
+              && this.permitted(pair.id)
+              && latest.meshTrusted === true
+              && JSON.stringify(latest.participant) === actor
+          },
+        }
+      }
+    }
     throw new Error('The exact Agent Host chat has not been locally confirmed for an available workspace.', { cause: scopeError })
   }
 
@@ -224,8 +284,23 @@ export class VSCodeDeviceHost {
         return undefined
       }
     }))
-    const sessions = described.filter((item): item is AgentHostSession => item !== undefined)
-    return { ownerId: this.state!.ownerId, deviceId: pair.id, sessions }
+    const byKey = new Map<string, AgentHostSession>()
+    for (const item of described) {
+      if (item) byKey.set(agentHostKey(item), item)
+    }
+    if (pair.meshTrusted) {
+      const localList = await this.agentHosts.registry.list().catch(() => ({ sessions: [] as AgentHostSession[], warnings: [] }))
+      await this.writing
+      const current = this.state?.pairs.find((item) => item.id === pair.id)
+      if (!this.closed && current && this.permitted(pair.id) && current.meshTrusted) {
+        for (const session of localList.sessions) {
+          if (!callerProviders.has(session.provider)) continue
+          const key = agentHostKey(session)
+          if (!byKey.has(key)) byKey.set(key, session)
+        }
+      }
+    }
+    return { ownerId: this.state!.ownerId, deviceId: pair.id, sessions: [...byKey.values()] }
   }
 
   private async forkOrPromoteForPair(
@@ -236,7 +311,7 @@ export class VSCodeDeviceHost {
     title?: string,
   ): Promise<AgentHostSession> {
     if (!this.agentHosts) throw new DeviceRequestError(404)
-    const policySnapshot = JSON.stringify(pair.workspaces)
+    const policySnapshot = JSON.stringify({ workspaces: pair.workspaces, meshTrusted: pair.meshTrusted })
     let authorizedRoot: string | undefined
     for (const workspace of pair.workspaces) {
       if (!workspace.canSend) continue
@@ -254,7 +329,14 @@ export class VSCodeDeviceHost {
       authorizedRoot = await canonicalPolicyRoot(workspace.root)
       break
     }
-    if (!authorizedRoot) {
+    let authorizedViaMesh = false
+    if (!authorizedRoot && pair.meshTrusted) {
+      const localOwner = await this.agentHosts.registry.creationOwner()
+      if (target.owner.clientId === localOwner.clientId) {
+        authorizedViaMesh = true
+      }
+    }
+    if (!authorizedRoot && !authorizedViaMesh) {
       throw new AgentHostCreationRequestError(403, 'The paired workspace does not grant send permission for this session.')
     }
 
@@ -264,21 +346,23 @@ export class VSCodeDeviceHost {
 
     await this.load()
     const current = this.state!.pairs.find((item) => item.id === pair.id)
-    if (this.closed || !current || !this.permitted(pair.id) || JSON.stringify(current.workspaces) !== policySnapshot) {
+    if (this.closed || !current || !this.permitted(pair.id) || JSON.stringify({ workspaces: current.workspaces, meshTrusted: current.meshTrusted }) !== policySnapshot) {
       throw new AgentHostCreationRequestError(403, 'The device pairing or workspace policy changed.')
     }
 
-    const createdTarget = agentHostTargetSchema.parse({
-      sessionId: created.sessionId,
-      chatId: created.chatId,
-      owner: created.owner,
-    })
-    const before = await readRepositorySessionLinks(authorizedRoot)
-    await bindRepositoryAgentHostCreation(authorizedRoot, taskId, createdTarget, before.revision)
-    const after = await readRepositorySessionLinks(authorizedRoot)
-    const boundLink = taskSessionLinks(after.document.bindings, taskId).find((item) => agentHostKey(item) === agentHostKey(createdTarget))
-    if (boundLink) {
-      await recordLocalLink(this.directory, authorizedRoot, taskId, boundLink, created.owner)
+    if (authorizedRoot) {
+      const createdTarget = agentHostTargetSchema.parse({
+        sessionId: created.sessionId,
+        chatId: created.chatId,
+        owner: created.owner,
+      })
+      const before = await readRepositorySessionLinks(authorizedRoot)
+      await bindRepositoryAgentHostCreation(authorizedRoot, taskId, createdTarget, before.revision)
+      const after = await readRepositorySessionLinks(authorizedRoot)
+      const boundLink = taskSessionLinks(after.document.bindings, taskId).find((item) => agentHostKey(item) === agentHostKey(createdTarget))
+      if (boundLink) {
+        await recordLocalLink(this.directory, authorizedRoot, taskId, boundLink, created.owner)
+      }
     }
     return agentHostSessionSchema.parse(created)
   }
@@ -368,6 +452,16 @@ export class VSCodeDeviceHost {
 
   async list(): Promise<Pairing[]> { await this.load(); return structuredClone(this.state!.pairs) }
   async ownerId(): Promise<string> { await this.load(); return this.state!.ownerId }
+  async setMeshTrust(id: string, meshTrusted: boolean): Promise<void> {
+    await this.update((state) => {
+      const pair = state.pairs.find((item) => item.id === id)
+      if (!pair) throw new Error('Device not paired.')
+      if (meshTrusted) pair.meshTrusted = true
+      else delete pair.meshTrusted
+    })
+    this.agentHostGateway?.revalidate()
+  }
+
   async setWorkspace(id: string, root: string, permission: boolean | null): Promise<void> {
     const originalRoot = root
     root = permission === null ? await canonicalPolicyRoot(root).catch(() => process.platform === 'win32' ? root.toLowerCase() : root) : await canonicalPolicyRoot(root)
@@ -400,18 +494,30 @@ export class VSCodeDeviceHost {
     nextAfterMessageId?: string
   }> {
     const empty = { ownerId: this.state!.ownerId, deviceId: pair.id, groupId, messages: [] as GroupSessionMessage[] }
-    if (!this.groupSessionReader || !pair.workspaces.length) return empty
-    for (const workspace of pair.workspaces) {
+    if (!this.groupSessionReader && !this.meshGroupSessionReader) return empty
+    if (!pair.workspaces.length && !pair.meshTrusted) return empty
+    let foundFromMesh: GroupSessionMessage[] | undefined
+    if (pair.meshTrusted && this.meshGroupSessionReader) {
+      foundFromMesh = await this.meshGroupSessionReader(groupId).catch(() => undefined)
+      if (foundFromMesh?.length) {
+        await this.writing
+        const current = this.state?.pairs.find((item) => item.id === pair.id)
+        if (this.closed || !current || !this.permitted(pair.id) || !current.meshTrusted) {
+          throw new DeviceRequestError(403)
+        }
+      }
+    }
+    for (const workspace of pair.workspaces.length ? pair.workspaces : (foundFromMesh?.length ? [{ root: '__mesh__', canSend: true }] : [])) {
       let found: GroupSessionMessage[] | undefined
       try {
-        found = await this.groupSessionReader(workspace.root, groupId)
+        found = workspace.root === '__mesh__' ? foundFromMesh : await this.groupSessionReader?.(workspace.root, groupId)
       } catch {
         continue
       }
       if (!found?.length) continue
       await this.writing
       const current = this.state?.pairs.find((item) => item.id === pair.id)
-      if (this.closed || !current || !this.permitted(pair.id) || !current.workspaces.some((item) => item.root === workspace.root)) {
+      if (this.closed || !current || !this.permitted(pair.id) || (workspace.root === '__mesh__' ? !current.meshTrusted : !current.workspaces.some((item) => item.root === workspace.root))) {
         throw new DeviceRequestError(403)
       }
 
@@ -488,7 +594,7 @@ export class VSCodeDeviceHost {
       signal.throwIfAborted()
       await this.writing
       const current = this.state?.pairs.find((item) => item.id === pair.id)
-      if (!current || current.token !== pair.token || !this.permitted(pair.id) || !current.workspaces.length) {
+      if (!current || current.token !== pair.token || !this.permitted(pair.id) || (!current.workspaces.length && !current.meshTrusted)) {
         throw new FileTransferError('ACCESS_DENIED', 'The trusted device pairing is unavailable, revoked or expired.')
       }
     }

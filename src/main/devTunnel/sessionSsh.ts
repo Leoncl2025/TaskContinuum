@@ -6,8 +6,13 @@ import type { Duplex } from 'node:stream'
 import ssh2 from 'ssh2'
 import type { Connection } from 'ssh2'
 import { z } from 'zod'
-import { sshPublicKeySchema } from './protocol'
+import { devTunnelIdSchema, meshSshUsernamePrefix, sshPublicKeySchema } from './protocol'
 import { DEVICE_TRUST_LIMITS, PRIVATE_DEVICE_LIFETIME_MS } from '../../shared/deviceTrust'
+
+export type DynamicMeshPeerResolver = (
+  clientTunnelId: string,
+  keyBlob: Buffer,
+) => Promise<{ id: string; port: number; current: () => boolean } | undefined>
 
 type Access = { id: string; key: Buffer; port: number } & (
   { kind: 'metadata'; current: () => boolean } | { kind: 'device'; expires: number }
@@ -46,7 +51,11 @@ export function encodeDeviceSshKey(privateKeyObject: KeyObject): SshKeyPair {
   return { publicKey, privateKey }
 }
 
-export async function startSessionSshHost(key: SshKeyPair, port = 0) {
+export async function startSessionSshHost(
+  key: SshKeyPair,
+  port = 0,
+  resolveDynamicMeshPeer?: DynamicMeshPeerResolver,
+) {
   const grants = new Map<string, Access>()
   const connections = new Map<Connection, string | undefined>()
   const sockets = new Set<Socket>()
@@ -67,23 +76,70 @@ export async function startSessionSshHost(key: SshKeyPair, port = 0) {
     connection.on('error', () => {})
     connection.on('close', () => { clearTimeout(loginTimer); clearTimeout(expiry); connections.delete(connection) })
     connection.on('authentication', (context) => {
-      const candidate = grants.get(context.username)
-      const peers = [...connections].filter(([peer, id]) => peer !== connection && id && grants.get(id)?.kind === candidate?.kind)
-      if (++attempts > 5 || !candidate || (candidate.kind === 'metadata' ? !candidate.current() : candidate.expires <= Date.now()) || context.method !== 'publickey'
-        || peers.length >= DEVICE_TRUST_LIMITS.devices
-        || context.key.algo !== 'ssh-ed25519' || !context.key.data.equals(candidate.key)) { context.reject(['publickey']); return }
-      const parsed = ssh2.utils.parseKey(`ssh-ed25519 ${candidate.key.toString('base64')}`)
-      if (parsed instanceof Error || context.signature && parsed.verify(context.blob!, context.signature, context.hashAlgo) !== true) { context.reject(['publickey']); return }
-      access = candidate
-      connections.set(connection, candidate.id)
-      clearTimeout(expiry)
-      const checkExpiry = () => {
-        if (!allowed()) { connection.end(); return }
-        expiry = setTimeout(checkExpiry, candidate.kind === 'metadata' ? 1000 : Math.min(86400000, Math.max(1, candidate.expires - Date.now())))
-        expiry.unref()
+      if (++attempts > 5 || context.method !== 'publickey' || context.key.algo !== 'ssh-ed25519') {
+        context.reject(['publickey'])
+        return
       }
-      checkExpiry()
-      context.accept()
+      const finishAuth = (candidate: Access | undefined) => {
+        if (closed || !candidate) {
+          context.reject(['publickey'])
+          return
+        }
+        const peers = [...connections].filter(([peer, id]) => peer !== connection && id && grants.get(id)?.kind === candidate.kind)
+        if ((candidate.kind === 'metadata' ? !candidate.current() : candidate.expires <= Date.now())
+          || peers.length >= DEVICE_TRUST_LIMITS.devices
+          || !context.key.data.equals(candidate.key)) {
+          context.reject(['publickey'])
+          return
+        }
+        const parsed = ssh2.utils.parseKey(`ssh-ed25519 ${candidate.key.toString('base64')}`)
+        if (parsed instanceof Error || (context.signature && parsed.verify(context.blob!, context.signature, context.hashAlgo) !== true)) {
+          context.reject(['publickey'])
+          return
+        }
+        if (context.signature) {
+          access = candidate
+          connections.set(connection, candidate.id)
+          clearTimeout(expiry)
+          const checkExpiry = () => {
+            if (!allowed()) { connection.end(); return }
+            expiry = setTimeout(checkExpiry, candidate.kind === 'metadata' ? 1000 : Math.min(86400000, Math.max(1, candidate.expires - Date.now())))
+            expiry.unref()
+          }
+          checkExpiry()
+        }
+        context.accept()
+      }
+
+      if (context.username.startsWith(meshSshUsernamePrefix) && resolveDynamicMeshPeer) {
+        const rawTunnelId = context.username.slice(meshSshUsernamePrefix.length)
+        const validTunnel = devTunnelIdSchema.safeParse(rawTunnelId)
+        if (!validTunnel.success) {
+          context.reject(['publickey'])
+          return
+        }
+        void resolveDynamicMeshPeer(validTunnel.data, Buffer.from(context.key.data)).then((resolved) => {
+          if (!resolved || closed) {
+            finishAuth(undefined)
+            return
+          }
+          try {
+            register({
+              id: resolved.id,
+              key: Buffer.from(context.key.data),
+              port: resolved.port,
+              kind: 'metadata',
+              current: resolved.current,
+            }, connection)
+            finishAuth(grants.get(resolved.id))
+          } catch {
+            finishAuth(undefined)
+          }
+        }, () => finishAuth(undefined))
+        return
+      }
+
+      finishAuth(grants.get(context.username))
     })
     connection.on('request', (_accept, reject) => reject?.())
     connection.on('session', (_accept, reject) => reject())
@@ -111,14 +167,14 @@ export async function startSessionSshHost(key: SshKeyPair, port = 0) {
   await new Promise<void>((resolve, reject) => { server.once('error', reject); server.listen(port, '127.0.0.1', resolve) })
   const address = server.address()
   if (!address || typeof address === 'string') { server.close(); throw new Error('The private SSH endpoint could not bind.') }
-  function register(access: Access): void {
+  function register(access: Access, keepConnection?: Connection): void {
     z.uuid().parse(access.id)
     z.number().int().min(1024).max(65535).parse(access.port)
     if (closed) throw new Error('The private SSH endpoint is closed.')
     for (const [id, existing] of grants) {
       if (existing.kind === 'device' ? existing.expires <= Date.now() : !existing.current()) {
         grants.delete(id)
-        for (const [connection, grantId] of connections) if (grantId === id) connection.end()
+        for (const [connection, grantId] of connections) if (grantId === id && connection !== keepConnection) connection.end()
       }
     }
     const prior = grants.get(access.id)
@@ -130,7 +186,7 @@ export async function startSessionSshHost(key: SshKeyPair, port = 0) {
       if (prior.kind === 'metadata' && access.kind === 'metadata') { prior.current = access.current; return }
       if (prior.kind === 'device' && access.kind === 'device' && prior.expires === access.expires) return
     }
-    for (const [connection, grantId] of connections) if (grantId === access.id) connection.end()
+    for (const [connection, grantId] of connections) if (grantId === access.id && connection !== keepConnection) connection.end()
     grants.set(access.id, access)
   }
   return {
@@ -165,7 +221,11 @@ export async function openSessionSshBridge(stream: Duplex, options: {
   key: SshKeyPair; hostPublicKey: string; grantId: string; targetPort: number; signal: AbortSignal
 }): Promise<{ port: number; close(): void }> {
   const expected = Buffer.from(sshPublicKeySchema.parse(options.hostPublicKey).split(' ')[1], 'base64')
-  z.uuid().parse(options.grantId)
+  if (options.grantId.startsWith(meshSshUsernamePrefix)) {
+    devTunnelIdSchema.parse(options.grantId.slice(meshSshUsernamePrefix.length))
+  } else {
+    z.uuid().parse(options.grantId)
+  }
   z.number().int().min(1024).max(65535).parse(options.targetPort)
   const client = new ssh2.Client()
   const sockets = new Set<Socket>()

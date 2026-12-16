@@ -41,6 +41,7 @@ import {
   appendGroupSessionConfigRecord,
   createGroupSessionConfigRecord,
   groupSessionRecordPath,
+  parseGroupSessionConfigRecord,
   readGroupSessionConfigRecords,
   resolveGroupSessionConfigs,
   serializeGroupSessionConfigRecord,
@@ -51,6 +52,7 @@ import type {
   GroupSessionConfigTrust,
   ResolvedGroupSessionConfigs,
 } from './groupSessionRecords'
+import { DevTunnelMeshNode, type PinnedMeshPeer } from './meshNode'
 import {
   appendRecord, bindingTargets, canonicalJson, parseRecord, readRecords, recordClosure, recordPath, RemoteConfigError, resolveRecords, serializeRecord, unionRecords, verifyRecordSignature,
 } from './records'
@@ -124,7 +126,9 @@ export interface WorkspaceSyncOptions {
   directory: string
   keys: Pick<DeviceSshKeys, 'get'>
   tunnels: Pick<ManagedDevTunnels, 'publish' | 'publicEndpoint' | 'authorize' | 'authorizeTrust' | 'revoke' | 'connect'>
+    & Partial<Pick<ManagedDevTunnels, 'status' | 'setMeshCallbacks' | 'syncBeacon' | 'discoverPeers' | 'connectMesh' | 'isExplicitlyStopped'>>
   host: Pick<VSCodeDeviceHost, 'pair' | 'setWorkspace' | 'start' | 'ownerId' | 'list' | 'revoke'>
+    & Partial<Pick<VSCodeDeviceHost, 'setMeshTrust'>>
   devices: Pick<VSCodeDeviceClient, 'import' | 'connectOwner' | 'reconnectOwner' | 'disconnectOwner' | 'ownerConnected' | 'publicIdentities'>
   groupSessions?: GroupSessionSyncBridge
   identity?(): Promise<Awaited<ReturnType<typeof readClientIdentity>>>
@@ -145,6 +149,7 @@ function abortable<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
 
 export class WorkspaceSyncService {
   private readonly enrollments: LocalEnrollments
+  private readonly mesh?: DevTunnelMeshNode
   private readonly runtimes = new Map<string, Runtime>()
   private readonly starting = new Map<string, Promise<Runtime | undefined>>()
   private readonly blockedBackends = new Map<string, () => void>()
@@ -155,7 +160,155 @@ export class WorkspaceSyncService {
   private restoring = false
   private closed = false
 
-  constructor(private readonly options: WorkspaceSyncOptions) { this.enrollments = new LocalEnrollments(options.directory) }
+  constructor(private readonly options: WorkspaceSyncOptions) {
+    this.enrollments = new LocalEnrollments(options.directory)
+    if (!options.createReplica && options.tunnels.status) {
+      this.mesh = new DevTunnelMeshNode({
+        directory: options.directory,
+        keys: options.keys,
+        tunnels: options.tunnels as DevTunnelMeshNode['options']['tunnels'],
+        host: options.host,
+        devices: options.devices,
+        identity: options.identity,
+        hooks: {
+          getOutgoingPayload: (activeRoot) => this.getMeshOutgoingPayload(activeRoot),
+          applyIncomingPayload: (senderId, senderIdentity, payload) =>
+            this.applyMeshIncomingPayload(senderId, senderIdentity, payload),
+          onMeshStateChanged: () => this.onMeshStateChanged(),
+        },
+      })
+    }
+  }
+
+  private get isDistributedMode(): boolean {
+    return !this.options.createReplica
+  }
+
+  private async getMeshOutgoingPayload(activeRoot?: string) {
+    const targetRoot = activeRoot ?? this.activeWorkspaceRoot ?? [...this.runtimes.keys()][0]
+    const runtime = targetRoot ? this.runtimes.get(targetRoot) : undefined
+    if (!runtime || runtime.closed) {
+      return {
+        records: [] as RemoteRecord[],
+        groupRecords: [] as GroupSessionConfigRecord[],
+        aliases: { ...(this.mesh?.getAliases() ?? {}) },
+      }
+    }
+    const [canonical, pending, canonicalGroups, pendingGroups] = await Promise.all([
+      readRecords(runtime.metadata.recordsRoot),
+      runtime.store.getPendingRecords(),
+      readGroupSessionConfigRecords(runtime.groupRecordsRoot),
+      readGroupSessionConfigRecords(runtime.groupOutboxRoot),
+    ])
+    return {
+      workspaceId: runtime.enrollment.workspaceId,
+      records: unionRecords(canonical, pending).slice(0, 512),
+      groupRecords: unionGroupSessionConfigRecords(canonicalGroups, pendingGroups).slice(0, 256),
+      aliases: { ...(this.mesh?.getAliases() ?? {}), ...(runtime.status.machineAliases ?? {}) },
+    }
+  }
+
+  private async applyMeshIncomingPayload(
+    senderId: string,
+    senderIdentity: PinnedMeshPeer,
+    payload: {
+      workspaceId?: string
+      records: Record<string, unknown>[]
+      groupRecords: Record<string, unknown>[]
+      aliases: Record<string, string>
+    },
+  ) {
+    let matchedRuntime: Runtime | undefined
+    for (const runtime of this.runtimes.values()) {
+      if (runtime.closed) continue
+      const existingPin = runtime.enrollment.pins[senderId]
+      if (!existingPin) {
+        await this.enrollments.admit(
+          runtime.root,
+          senderId,
+          senderIdentity.clientPublicKey,
+          senderIdentity.hostPublicKey,
+          true,
+        ).catch(() => undefined)
+        const updatedEnrollment = await this.enrollments.get(runtime.root)
+        if (updatedEnrollment) runtime.enrollment = updatedEnrollment
+      }
+
+      if (payload.workspaceId && runtime.enrollment.workspaceId === payload.workspaceId) {
+        matchedRuntime = runtime
+        const parsedIncoming: RemoteRecord[] = []
+        for (const raw of payload.records) {
+          try {
+            const rec = parseRecord(raw)
+            if (rec.workspaceId === runtime.enrollment.workspaceId) parsedIncoming.push(rec)
+          } catch {
+            // Skip malformed untrusted records.
+          }
+        }
+        const parsedGroups: GroupSessionConfigRecord[] = []
+        for (const raw of payload.groupRecords) {
+          try {
+            const grp = parseGroupSessionConfigRecord(raw)
+            if (grp.workspaceId === runtime.enrollment.workspaceId) parsedGroups.push(grp)
+          } catch {
+            // Skip malformed group records.
+          }
+        }
+        if (parsedIncoming.length > 0) {
+          await this.admitRecords(runtime, parsedIncoming).catch(() => undefined)
+          const resolvedCheck = await resolveRecords(
+            unionRecords(await readRecords(runtime.metadata.recordsRoot), parsedIncoming),
+            runtime.store.options.trust,
+          )
+          if (!resolvedCheck.blocked) {
+            await this.cacheRecords(parsedIncoming, runtime.metadata.recordsRoot)
+          }
+        }
+        if (parsedGroups.length > 0) {
+          await this.cacheGroupRecords(parsedGroups, runtime.groupRecordsRoot)
+        }
+        runtime.refreshGeneration++
+        await this.refresh(runtime)
+        if (this.options.groupSessions && parsedGroups.length > 0) {
+          await this.reconcileGroupState(runtime).catch(() => undefined)
+        }
+      } else if (runtime.snapshot) {
+        this.applySnapshot(runtime, runtime.snapshot)
+      }
+    }
+
+    if (matchedRuntime) {
+      return this.getMeshOutgoingPayload(matchedRuntime.root)
+    }
+    return {
+      records: [] as RemoteRecord[],
+      groupRecords: [] as GroupSessionConfigRecord[],
+      aliases: { ...(this.mesh?.getAliases() ?? {}), ...payload.aliases },
+    }
+  }
+
+  private onMeshStateChanged(): void {
+    if (this.closed) return
+    for (const runtime of this.runtimes.values()) {
+      if (runtime.closed) continue
+      if (runtime.snapshot) {
+        this.applySnapshot(runtime, runtime.snapshot)
+      }
+      this.connectionsChanged(runtime.root)
+    }
+  }
+
+  wake(): void {
+    if (this.closed) return
+    for (const runtime of this.runtimes.values()) {
+      if (!runtime.closed && runtime.enrollment.enabled && runtime.root === this.activeWorkspaceRoot) {
+        runtime.scheduler.request('wake')
+      }
+    }
+    if (this.mesh) {
+      void this.mesh.syncMesh(this.activeWorkspaceRoot ?? undefined).catch(() => undefined)
+    }
+  }
 
   private applyActiveWorkspaceScope(): void {
     if (this.activeWorkspaceRoot === undefined) return
@@ -342,6 +495,7 @@ export class WorkspaceSyncService {
     this.publishStatus(runtime)
   }
   private async checkUpstream(runtime: Runtime, opening = false): Promise<void> {
+    if (this.isDistributedMode || !runtime.replica) return
     try {
       await measureAgentHostDiagnostic('configuration.transaction', { scope: runtime.root, step: 'upstream' }, async () => {
         await runtime.replica?.assertUpstream()
@@ -404,7 +558,9 @@ export class WorkspaceSyncService {
     runtime.status.awaitingSync = snapshot.awaitingSync
     runtime.status.conflicts = [...new Set(snapshot.resolution.diagnostics.filter((issue) => issue.code !== 'awaiting-sync').map((issue) => issue.entityKey ?? issue.code))]
     runtime.status.settings = this.settings(snapshot, runtime.local.clientId)
-    runtime.status.machineAliases = snapshot.resolution.machineAliases
+    runtime.status.machineAliases = this.mesh
+      ? { ...this.mesh.getAliases(), ...snapshot.resolution.machineAliases }
+      : snapshot.resolution.machineAliases
     for (const [grantId, peerId] of runtime.grants) {
       const current = Object.values(snapshot.resolution.invitations).some((record) => record.payload.action === 'grant'
         && record.payload.grantId === grantId && record.payload.issuerId === runtime.local.clientId && record.payload.recipientId === peerId)
@@ -420,10 +576,15 @@ export class WorkspaceSyncService {
       void this.revokePairScope(runtime, peerId, pairId)
     }
     const peers = new Map(runtime.peers.status().map((peer) => [peer.deviceId, peer]))
+    if (this.mesh) {
+      for (const meshPeer of this.mesh.peerStatuses(runtime.local.clientId)) {
+        peers.set(meshPeer.deviceId, meshPeer)
+      }
+    }
     for (const [id, pin] of Object.entries(runtime.enrollment.pins)) {
       if (id === runtime.local.clientId) continue
       const identity = snapshot.resolution.devices[id]
-      const name = identity?.payload.action === 'publish' ? identity.payload.identity.machineName : id
+      const name = identity?.payload.action === 'publish' ? identity.payload.identity.machineName : (peers.get(id)?.machineName ?? id)
       if (pin.blocked) peers.set(id, { deviceId: id, machineName: name, state: 'blocked', error: 'This device is locally revoked.' })
       else if (!peers.has(id)) {
         const operational = identity?.payload.action === 'publish' && !!identity.payload.identity.username && !!identity.payload.routes[0]?.controlPort
@@ -576,6 +737,7 @@ export class WorkspaceSyncService {
   async restore(): Promise<void> {
     this.restoring = true
     try {
+      await this.mesh?.start().catch(() => undefined)
       for (const enrollment of await this.enrollments.list()) {
         try { await this.ensure(enrollment.root, false) } catch (error) {
           const fail = async (): Promise<never> => { throw new Error('The enrolled workspace configuration is unavailable. Legacy authorization is disabled.', { cause: error }) }
@@ -596,6 +758,9 @@ export class WorkspaceSyncService {
     for (const runtime of this.runtimes.values()) if (runtime.enrollment.enabled) {
       this.reconcilePeers(runtime)
       runtime.scheduler.start()
+    }
+    if (this.mesh) {
+      void this.mesh.syncMesh(this.activeWorkspaceRoot ?? undefined).catch(() => undefined)
     }
   }
 
@@ -649,6 +814,21 @@ export class WorkspaceSyncService {
     if (!runtime) return
     await abortable(this.refresh(runtime), signal)
     const generation = runtime.generation
+    if (this.isDistributedMode && this.mesh) {
+      const current = AbortSignal.any([signal, runtime.connectionAbort.signal])
+      if (!this.networkAllowed(runtime, generation)) {
+        throw new Error('Automatic workspace connections are disabled or changed.')
+      }
+      if (runtime.enrollment.pins[owner.clientId]?.blocked) {
+        throw new Error('The selected owner is revoked.')
+      }
+      runtime.recoveredOwners.add(owner.clientId)
+      const reconnected = await abortable(this.options.devices.reconnectOwner(root, owner, current), current).catch(() => false)
+      if (reconnected) return
+      const meshConnected = await abortable(this.mesh.ensureOwnerConnected(root, owner.clientId, current), current)
+      if (meshConnected) return
+      throw new Error('The selected owner did not establish an authenticated Dev Tunnel connection.')
+    }
     let identityRevision: string | undefined
     let grantRevision: string | undefined
     const invalid = new AbortController()
@@ -735,6 +915,7 @@ export class WorkspaceSyncService {
   }
 
   async restoreControlGrants(): Promise<void> {
+    await this.mesh?.restorePairedHostRoutes().catch(() => undefined)
     for (const runtime of this.runtimes.values()) {
       const generation = runtime.generation
       if (!this.networkAllowed(runtime, generation) || !runtime.metadata.controlPort) continue
@@ -807,22 +988,46 @@ export class WorkspaceSyncService {
     if (baseline ? saved?.schemaVersion !== 3 : saved?.schemaVersion === 3) throw new RemoteConfigError('migration-baseline', 'The runtime format does not match its approved migration checkpoint.')
     let metadata: RuntimeMetadata
     let replica: Replica | undefined
-    if (!saved) {
-      if (!enable && !enrollment?.enabled) throw new Error('The paused workspace has no local synced configuration. Reenable to recover it.')
-      replica = await (this.options.createReplica ?? GitReplica.open)({ workspaceRoot: root, stateDirectory: directory })
-      const published = await this.descriptor(replica.root)
-      const workspaceId = published?.workspaceId ?? enrollment?.workspaceId ?? initialWorkspaceId(replica.upstreamUrl, replica.workspaceRelativePath)
-      if (enrollment && enrollment.workspaceId !== workspaceId) throw new Error('The upstream workspace identity differs from its local enrollment.')
-      enrollment = await this.enrollments.enable(root, workspaceId, true)
-      metadata = { schemaVersion: 2, workspaceId, recordsRoot: join(directory, 'records-cache'), managedPairs: {} }
-      await this.cacheRecords(await readRecords(replica.root), metadata.recordsRoot)
-      await this.cacheGroupRecords(await readGroupSessionConfigRecords(replica.root), join(directory, 'group-sessions-cache'))
-      await writeJsonAtomic(join(directory, 'runtime.json'), metadata)
+    if (this.isDistributedMode) {
+      if (!saved) {
+        if (!enable && !enrollment?.enabled) throw new Error('The paused workspace has no local configuration. Reenable to recover it.')
+        const published = await this.descriptor(root).catch(() => undefined)
+        const workspaceId = published?.workspaceId ?? enrollment?.workspaceId ?? initialWorkspaceId('local-distributed-workspace', root)
+        if (enrollment && enrollment.workspaceId !== workspaceId) throw new Error('The workspace identity differs from its local enrollment.')
+        enrollment = await this.enrollments.enable(root, workspaceId, true)
+        metadata = { schemaVersion: 2, workspaceId, recordsRoot: join(directory, 'records-cache'), managedPairs: {} }
+        await this.cacheRecords(await readRecords(root).catch(() => []), metadata.recordsRoot)
+        await this.cacheGroupRecords(await readGroupSessionConfigRecords(root).catch(() => []), join(directory, 'group-sessions-cache'))
+        await writeJsonAtomic(join(directory, 'runtime.json'), metadata)
+      } else {
+        metadata = saved
+      }
+      await this.mesh?.start()
+      if (this.mesh && enrollment?.enabled) {
+        for (const pinned of this.mesh.getPinnedPeers()) {
+          if (pinned.blocked || enrollment.pins[pinned.deviceId]) continue
+          await this.enrollments.admit(root, pinned.deviceId, pinned.clientPublicKey, pinned.hostPublicKey, true).catch(() => undefined)
+        }
+        enrollment = await this.enrollments.get(root)
+      }
     } else {
-      replica = await (this.options.createReplica ?? GitReplica.open)({ workspaceRoot: root, stateDirectory: directory, prepare: false })
-      metadata = saved
+      if (!saved) {
+        if (!enable && !enrollment?.enabled) throw new Error('The paused workspace has no local synced configuration. Reenable to recover it.')
+        replica = await (this.options.createReplica ?? GitReplica.open)({ workspaceRoot: root, stateDirectory: directory })
+        const published = await this.descriptor(replica.root)
+        const workspaceId = published?.workspaceId ?? enrollment?.workspaceId ?? initialWorkspaceId(replica.upstreamUrl, replica.workspaceRelativePath)
+        if (enrollment && enrollment.workspaceId !== workspaceId) throw new Error('The upstream workspace identity differs from its local enrollment.')
+        enrollment = await this.enrollments.enable(root, workspaceId, true)
+        metadata = { schemaVersion: 2, workspaceId, recordsRoot: join(directory, 'records-cache'), managedPairs: {} }
+        await this.cacheRecords(await readRecords(replica.root), metadata.recordsRoot)
+        await this.cacheGroupRecords(await readGroupSessionConfigRecords(replica.root), join(directory, 'group-sessions-cache'))
+        await writeJsonAtomic(join(directory, 'runtime.json'), metadata)
+      } else {
+        replica = await (this.options.createReplica ?? GitReplica.open)({ workspaceRoot: root, stateDirectory: directory, prepare: false })
+        metadata = saved
+      }
+      if (await canonicalPolicyRoot(replica.root) !== root) throw new Error('Git synchronization must use the selected workspace, not a separate checkout.')
     }
-    if (await canonicalPolicyRoot(replica.root) !== root) throw new Error('Git synchronization must use the selected workspace, not a separate checkout.')
     if (!enrollment || enrollment.workspaceId !== metadata.workspaceId) throw new Error('The saved configuration does not match this local enrollment.')
     if (enable && !enrollment.enabled) enrollment = await this.enrollments.enable(root, metadata.workspaceId, true)
     const local = await (this.options.identity?.() ?? readClientIdentity(this.options.directory))
@@ -1085,9 +1290,17 @@ export class WorkspaceSyncService {
   async setMachineAlias(root: string, deviceId: string, alias: string | null, expectedRevision: string | null): Promise<void> {
     const runtime = await this.ensure(root, true)
     if (!runtime) throw new Error('Workspace synchronization is unavailable.')
+    if (!runtime.enrollment.pins[deviceId] && this.mesh) {
+      const meshPeer = this.mesh.getPinnedPeers().find((p) => p.deviceId === deviceId && !p.blocked)
+      if (meshPeer) {
+        await this.enrollments.admit(root, deviceId, meshPeer.clientPublicKey, meshPeer.hostPublicKey, true)
+        runtime.enrollment = (await this.enrollments.get(root))!
+      }
+    }
     if (!runtime.enrollment.pins[deviceId]) throw new Error('This machine is not enrolled in the active workspace.')
     await this.checkUpstream(runtime)
     await runtime.store.setMachineAlias(deviceId, alias, expectedRevision)
+    await this.mesh?.setLocalAlias(deviceId, alias)
     await this.refresh(runtime)
   }
   async disable(root: string): Promise<void> {
@@ -1107,6 +1320,54 @@ export class WorkspaceSyncService {
   private async cycle(runtime: Runtime, signal: AbortSignal, reasons: readonly string[] = []): Promise<void> {
     if (!runtime.enrollment.enabled || runtime.closed) return
     for (const [id, pin] of Object.entries(runtime.enrollment.pins)) if (pin.blocked) await this.enrollments.revoke(runtime.root, id, pin.acceptedOperations ?? [])
+
+    if (this.isDistributedMode) {
+      if (this.options.groupSessions) {
+        await this.drainGroupMutations(runtime)
+      }
+      const [canonical, pending, canonicalGroups, pendingGroups] = await Promise.all([
+        readRecords(runtime.metadata.recordsRoot),
+        runtime.store.getPendingRecords(),
+        readGroupSessionConfigRecords(runtime.groupRecordsRoot),
+        readGroupSessionConfigRecords(runtime.groupOutboxRoot),
+      ])
+      const known = new Set(canonical.map((record) => record.operationId))
+      const snapshot = await runtime.store.read()
+      const publishable = !snapshot.resolution.blocked ? pending : []
+      const mergedLocal = unionRecords(canonical, publishable)
+      if (publishable.length > 0) {
+        await this.cacheRecords(mergedLocal, runtime.metadata.recordsRoot)
+      }
+      const publishableGroups = !snapshot.resolution.blocked ? pendingGroups : []
+      const mergedGroups = unionGroupSessionConfigRecords(canonicalGroups, publishableGroups)
+      if (publishableGroups.length > 0) {
+        await this.cacheGroupRecords(mergedGroups, runtime.groupRecordsRoot)
+      }
+      const remainingGroupOutbox = await this.pruneGroupOutbox(
+        runtime.groupOutboxRoot,
+        new Set(mergedGroups.map((record) => record.operationId)),
+      )
+      runtime.pendingGroupCount = remainingGroupOutbox.length
+      runtime.refreshGeneration++
+      runtime.status.lastSyncedAt = new Date().toISOString()
+      runtime.status.error = undefined
+      await this.refresh(runtime)
+      if (this.options.groupSessions) {
+        const resolvedGroups = await resolveGroupSessionConfigs(
+          unionGroupSessionConfigRecords(mergedGroups, remainingGroupOutbox),
+          runtime.groupTrust,
+        )
+        await this.options.groupSessions.applySyncedConfigs(runtime.root, resolvedGroups)
+      }
+      await runtime.settings.refresh()
+      if (this.mesh && this.networkAllowed(runtime)) {
+        await this.mesh.syncMesh(runtime.root, signal)
+        await this.refresh(runtime)
+      }
+      await this.notify(runtime, publishable.filter((record) => record.actor.deviceId === runtime.local.clientId && !known.has(record.operationId)))
+      return
+    }
+
     runtime.replica ??= await (this.options.createReplica ?? GitReplica.open)({ workspaceRoot: runtime.root, stateDirectory: runtime.directory })
     if (await canonicalPolicyRoot(runtime.replica.root) !== runtime.root) throw new Error('Git synchronization must use the selected workspace, not a separate checkout.')
     if (this.options.groupSessions) {
@@ -1195,6 +1456,17 @@ export class WorkspaceSyncService {
   }
 
   private reconcilePeers(runtime: Runtime): void {
+    if (this.isDistributedMode) {
+      if (!runtime.enrollment.enabled || runtime.closed) return
+      if (!this.networkAllowed(runtime)) {
+        this.track(runtime, this.disconnect(runtime))
+        return
+      }
+      if (this.mesh) {
+        void this.mesh.syncMesh(runtime.root).catch(() => undefined)
+      }
+      return
+    }
     if (runtime.peerWork) { runtime.peerAgain = true; return }
     const work = Promise.resolve().then(async () => {
       do {
@@ -1450,9 +1722,19 @@ export class WorkspaceSyncService {
 
   async revokeDevice(root: string, deviceId: string): Promise<void> {
     const runtime = await this.ensure(root, false)
-    if (!runtime?.enrollment.enabled || deviceId === runtime.local.clientId) throw new Error('Select another enrolled device to revoke.')
-    const pin = runtime.enrollment.pins[z.uuid().parse(deviceId)]
+    const validId = z.uuid().parse(deviceId)
+    if (!runtime?.enrollment.enabled || validId === runtime.local.clientId) throw new Error('Select another enrolled device to revoke.')
+    let pin = runtime.enrollment.pins[validId]
+    if (!pin && this.mesh) {
+      const meshPeer = this.mesh.getPinnedPeers().find((p) => p.deviceId === validId)
+      if (meshPeer) {
+        await this.enrollments.admit(root, validId, meshPeer.clientPublicKey, meshPeer.hostPublicKey, true).catch(() => undefined)
+        runtime.enrollment = (await this.enrollments.get(root))!
+        pin = runtime.enrollment.pins[validId]
+      }
+    }
     if (!pin) throw new Error('This device is not enrolled.')
+    await this.mesh?.revokePeer(validId, [...this.runtimes.keys()])
     const snapshot = runtime.snapshot
     pin.blocked = true
     logAgentHostDiagnostic('device.disconnect', { ownerId: deviceId, status: 'closed', step: 'authorization', reason: 'access-changed' })
@@ -1488,6 +1770,7 @@ export class WorkspaceSyncService {
 
   async revokeEverywhere(deviceId: string): Promise<void> {
     z.uuid().parse(deviceId)
+    await this.mesh?.revokePeer(deviceId, [...this.runtimes.keys()])
     for (const row of await this.enrollments.list()) {
       if (!row.pins[deviceId]) continue
       const runtime = this.runtimes.get(row.root)
@@ -1543,6 +1826,7 @@ export class WorkspaceSyncService {
       }
     }))
     this.runtimes.clear()
+    await this.mesh?.close().catch(() => undefined)
     for (const dispose of this.blockedBackends.values()) dispose()
     this.blockedBackends.clear()
   }

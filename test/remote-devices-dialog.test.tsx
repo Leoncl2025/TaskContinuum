@@ -253,27 +253,29 @@ describe('native Agent Host remote device controls', () => {
     await waitFor(() => expect(api.syncNow).toHaveBeenCalledTimes(2))
   })
 
-  it('detects newly installed Dev Tunnel CLI on Refresh or window focus without stale poll overwrites', async () => {
+  it('allows direct Sign in with Microsoft even before Dev Tunnel CLI is downloaded locally (in-app silent bootstrap)', async () => {
     const { devTunnels } = fixture()
     let cliInstalledOnDisk = false
-    let cachedState: DevTunnelStatus = { installed: false, state: 'idle' }
-    vi.mocked(devTunnels.status).mockImplementation(async (refresh) => {
-      if (refresh) {
-        cachedState = { installed: cliInstalledOnDisk, state: 'idle' }
-      }
-      return { ...cachedState }
+    let account: string | undefined
+    vi.mocked(devTunnels.status).mockImplementation(async () => ({
+      installed: cliInstalledOnDisk,
+      account,
+      state: 'idle',
+    }))
+    vi.mocked(devTunnels.login).mockImplementation(async () => {
+      cliInstalledOnDisk = true
+      account = 'owner@example.test'
     })
 
     render(<RemoteDevicesDialog onClose={vi.fn()} />)
-    expect(await screen.findByRole('button', { name: 'Install Dev Tunnel CLI' })).toBeInTheDocument()
-    expect(screen.getByText('Not installed')).toBeInTheDocument()
-
-    // User installs Dev Tunnel CLI externally while TC is already open, then clicks Refresh!
-    cliInstalledOnDisk = true
-    fireEvent.click(screen.getByRole('button', { name: 'Refresh Dev Tunnel status' }))
-
-    expect(await screen.findByRole('button', { name: 'Sign in with Microsoft' })).toBeInTheDocument()
+    const signInButton = await screen.findByRole('button', { name: 'Sign in with Microsoft' })
+    expect(signInButton).toBeEnabled()
     expect(screen.queryByRole('button', { name: 'Install Dev Tunnel CLI' })).not.toBeInTheDocument()
     expect(screen.getByText('Signed out')).toBeInTheDocument()
+
+    fireEvent.click(signInButton)
+    await waitFor(() => expect(devTunnels.login).toHaveBeenCalledOnce())
+    expect(await screen.findByRole('button', { name: 'Sign in again' })).toBeInTheDocument()
+    expect(screen.getByText('Signed in')).toBeInTheDocument()
   })
 })

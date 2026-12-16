@@ -70,19 +70,21 @@ export function DevTunnelControls({ hosting = false, onStatus, onBusy }: {
   const pending = busy || status?.state === 'starting' || status?.state === 'signing-in'
   const published = status?.state === 'hosting'
   const statusText = pending
-    ? status?.state === 'signing-in' ? 'Signing in' : 'Connecting'
+    ? status?.state === 'signing-in'
+      ? (status.installed ? 'Signing in' : 'Preparing & signing in')
+      : 'Connecting'
     : published
       ? 'Hosting'
       : status?.account
         ? 'Signed in'
         : status
-          ? status.installed ? 'Signed out' : 'Not installed'
+          ? 'Signed out'
           : 'Checking'
   return <section className="dev-tunnel-controls" aria-label="Dev Tunnel service">
     <div className="remote-vscode-row-title"><Icon name="cloud" /><strong>{status?.account ?? 'Microsoft Dev Tunnel'}</strong><span className="muted" role="status">{statusText}</span><IconButton icon="refresh" label="Refresh Dev Tunnel status" disabled={pending} onClick={() => { void run(async () => {}) }} /></div>
     <div className="remote-vscode-actions">
-      {status && !status.installed ? <button type="button" className="secondary-button" onClick={() => { void run(() => bridge.installationGuide()) }}><Icon name="link-external" />Install Dev Tunnel CLI</button> : <button type="button" className="secondary-button" disabled={pending || published || !status} onClick={() => { void run(() => bridge.login()) }}><Icon name="account" />{status?.account ? 'Sign in again' : 'Sign in with Microsoft'}</button>}
-      {hosting && <button type="button" className={published ? 'secondary-button' : 'primary-button'} disabled={pending || !status?.installed || !status.account} onClick={() => { void run(() => published ? bridge.stop() : bridge.publish()) }}><Icon name={published ? 'debug-disconnect' : 'broadcast'} />{published ? 'Stop publication' : 'Publish this machine'}</button>}
+      <button type="button" className="secondary-button" disabled={pending || published || !status} onClick={() => { void run(() => bridge.login()) }}><Icon name="account" />{status?.account ? 'Sign in again' : 'Sign in with Microsoft'}</button>
+      {hosting && <button type="button" className={published ? 'secondary-button' : 'primary-button'} disabled={pending || !status?.account} onClick={() => { void run(() => published ? bridge.stop() : bridge.publish()) }}><Icon name={published ? 'debug-disconnect' : 'broadcast'} />{published ? 'Stop publication' : 'Publish this machine'}</button>}
       {hosting && <IconButton icon="discard" label="Reset saved publication" disabled={pending || !status} onClick={() => { void run(() => bridge.reset()) }} />}
       {pending && <IconButton icon="close" label="Cancel Dev Tunnel operation" onClick={() => { void bridge.cancel().catch((failure: unknown) => setError(failure instanceof Error ? failure.message : 'Cancellation failed.')) }} />}
     </div>

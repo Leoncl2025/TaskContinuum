@@ -1,0 +1,618 @@
+import { join } from 'node:path'
+import { z } from 'zod'
+import type { GitSyncPeer } from '../../shared/gitSync'
+import type { RemoteRecord } from '../../shared/remoteConfig'
+import { readClientIdentity } from '../clientIdentity'
+import type { DeviceSshKeys } from '../devTunnel/identity'
+import type { DevTunnelMeshCallbacks, ManagedDevTunnels } from '../devTunnel/manager'
+import { devTunnelIdSchema, sshPublicKeySchema, type TunnelPeerBeacon } from '../devTunnel/protocol'
+import { readJsonBounded, writeJsonAtomic } from '../shared/storage'
+import type { VSCodeDeviceClient } from '../vscodeDeviceClient'
+import type { VSCodeDeviceHost } from '../vscodeDeviceHost'
+import { deviceInvitationSchema } from '../vscodeDeviceProtocol'
+import type { GroupSessionConfigRecord } from './groupSessionRecords'
+import {
+  callPeer,
+  MESH_CONTROL_WORKSPACE_ID,
+  meshPeerGrantId,
+  PeerControlServer,
+  type PeerMeshSyncPayload,
+} from './peerControl'
+
+const pinnedMeshPeerSchema = z.object({
+  deviceId: z.uuid(),
+  username: z.string().min(1).max(128),
+  machineName: z.string().min(1).max(200),
+  clientPublicKey: sshPublicKeySchema,
+  hostPublicKey: sshPublicKeySchema,
+  tunnelId: devTunnelIdSchema.optional(),
+  sshPort: z.number().int().min(1024).max(65535).optional(),
+  controlPort: z.number().int().min(1024).max(65535).optional(),
+  blocked: z.boolean(),
+  pairId: z.uuid().optional(),
+}).strict()
+
+const meshStateSchema = z.object({
+  schemaVersion: z.literal(1),
+  controlPort: z.number().int().min(1024).max(65535).optional(),
+  peers: z.record(z.uuid(), pinnedMeshPeerSchema).default({}),
+  aliases: z.record(z.uuid(), z.string().min(1).max(128)).default({}),
+}).strict()
+
+export type PinnedMeshPeer = z.infer<typeof pinnedMeshPeerSchema>
+type MeshState = z.infer<typeof meshStateSchema>
+
+const meshSyncResponseSchema = z.object({
+  invitation: deviceInvitationSchema,
+  workspaceId: z.uuid().optional(),
+  records: z.array(z.record(z.string(), z.unknown())).max(512).default([]),
+  groupRecords: z.array(z.record(z.string(), z.unknown())).max(256).default([]),
+  aliases: z.record(z.uuid(), z.string().max(128)).default({}),
+}).strict()
+
+export interface MeshWorkspaceExchangePayload {
+  workspaceId?: string
+  records: RemoteRecord[]
+  groupRecords: GroupSessionConfigRecord[]
+  aliases: Record<string, string>
+}
+
+export interface MeshNodeExchangeHooks {
+  getOutgoingPayload(activeRoot?: string): Promise<MeshWorkspaceExchangePayload>
+  applyIncomingPayload(
+    senderId: string,
+    senderIdentity: PinnedMeshPeer,
+    payload: {
+      workspaceId?: string
+      records: Record<string, unknown>[]
+      groupRecords: Record<string, unknown>[]
+      aliases: Record<string, string>
+    },
+  ): Promise<MeshWorkspaceExchangePayload>
+  onMeshStateChanged(): void
+}
+
+export interface DevTunnelMeshNodeOptions {
+  readonly directory: string
+  readonly keys: Pick<DeviceSshKeys, 'get'>
+  readonly tunnels: Pick<
+    ManagedDevTunnels,
+    | 'publish'
+    | 'publicEndpoint'
+    | 'authorize'
+    | 'revoke'
+    | 'status'
+  > & Partial<Pick<ManagedDevTunnels, 'setMeshCallbacks' | 'syncBeacon' | 'discoverPeers' | 'connectMesh' | 'isExplicitlyStopped'>>
+  readonly host: Pick<VSCodeDeviceHost, 'pair' | 'start' | 'ownerId' | 'list' | 'revoke'>
+    & Partial<Pick<VSCodeDeviceHost, 'setMeshTrust'>>
+  readonly devices: Pick<VSCodeDeviceClient, 'import' | 'connectOwner' | 'disconnectOwner' | 'ownerConnected'>
+  readonly identity?: () => Promise<Awaited<ReturnType<typeof readClientIdentity>>>
+  readonly hooks: MeshNodeExchangeHooks
+}
+
+export class DevTunnelMeshNode {
+  private readonly stateFile: string
+  private state: MeshState = { schemaVersion: 1, peers: {}, aliases: {} }
+  private loaded = false
+  private writing: Promise<void> = Promise.resolve()
+  private server?: PeerControlServer
+  private starting?: Promise<void>
+  private syncing?: Promise<void>
+  private syncAgain = false
+  private localIdentity?: Awaited<ReturnType<typeof readClientIdentity>>
+  private readonly liveStates = new Map<string, { state: GitSyncPeer['state']; error?: string }>()
+  private closed = false
+
+  constructor(private readonly options: DevTunnelMeshNodeOptions) {
+    this.stateFile = join(options.directory, 'dev-tunnel-mesh-peers.json')
+  }
+
+  private async ensureLoaded(): Promise<void> {
+    if (this.loaded) return
+    try {
+      this.state = meshStateSchema.parse(await readJsonBounded(this.stateFile, 2 * 1024 * 1024))
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+        throw new Error('Saved Dev Tunnel mesh peer state is invalid and was not overwritten.', { cause: error })
+      }
+    }
+    this.loaded = true
+  }
+
+  private saveState(): Promise<void> {
+    const op = this.writing.then(async () => {
+      if (this.closed) return
+      await writeJsonAtomic(this.stateFile, meshStateSchema.parse(this.state))
+    })
+    this.writing = op.catch(() => undefined)
+    return op
+  }
+
+  async start(): Promise<void> {
+    if (this.closed) return
+    this.starting ??= (async () => {
+      await this.ensureLoaded()
+      const local = await (this.options.identity?.() ?? readClientIdentity(this.options.directory))
+      this.localIdentity = local
+      const clientKey = await this.options.keys.get('client')
+      const server = new PeerControlServer({
+        localId: local.clientId,
+        workspaceId: MESH_CONTROL_WORKSPACE_ID,
+        keyPair: clientKey,
+        port: this.state.controlPort,
+        authorize: (senderId, publicKey) => {
+          const pin = this.state.peers[senderId]
+          return !this.closed && Boolean(pin && !pin.blocked && pin.clientPublicKey === publicKey)
+        },
+        onLink: async (senderId) => {
+          const pin = this.state.peers[senderId]
+          if (!pin || pin.blocked) throw new Error('Peer is not trusted.')
+          return this.issueDeviceInvitation(pin)
+        },
+        onBinding: async () => ({ workspaceId: MESH_CONTROL_WORKSPACE_ID, operationId: '0'.repeat(64), result: 'already-synced' }),
+        onMeshSync: (senderId, payload, signal) => this.handleIncomingMeshSync(senderId, payload, signal),
+      })
+      let bound: { port: number }
+      try {
+        bound = await server.start()
+      } catch {
+        // Fallback to ephemeral port if saved controlPort is busy.
+        const fallback = new PeerControlServer({
+          localId: local.clientId,
+          workspaceId: MESH_CONTROL_WORKSPACE_ID,
+          keyPair: clientKey,
+          authorize: (senderId, publicKey) => {
+            const pin = this.state.peers[senderId]
+            return !this.closed && Boolean(pin && !pin.blocked && pin.clientPublicKey === publicKey)
+          },
+          onLink: async (senderId) => {
+            const pin = this.state.peers[senderId]
+            if (!pin || pin.blocked) throw new Error('Peer is not trusted.')
+            return this.issueDeviceInvitation(pin)
+          },
+          onBinding: async () => ({ workspaceId: MESH_CONTROL_WORKSPACE_ID, operationId: '0'.repeat(64), result: 'already-synced' }),
+          onMeshSync: (senderId, payload, signal) => this.handleIncomingMeshSync(senderId, payload, signal),
+        })
+        bound = await fallback.start()
+        this.server = fallback
+      }
+      this.server ??= server
+      if (this.state.controlPort !== bound.port) {
+        this.state.controlPort = bound.port
+        await this.saveState()
+      }
+
+      // Re-register grants for existing unblocked mesh peers.
+      for (const peer of Object.values(this.state.peers)) {
+        if (peer.blocked) continue
+        const grantId = meshPeerGrantId(local.clientId, peer.deviceId)
+        this.server.allow(
+          { id: grantId },
+          peer.deviceId,
+          peer.clientPublicKey,
+          () => !this.closed && Boolean(this.state.peers[peer.deviceId] && !this.state.peers[peer.deviceId].blocked),
+        )
+      }
+
+      const callbacks: DevTunnelMeshCallbacks = {
+        getLocalBeacon: async () => {
+          const id = await (this.options.identity?.() ?? readClientIdentity(this.options.directory))
+          return {
+            deviceId: id.clientId,
+            username: id.username,
+            machineName: id.machineName,
+            controlPort: bound.port,
+          }
+        },
+        acceptMeshPeer: (beacon) => this.acceptIncomingBeacon(beacon),
+        onSignedIn: () => {
+          this.options.hooks.onMeshStateChanged()
+        },
+      }
+      this.options.tunnels.setMeshCallbacks?.(callbacks)
+    })()
+    return this.starting
+  }
+
+  private async acceptIncomingBeacon(
+    beacon: TunnelPeerBeacon,
+  ): Promise<{ id: string; port: number; current: () => boolean } | undefined> {
+    if (this.closed || !this.server || !this.localIdentity || !this.state.controlPort) return undefined
+    if (beacon.deviceId === this.localIdentity.clientId) return undefined
+
+    const existing = this.state.peers[beacon.deviceId]
+    if (existing?.blocked) {
+      return undefined
+    }
+    if (existing && (existing.clientPublicKey !== beacon.clientPublicKey || existing.hostPublicKey !== beacon.hostPublicKey)) {
+      this.liveStates.set(beacon.deviceId, {
+        state: 'blocked',
+        error: `SSH identity changed for ${beacon.machineName}. Revoke or reset before reconnecting.`,
+      })
+      this.options.hooks.onMeshStateChanged()
+      return undefined
+    }
+
+    const updated: PinnedMeshPeer = {
+      deviceId: beacon.deviceId,
+      username: beacon.username,
+      machineName: beacon.machineName,
+      clientPublicKey: beacon.clientPublicKey,
+      hostPublicKey: beacon.hostPublicKey,
+      tunnelId: beacon.tunnelId,
+      sshPort: beacon.sshPort,
+      ...(beacon.controlPort !== undefined ? { controlPort: beacon.controlPort } : existing?.controlPort !== undefined ? { controlPort: existing.controlPort } : {}),
+      blocked: false,
+      ...(existing?.pairId ? { pairId: existing.pairId } : {}),
+    }
+    this.state.peers[beacon.deviceId] = updated
+    await this.saveState()
+
+    const grantId = meshPeerGrantId(this.localIdentity.clientId, beacon.deviceId)
+    const current = () => !this.closed && Boolean(this.state.peers[beacon.deviceId] && !this.state.peers[beacon.deviceId].blocked)
+    this.server.allow({ id: grantId }, beacon.deviceId, beacon.clientPublicKey, current)
+    return {
+      id: grantId,
+      port: this.state.controlPort,
+      current,
+    }
+  }
+
+  private async issueDeviceInvitation(peer: PinnedMeshPeer) {
+    const local = this.localIdentity ?? await (this.options.identity?.() ?? readClientIdentity(this.options.directory))
+    const pair = await this.options.host.pair(
+      { clientId: peer.deviceId, username: peer.username, machineName: peer.machineName },
+      peer.clientPublicKey,
+      true,
+    )
+    await this.options.host.setMeshTrust?.(pair.id, true)
+    if (peer.pairId !== pair.id) {
+      peer.pairId = pair.id
+      await this.saveState()
+    }
+    const port = await this.options.host.start()
+    const route = this.options.tunnels.authorize(pair, peer.clientPublicKey, port)
+    const ownerId = await this.options.host.ownerId()
+    return deviceInvitationSchema.parse({
+      schemaVersion: 2,
+      provider: 'vscode-copilot-device',
+      id: pair.id,
+      ownerId,
+      ownerClientId: local.clientId,
+      machineName: local.machineName,
+      participant: pair.participant,
+      expiresAt: pair.expiresAt,
+      token: pair.token,
+      port,
+      devTunnel: route,
+    })
+  }
+
+  private async handleIncomingMeshSync(
+    senderId: string,
+    payload: PeerMeshSyncPayload,
+    signal: AbortSignal,
+  ): Promise<unknown> {
+    signal.throwIfAborted()
+    const pin = this.state.peers[senderId]
+    if (!pin || pin.blocked || payload.caller.deviceId !== senderId) {
+      throw new Error('Sender is not authorized in Dev Tunnel mesh.')
+    }
+    if (pin.clientPublicKey !== payload.caller.clientPublicKey || pin.hostPublicKey !== payload.caller.hostPublicKey) {
+      throw new Error('Sender SSH key does not match pinned mesh identity.')
+    }
+    if (payload.caller.tunnelId) {
+      const parsedTunnel = devTunnelIdSchema.safeParse(payload.caller.tunnelId)
+      if (parsedTunnel.success) pin.tunnelId = parsedTunnel.data
+    }
+    if (payload.caller.sshPort) pin.sshPort = payload.caller.sshPort
+    if (payload.caller.controlPort) pin.controlPort = payload.caller.controlPort
+    pin.username = payload.caller.username
+    pin.machineName = payload.caller.machineName
+
+    for (const [id, alias] of Object.entries(payload.aliases)) {
+      const trimmed = alias.trim()
+      if (trimmed) this.state.aliases[id] = trimmed
+    }
+    await this.saveState()
+
+    const invitation = await this.issueDeviceInvitation(pin)
+    const replyState = await this.options.hooks.applyIncomingPayload(senderId, pin, {
+      workspaceId: payload.workspaceId,
+      records: payload.records,
+      groupRecords: payload.groupRecords,
+      aliases: { ...this.state.aliases, ...payload.aliases },
+    })
+    for (const [id, alias] of Object.entries(replyState.aliases)) {
+      if (alias.trim()) this.state.aliases[id] = alias.trim()
+    }
+    await this.saveState()
+    this.liveStates.set(senderId, { state: 'linked' })
+    this.options.hooks.onMeshStateChanged()
+
+    return {
+      invitation,
+      ...(replyState.workspaceId ? { workspaceId: replyState.workspaceId } : {}),
+      records: replyState.records as unknown as Record<string, unknown>[],
+      groupRecords: replyState.groupRecords as unknown as Record<string, unknown>[],
+      aliases: { ...this.state.aliases, ...replyState.aliases },
+    }
+  }
+
+  async restorePairedHostRoutes(): Promise<void> {
+    await this.ensureLoaded()
+    if (!this.options.tunnels.publicEndpoint()) return
+    const pairs = await this.options.host.list()
+    for (const peer of Object.values(this.state.peers)) {
+      if (peer.blocked || !peer.pairId) continue
+      const pair = pairs.find((item) => item.id === peer.pairId && Date.parse(item.expiresAt) > Date.now())
+      if (!pair) continue
+      await this.options.host.setMeshTrust?.(pair.id, true)
+      const port = await this.options.host.start()
+      this.options.tunnels.authorize(pair, peer.clientPublicKey, port)
+    }
+  }
+
+  getAliases(): Readonly<Record<string, string>> {
+    return { ...this.state.aliases }
+  }
+
+  async setLocalAlias(deviceId: string, alias: string | null): Promise<void> {
+    await this.ensureLoaded()
+    if (alias && alias.trim()) {
+      this.state.aliases[deviceId] = alias.trim()
+    } else {
+      delete this.state.aliases[deviceId]
+    }
+    await this.saveState()
+  }
+
+  getPinnedPeers(): PinnedMeshPeer[] {
+    return Object.values(this.state.peers).map((p) => structuredClone(p))
+  }
+
+  peerStatuses(localDeviceId?: string): GitSyncPeer[] {
+    const items: GitSyncPeer[] = []
+    for (const peer of Object.values(this.state.peers)) {
+      if (peer.deviceId === localDeviceId) continue
+      if (peer.blocked) {
+        items.push({
+          deviceId: peer.deviceId,
+          machineName: peer.machineName,
+          state: 'blocked',
+          error: 'This device is locally revoked.',
+        })
+        continue
+      }
+      const live = this.liveStates.get(peer.deviceId)
+      items.push({
+        deviceId: peer.deviceId,
+        machineName: peer.machineName,
+        state: live?.state ?? 'discovered',
+        ...(live?.error ? { error: live.error } : {}),
+      })
+    }
+    return items.sort((a, b) => a.deviceId.localeCompare(b.deviceId))
+  }
+
+  async syncMesh(activeRoot?: string, signal: AbortSignal = AbortSignal.timeout(45000)): Promise<void> {
+    if (this.closed) return
+    await this.start()
+    const discoverPeers = this.options.tunnels.discoverPeers?.bind(this.options.tunnels)
+    const connectMesh = this.options.tunnels.connectMesh?.bind(this.options.tunnels)
+    if (!discoverPeers || !connectMesh) {
+      return
+    }
+    if (this.syncing) {
+      this.syncAgain = true
+      return this.syncing
+    }
+
+    const run = (async () => {
+      do {
+        this.syncAgain = false
+        if (this.closed || signal.aborted) return
+        const cachedStatus = await this.options.tunnels.status(false)
+        const freshStatus = cachedStatus.account
+          ? cachedStatus
+          : await this.options.tunnels.status(true).catch(() => cachedStatus)
+        if (!freshStatus.account) {
+          return
+        }
+
+        if (!this.options.tunnels.publicEndpoint() && !this.options.tunnels.isExplicitlyStopped?.()) {
+          await this.options.tunnels.publish()
+        }
+        if (this.options.tunnels.publicEndpoint()) {
+          await this.options.tunnels.syncBeacon?.(signal).catch(() => undefined)
+        }
+        if (!this.options.tunnels.publicEndpoint()) {
+          return
+        }
+
+        const discovered = await discoverPeers(signal).catch(() => [] as TunnelPeerBeacon[])
+        const local = this.localIdentity ?? await (this.options.identity?.() ?? readClientIdentity(this.options.directory))
+        const candidates = new Map<string, TunnelPeerBeacon>()
+
+        for (const beacon of discovered) {
+          if (beacon.deviceId === local.clientId) continue
+          const prior = this.state.peers[beacon.deviceId]
+          if (prior?.blocked) continue
+          if (prior && (prior.clientPublicKey !== beacon.clientPublicKey || prior.hostPublicKey !== beacon.hostPublicKey)) {
+            this.liveStates.set(beacon.deviceId, {
+              state: 'blocked',
+              error: `Device ${beacon.machineName} changed SSH keys. Revoke or reset before reconnecting.`,
+            })
+            continue
+          }
+          this.state.peers[beacon.deviceId] = {
+            deviceId: beacon.deviceId,
+            username: beacon.username,
+            machineName: beacon.machineName,
+            clientPublicKey: beacon.clientPublicKey,
+            hostPublicKey: beacon.hostPublicKey,
+            tunnelId: beacon.tunnelId,
+            sshPort: beacon.sshPort,
+            ...(beacon.controlPort !== undefined ? { controlPort: beacon.controlPort } : {}),
+            blocked: false,
+            ...(prior?.pairId ? { pairId: prior.pairId } : {}),
+          }
+          candidates.set(beacon.deviceId, beacon)
+        }
+
+        // Also include previously pinned peers that were not in the latest list response (e.g. pagination or transient cache).
+        for (const saved of Object.values(this.state.peers)) {
+          if (saved.blocked || saved.deviceId === local.clientId || candidates.has(saved.deviceId)) continue
+          if (saved.tunnelId && saved.sshPort && saved.controlPort) {
+            candidates.set(saved.deviceId, {
+              tunnelId: saved.tunnelId,
+              deviceId: saved.deviceId,
+              username: saved.username,
+              machineName: saved.machineName,
+              hostPublicKey: saved.hostPublicKey,
+              clientPublicKey: saved.clientPublicKey,
+              sshPort: saved.sshPort,
+              controlPort: saved.controlPort,
+            })
+          }
+        }
+        await this.saveState()
+
+        if (!candidates.size) {
+          this.options.hooks.onMeshStateChanged()
+          continue
+        }
+
+        const [clientKey, hostKey] = await Promise.all([
+          this.options.keys.get('client'),
+          this.options.keys.get('host'),
+        ])
+        const ownEndpoint = this.options.tunnels.publicEndpoint()
+        const outgoing = await this.options.hooks.getOutgoingPayload(activeRoot)
+        const mergedOutgoingAliases = { ...this.state.aliases, ...outgoing.aliases }
+
+        await Promise.allSettled([...candidates.values()].map(async (peer) => {
+          if (!peer.controlPort || this.state.peers[peer.deviceId]?.blocked) return
+          if (activeRoot && await this.options.devices.ownerConnected(activeRoot, peer.deviceId).catch(() => false)) {
+            this.liveStates.set(peer.deviceId, { state: 'linked' })
+          } else {
+            this.liveStates.set(peer.deviceId, { state: 'connecting' })
+            this.options.hooks.onMeshStateChanged()
+          }
+
+          try {
+            const grantId = meshPeerGrantId(peer.deviceId, local.clientId)
+            const rawResponse = await callPeer({
+              workspaceId: MESH_CONTROL_WORKSPACE_ID,
+              local: { deviceId: local.clientId, keyPair: clientKey },
+              recipient: {
+                deviceId: peer.deviceId,
+                clientPublicKey: peer.clientPublicKey,
+                hostPublicKey: peer.hostPublicKey,
+              },
+              grantId,
+              route: {
+                kind: 'dev-tunnel',
+                tunnelId: peer.tunnelId,
+                sshPort: peer.sshPort,
+                hostPublicKey: peer.hostPublicKey,
+                clientPublicKey: clientKey.publicKey,
+              },
+              targetPort: peer.controlPort,
+              transport: {
+                connect: (_route, _grantId, targetPort, connectSignal) =>
+                  connectMesh(peer, targetPort, connectSignal),
+              },
+              timeoutMs: 30000,
+            }, 'mesh.sync', {
+              caller: {
+                deviceId: local.clientId,
+                username: local.username,
+                machineName: local.machineName,
+                clientPublicKey: clientKey.publicKey,
+                hostPublicKey: hostKey.publicKey,
+                ...(ownEndpoint ? { tunnelId: ownEndpoint.tunnelId, sshPort: ownEndpoint.sshPort } : {}),
+                ...(this.state.controlPort ? { controlPort: this.state.controlPort } : {}),
+              },
+              ...(outgoing.workspaceId ? { workspaceId: outgoing.workspaceId } : {}),
+              records: outgoing.records as unknown as Record<string, unknown>[],
+              groupRecords: outgoing.groupRecords as unknown as Record<string, unknown>[],
+              aliases: mergedOutgoingAliases,
+            }, signal)
+
+            const response = meshSyncResponseSchema.parse(rawResponse)
+            for (const [id, alias] of Object.entries(response.aliases)) {
+              if (alias.trim()) this.state.aliases[id] = alias.trim()
+            }
+            await this.saveState()
+
+            if (activeRoot && !this.state.peers[peer.deviceId]?.blocked) {
+              await this.options.devices.import(activeRoot, response.invitation, true, true)
+              await this.options.devices.connectOwner(activeRoot, peer.deviceId)
+            }
+
+            await this.options.hooks.applyIncomingPayload(peer.deviceId, this.state.peers[peer.deviceId], {
+              workspaceId: response.workspaceId,
+              records: response.records,
+              groupRecords: response.groupRecords,
+              aliases: response.aliases,
+            })
+
+            this.liveStates.set(peer.deviceId, { state: 'linked' })
+            this.options.hooks.onMeshStateChanged()
+          } catch (error) {
+            this.liveStates.set(peer.deviceId, {
+              state: 'offline',
+              error: error instanceof Error ? error.message : 'Peer is currently offline.',
+            })
+            this.options.hooks.onMeshStateChanged()
+          }
+        }))
+      } while (this.syncAgain && !this.closed && !signal.aborted)
+    })().finally(() => {
+      if (this.syncing === run) this.syncing = undefined
+    })
+
+    this.syncing = run
+    return run
+  }
+
+  async ensureOwnerConnected(root: string, ownerClientId: string, signal: AbortSignal): Promise<boolean> {
+    await this.start()
+    const saved = this.state.peers[ownerClientId]
+    if (saved?.blocked) throw new Error('The selected owner is locally revoked.')
+    await this.syncMesh(root, signal)
+    return this.options.devices.ownerConnected(root, ownerClientId)
+  }
+
+  async revokePeer(deviceId: string, activeRoots: readonly string[]): Promise<void> {
+    await this.ensureLoaded()
+    const peer = this.state.peers[deviceId]
+    if (!peer) return
+    peer.blocked = true
+    this.liveStates.set(deviceId, { state: 'blocked', error: 'This device is locally revoked.' })
+    if (this.localIdentity) {
+      const grantId = meshPeerGrantId(this.localIdentity.clientId, deviceId)
+      this.server?.revoke(grantId)
+      this.options.tunnels.revoke(grantId)
+    }
+    if (peer.pairId) {
+      this.options.tunnels.revoke(peer.pairId)
+      await this.options.host.setMeshTrust?.(peer.pairId, false).catch(() => undefined)
+      await this.options.host.revoke(peer.pairId).catch(() => undefined)
+      delete peer.pairId
+    }
+    await this.saveState()
+    await Promise.allSettled(activeRoots.map((root) => this.options.devices.disconnectOwner(root, deviceId)))
+    this.options.hooks.onMeshStateChanged()
+  }
+
+  async close(): Promise<void> {
+    this.closed = true
+    this.options.tunnels.setMeshCallbacks?.(undefined)
+    await this.starting?.catch(() => undefined)
+    await this.syncing?.catch(() => undefined)
+    await this.server?.close().catch(() => undefined)
+    await this.writing.catch(() => undefined)
+  }
+}

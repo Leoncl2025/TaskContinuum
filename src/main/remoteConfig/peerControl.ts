@@ -17,13 +17,37 @@ const futureSkewMs = 5000
 const ioTimeoutMs = 15000
 const fingerprintSchema = z.string().regex(/^SHA256:[A-Za-z0-9+/]{43}$/)
 const signatureSchema = z.string().length(88).regex(/^[A-Za-z0-9+/]{86}==$/)
-const kindSchema = z.enum(['link', 'binding.changed'])
+const kindSchema = z.enum(['link', 'binding.changed', 'mesh.sync'])
 const bindingPayloadSchema = z.object({
   operation: z.record(z.string(), z.unknown()),
   dependencies: z.array(z.record(z.string(), z.unknown())).max(64),
 }).strict()
+const meshSyncPayloadSchema = z.object({
+  caller: z.object({
+    deviceId: z.uuid(),
+    username: z.string().min(1).max(128),
+    machineName: z.string().min(1).max(200),
+    clientPublicKey: sshPublicKeySchema,
+    hostPublicKey: sshPublicKeySchema,
+    tunnelId: z.string().min(3).max(128).optional(),
+    sshPort: z.number().int().min(1024).max(65535).optional(),
+    controlPort: z.number().int().min(1024).max(65535).optional(),
+  }).strict(),
+  workspaceId: z.uuid().optional(),
+  records: z.array(z.record(z.string(), z.unknown())).max(512).default([]),
+  groupRecords: z.array(z.record(z.string(), z.unknown())).max(256).default([]),
+  aliases: z.record(z.uuid(), z.string().max(128)).default({}),
+}).strict()
 export type PeerControlKind = z.infer<typeof kindSchema>
 export type PeerBindingPayload = z.infer<typeof bindingPayloadSchema>
+export type PeerMeshSyncPayload = z.infer<typeof meshSyncPayloadSchema>
+
+export const MESH_CONTROL_WORKSPACE_ID = '00000000-0000-5000-a000-7461736b6d73'
+
+export function meshPeerGrantId(issuerId: string, recipientId: string): string {
+  const hex = createHash('sha256').update(`TaskCon.MeshGrant.v1:${issuerId}:${recipientId}`).digest('hex')
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-5${hex.slice(13, 16)}-a${hex.slice(17, 20)}-${hex.slice(20, 32)}`
+}
 
 const requestBodySchema = z.object({
   protocol: z.literal('TaskContinuum.PeerControl.Request.v1'),
@@ -104,6 +128,7 @@ export interface PeerControlServerOptions {
   onLink(senderId: string, signal: AbortSignal): MaybePromise<unknown>
   /** Validate every signed record, its actor, and dependency closure before applying an overlay. */
   onBinding(senderId: string, payload: PeerBindingPayload, signal: AbortSignal): MaybePromise<unknown>
+  onMeshSync?(senderId: string, payload: PeerMeshSyncPayload, signal: AbortSignal): MaybePromise<unknown>
   port?: number
   requestTimeoutMs?: number
   maxConcurrentRequests?: number
@@ -166,7 +191,13 @@ function verify(value: unknown, signature: string, publicKey: string): boolean {
 }
 
 function parsePayload(kind: PeerControlKind, value: unknown): unknown {
-  try { return kind === 'link' ? z.object({}).strict().parse(value) : bindingPayloadSchema.parse(value) } catch { throw new PeerControlError('invalid-payload') }
+  try {
+    if (kind === 'link') return z.object({}).strict().parse(value)
+    if (kind === 'mesh.sync') return meshSyncPayloadSchema.parse(value)
+    return bindingPayloadSchema.parse(value)
+  } catch {
+    throw new PeerControlError('invalid-payload')
+  }
 }
 
 export function signPeerRequest(body: PeerControlRequestBody, keyPair: SshKeyPair): SignedPeerControlRequest {
@@ -393,7 +424,12 @@ export class PeerControlServer {
       await this.trusted(request, grant, controller.signal)
       const result = request.kind === 'link'
         ? await this.options.onLink(request.senderId, controller.signal)
-        : await this.options.onBinding(request.senderId, payload as PeerBindingPayload, controller.signal)
+        : request.kind === 'mesh.sync'
+          ? await (() => {
+              if (!this.options.onMeshSync) throw new PeerControlError('invalid-request')
+              return this.options.onMeshSync(request.senderId, payload as PeerMeshSyncPayload, controller.signal)
+            })()
+          : await this.options.onBinding(request.senderId, payload as PeerBindingPayload, controller.signal)
       await this.trusted(request, grant, controller.signal)
       return this.response(request, { ok: true, payload: result })
     }

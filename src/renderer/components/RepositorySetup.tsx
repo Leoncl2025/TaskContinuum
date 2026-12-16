@@ -109,7 +109,7 @@ export function RepositorySetup({ workspace, workspaces, onClose }: {
       {issue && <p className="repository-error" role="alert">{issue}</p>}
       <div className="dialog-actions"><button type="button" className="secondary-button" disabled={busy !== null} onClick={onClose}>Cancel</button><button type="submit" className="primary-button" disabled={busy !== null || workspaces.busy}>{busy === 'creating' ? 'Creating repository...' : 'Create repository'}</button></div>
     </form> : <>
-      <div className="repository-created"><Icon name="repo" /><div><strong>{repository.name}</strong><code>{repository.root}</code><span>Local task files and configuration are ready.</span></div></div>
+      <div className="repository-created"><Icon name="repo" /><div><strong>{repository.name}</strong><code>{repository.root}</code><span>Local task files and distributed Dev Tunnel configuration are ready.</span></div><button type="button" className="primary-button" disabled={busy !== null} onClick={onClose}>Start working</button></div>
       {changed && <p className="repository-error" role="alert">The selected workspace changed. Close this guide and reopen it for the intended repository.</p>}
       {url ? <div className="repository-published" role="status"><Icon name="pass" /><h3>Repository is on GitHub</h3><p className="repository-path"><code>{url}</code></p><p>Your local repository is retained. Future task changes are not uploaded by this guide automatically.</p></div> : <>
         {checking && <p role="status">Checking local Git configuration...</p>}

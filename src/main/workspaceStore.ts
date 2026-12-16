@@ -14,7 +14,6 @@ import { createWorkspaceRepositorySchema, repositoryPushRequestSchema, workspace
 import { createTaskDocuments, getTaskCreationContext, prepareTaskDeletion } from './taskDocuments/create'
 import type { CreateWorkspaceTaskResult, WorkspaceTaskCreationContext } from '../shared/taskCreation'
 import { createWorkspaceTaskRequestSchema, taskAgentInstructions, taskAgentInstructionsRequestSchema } from './workspaceTaskCreation'
-import { GitReplica } from './remoteConfig/git'
 
 const descriptorSchema = z.object({ id: z.string().regex(/^[a-f\d]{64}$/), name: z.string().max(300), title: z.string().max(200), root: z.string().min(1).max(4096) })
 const stateSchema = z.object({ currentId: z.string().nullable(), recent: z.array(descriptorSchema).max(10) })
@@ -157,45 +156,17 @@ export class WorkspaceStore {
 
   async createTask(value: unknown): Promise<CreateWorkspaceTaskResult> {
     const request = createWorkspaceTaskRequestSchema.parse(value)
-    const { workspace, created, initialState } = await this.update(async () => {
+    const { created, initialState } = await this.update(async () => {
       const current = this.repositoryWorkspace(request.workspaceId)
       const createdFiles = createTaskDocuments(current.root, request.draft, { source: 'ui' })
       try {
         const state = await this.open(current.root)
-        return { workspace: current, created: createdFiles, initialState: state }
+        return { created: createdFiles, initialState: state }
       } catch (error) {
         throw new Error(`Task ${createdFiles.taskId} was created at ${createdFiles.directory}, but the workspace could not be refreshed. Use Refresh workspace instead of creating it again. ${error instanceof Error ? error.message : 'Workspace history could not be saved.'}`)
       }
     })
-    let publicationError: string | undefined
-    const publishCreateWork = (async () => {
-      try {
-        const git = await GitReplica.open({
-          workspaceRoot: workspace.root, stateDirectory: join(this.stateDirectory, 'task-publication', workspace.id), prepare: false,
-        })
-        try { await git.publishCreatedTask(created.taskId, created.directory, created.files) }
-        finally { await git.close() }
-      } catch (error) {
-        publicationError = `Task ${created.taskId} was created locally, but automatic Git publication did not complete. ${error instanceof Error ? error.message : 'Check repository access and publish the task in terminal Git.'} Do not create the task again.`
-      }
-    })()
-    this.activePublications.add(publishCreateWork)
-    try {
-      await publishCreateWork
-    } finally {
-      this.activePublications.delete(publishCreateWork)
-    }
-    if (!publicationError) return { state: initialState, taskId: created.taskId }
-    const state = await this.update(async () => {
-      if (this.state.current?.id === workspace.id) {
-        this.state.warning = publicationError
-        const next = structuredClone(this.state)
-        next.warning = publicationError
-        return next
-      }
-      return { ...initialState, warning: publicationError }
-    })
-    return { state, taskId: created.taskId }
+    return { state: initialState, taskId: created.taskId }
   }
 
   async deleteTask(
@@ -211,7 +182,7 @@ export class WorkspaceStore {
       ? { deleteTaskGroups: hooksOrBeforeRemove }
       : hooksOrBeforeRemove ?? {}
 
-    const { workspace, deleted, initialState } = await this.update(async () => {
+    const { deleted, initialState } = await this.update(async () => {
       const current = this.repositoryWorkspace(request.workspaceId)
       const plan = prepareTaskDeletion(current.root, request.taskId)
       try {
@@ -308,11 +279,8 @@ export class WorkspaceStore {
 
         const state = await this.open(current.root)
         return {
-          workspace: current,
           deleted: {
             deletedTaskIds: plan.deletedTaskIds,
-            directories: plan.directories,
-            files: plan.files,
           },
           initialState: state,
         }
@@ -320,31 +288,6 @@ export class WorkspaceStore {
         plan.release()
       }
     })
-
-    if (deleted.files.length > 0) {
-      const publishDeleteWork = (async () => {
-        try {
-          const git = await GitReplica.open({
-            workspaceRoot: workspace.root,
-            stateDirectory: join(this.stateDirectory, 'task-publication', workspace.id),
-            prepare: false,
-          })
-          try {
-            await git.publishDeletedTasks(deleted.deletedTaskIds, deleted.directories, deleted.files)
-          } finally {
-            await git.close()
-          }
-        } catch {
-          // Local deletion and binding cleanup already succeeded; uncommitted/offline Git repos stay unblocked.
-        }
-      })()
-      this.activePublications.add(publishDeleteWork)
-      try {
-        await publishDeleteWork
-      } finally {
-        this.activePublications.delete(publishDeleteWork)
-      }
-    }
 
     return { state: initialState, deletedTaskIds: deleted.deletedTaskIds }
   }

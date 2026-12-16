@@ -3,12 +3,47 @@ import * as fsPromises from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { delimiter, join, win32 } from 'node:path'
 import { z } from 'zod'
-import { devTunnelIdSchema } from './protocol'
+import { bootstrapManagedDevTunnelExecutable, type DevTunnelBootstrapDeps } from './bootstrap'
+import { decodeTunnelPeerBeacon, devTunnelIdSchema, TASKCONTINUUM_TUNNEL_LABEL, type TunnelPeerBeacon } from './protocol'
 
 export type TunnelLogin = { installed: boolean; account?: string; accountId?: string }
 export type CliRunner = (args: string[], signal: AbortSignal) => Promise<unknown>
-const infoSchema = z.object({ tunnel: z.object({ tunnelId: devTunnelIdSchema, accessControl: z.array(z.unknown()), hostConnections: z.number().optional() }) })
+const infoSchema = z.object({
+  tunnel: z.object({
+    tunnelId: devTunnelIdSchema,
+    accessControl: z.array(z.unknown()),
+    hostConnections: z.number().optional(),
+    description: z.string().max(1024).optional(),
+    labels: z.array(z.string().max(128)).max(64).optional(),
+  }),
+})
+const listSchema = z.object({
+  warning: z.string().optional(),
+  tunnels: z.array(z.object({
+    tunnelId: z.string(),
+    description: z.string().max(1024).optional(),
+    hostConnections: z.number().optional(),
+    labels: z.array(z.string()).optional(),
+  })).optional(),
+})
 const signInFailure = 'Microsoft sign-in did not complete. Complete the account window, or sign in with the official Dev Tunnel CLI and refresh.'
+const TOKEN_EXPIRY_BUFFER_MS = 5 * 60_000
+const DEFAULT_TOKEN_TTL_MS = 30 * 60_000
+const MAX_TOKEN_TTL_MS = 4 * 60 * 60_000
+
+function parseJwtExpiryMs(rawToken: string): number | undefined {
+  const parts = rawToken.split('.')
+  if (parts.length !== 3 || !parts[1]) return undefined
+  try {
+    const payload = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8')) as { exp?: unknown }
+    if (typeof payload.exp === 'number' && Number.isFinite(payload.exp) && payload.exp > 0) {
+      return payload.exp * 1000
+    }
+  } catch {
+    // Opaque token.
+  }
+  return undefined
+}
 
 export function parseDevTunnelJson(output: string): unknown {
   let value = output.trim()
@@ -100,7 +135,7 @@ async function wingetPackageCandidates(localAppData: string, name: string): Prom
   return results
 }
 
-export async function resolveDevTunnelExecutable(): Promise<string> {
+export async function resolveDevTunnelExecutable(managedBinDir?: string): Promise<string> {
   const name = process.platform === 'win32' ? 'devtunnel.exe' : 'devtunnel'
   const checked = new Set<string>()
   const tryCandidates = async (candidates: readonly string[]): Promise<string | undefined> => {
@@ -120,6 +155,13 @@ export async function resolveDevTunnelExecutable(): Promise<string> {
 
   const envPathDirs = splitPathDirectories(process.env.PATH ?? process.env.Path)
   const initialCandidates: string[] = []
+  const bundledResourcesPath = (process as NodeJS.Process & { resourcesPath?: string }).resourcesPath
+  if (bundledResourcesPath) {
+    initialCandidates.push(join(bundledResourcesPath, 'bin', name))
+  }
+  if (managedBinDir) {
+    initialCandidates.push(join(managedBinDir, name))
+  }
   if (process.platform === 'win32') {
     const localAppData = process.env.LOCALAPPDATA
     const userProfile = process.env.USERPROFILE
@@ -178,8 +220,17 @@ export async function resolveDevTunnelExecutable(): Promise<string> {
   throw new Error('Install the Microsoft Dev Tunnel CLI, then refresh. No system SSH Server is needed for this mode.')
 }
 
-async function executable(): Promise<string> {
-  return resolveDevTunnelExecutable()
+async function executable(
+  managedBinDir?: string,
+  bootstrapSignal?: AbortSignal,
+  bootstrapDeps?: DevTunnelBootstrapDeps,
+): Promise<string> {
+  try {
+    return await resolveDevTunnelExecutable(managedBinDir)
+  } catch (error) {
+    if (!managedBinDir || !bootstrapSignal) throw error
+    return bootstrapManagedDevTunnelExecutable(managedBinDir, bootstrapSignal, bootstrapDeps)
+  }
 }
 
 async function windowsSignIn(file: string, signal: AbortSignal): Promise<void> {
@@ -214,14 +265,25 @@ async function windowsSignIn(file: string, signal: AbortSignal): Promise<void> {
   })
 }
 
-export async function runDevTunnelJson(args: string[], signal: AbortSignal): Promise<unknown> {
-  const file = await executable()
-  const signingIn = args[0] === 'user' && args[1] === 'login'
-  signal = AbortSignal.any([signal, AbortSignal.timeout(signingIn ? 300000 : 30000)])
+export interface RunDevTunnelOptions {
+  readonly managedBinDir?: string
+  readonly allowBootstrap?: boolean
+  readonly bootstrapDeps?: DevTunnelBootstrapDeps
+}
+
+export async function runDevTunnelJson(args: string[], signal: AbortSignal, options?: RunDevTunnelOptions): Promise<unknown> {
   signal.throwIfAborted()
-  if (signingIn && process.platform === 'win32') { await windowsSignIn(file, signal); return {} }
+  const signingIn = args[0] === 'user' && args[1] === 'login'
+  const effectiveSignal = AbortSignal.any([signal, AbortSignal.timeout(signingIn ? 300000 : 60000)])
+  const file = await executable(
+    options?.managedBinDir,
+    options?.allowBootstrap ? effectiveSignal : undefined,
+    options?.bootstrapDeps,
+  )
+  effectiveSignal.throwIfAborted()
+  if (signingIn && process.platform === 'win32') { await windowsSignIn(file, effectiveSignal); return {} }
   return new Promise((resolve, reject) => {
-    const child = spawn(file, args, { windowsHide: !signingIn, shell: false, stdio: ['ignore', 'pipe', 'pipe'], signal })
+    const child = spawn(file, args, { windowsHide: !signingIn, shell: false, stdio: ['ignore', 'pipe', 'pipe'], signal: effectiveSignal })
     const chunks: Buffer[] = []
     let bytes = 0
     let diagnostic = ''
@@ -232,9 +294,9 @@ export async function runDevTunnelJson(args: string[], signal: AbortSignal): Pro
       chunks.push(chunk)
     })
     child.stderr.on('data', (chunk: Buffer) => { diagnostic = (diagnostic + chunk.toString()).slice(-2048) })
-    child.once('error', () => reject(new Error(signal.aborted ? 'Dev Tunnel operation cancelled.' : 'The Dev Tunnel CLI could not start.')))
+    child.once('error', () => reject(new Error(effectiveSignal.aborted ? 'Dev Tunnel operation cancelled.' : 'The Dev Tunnel CLI could not start.')))
     child.once('close', (code) => {
-      if (signal.aborted) { reject(new Error('Dev Tunnel operation cancelled.')); return }
+      if (effectiveSignal.aborted) { reject(new Error('Dev Tunnel operation cancelled.')); return }
       if (exceeded) { reject(new Error('The Dev Tunnel CLI response exceeds its limit.')); return }
       const output = Buffer.concat(chunks).toString('utf8').trim()
       if (code !== 0) {
@@ -251,12 +313,48 @@ export async function runDevTunnelJson(args: string[], signal: AbortSignal): Pro
 }
 
 export class DevTunnelCli {
-  constructor(private readonly run: CliRunner = runDevTunnelJson) {}
+  private readonly tokenCache = new Map<string, { readonly token: string; readonly expiresAt: number }>()
+  private readonly pendingTokens = new Map<string, Promise<string>>()
+  private readonly run: CliRunner
+  private readonly usesDefaultRunner: boolean
+
+  constructor(
+    runner?: CliRunner,
+    private readonly managedBinDir?: string,
+    private readonly bootstrapDeps?: DevTunnelBootstrapDeps,
+  ) {
+    this.usesDefaultRunner = !runner
+    this.run = runner ?? ((args, signal) => runDevTunnelJson(args, signal, {
+      managedBinDir: this.managedBinDir,
+      allowBootstrap: Boolean(this.managedBinDir) && !(args[0] === 'user' && args[1] === 'show'),
+      bootstrapDeps: this.bootstrapDeps,
+    }))
+  }
+
+  invalidateTokens(id?: string): void {
+    if (!id) {
+      this.tokenCache.clear()
+      return
+    }
+    for (const key of [...this.tokenCache.keys()]) {
+      if (key.startsWith(`${id}:`)) this.tokenCache.delete(key)
+    }
+  }
+
   async status(signal: AbortSignal = AbortSignal.timeout(15000)): Promise<TunnelLogin> {
-    if (this.run === runDevTunnelJson) { try { await executable() } catch { return { installed: false } } }
+    if (this.usesDefaultRunner) {
+      try {
+        await resolveDevTunnelExecutable(this.managedBinDir)
+      } catch {
+        return { installed: false }
+      }
+    }
     try {
       const result = z.object({ status: z.string(), provider: z.string().optional(), username: z.string().max(300).optional(), tenantId: z.string().optional(), objectId: z.string().optional() }).parse(await this.run(['user', 'show', '--json'], signal))
-      if (result.status !== 'Logged in') return { installed: true }
+      if (result.status !== 'Logged in') {
+        this.invalidateTokens()
+        return { installed: true }
+      }
       if (result.provider !== 'microsoft' || !result.username || !result.tenantId || !result.objectId) throw new Error('Sign in to Dev Tunnel with your company Microsoft account.')
       return { installed: true, account: result.username, accountId: `${result.tenantId}:${result.objectId}` }
     } catch (error) {
@@ -264,24 +362,122 @@ export class DevTunnelCli {
       throw Object.assign(wrapped, { installed: true })
     }
   }
-  async login(signal: AbortSignal): Promise<void> { await this.run(['user', 'login', '--entra', '--use-browser-auth', '--json'], signal) }
-  async create(name: string, signal: AbortSignal): Promise<string> {
+
+  async ensureRuntime(signal: AbortSignal): Promise<void> {
+    if (!this.usesDefaultRunner || !this.managedBinDir) return
+    await executable(this.managedBinDir, signal, this.bootstrapDeps)
+  }
+
+  async login(signal: AbortSignal): Promise<void> {
+    this.invalidateTokens()
+    await this.run(['user', 'login', '--entra', '--use-browser-auth', '--json'], signal)
+    this.invalidateTokens()
+  }
+
+  async create(name: string, signal: AbortSignal, description?: string): Promise<string> {
     z.string().regex(/^taskcontinuum-[a-f0-9]{32}$/).parse(name)
-    const result = infoSchema.parse(await this.run(['create', name, '--expiration', '30d', '--json'], signal))
+    const args = ['create', name, '--expiration', '30d']
+    if (description) {
+      args.push('--description', description, '--labels', TASKCONTINUUM_TUNNEL_LABEL)
+    }
+    args.push('--json')
+    const result = infoSchema.parse(await this.run(args, signal))
     if (result.tunnel.accessControl.length) throw new Error('The new tunnel is not owner-only. No SSH endpoint was published.')
     return result.tunnel.tunnelId
   }
+
+  async updateBeacon(id: string, description: string, signal: AbortSignal): Promise<void> {
+    const validId = devTunnelIdSchema.parse(id)
+    if (description.length > 395) throw new Error('Dev Tunnel beacon exceeds description length limit.')
+    const result = infoSchema.parse(await this.run([
+      'update',
+      validId,
+      '--description',
+      description,
+      '--add-labels',
+      TASKCONTINUUM_TUNNEL_LABEL,
+      '--expiration',
+      '30d',
+      '--json',
+    ], signal))
+    if (result.tunnel.accessControl.length) {
+      throw new Error('This tunnel is no longer owner-only. Restore its access policy before publishing.')
+    }
+  }
+
+  async listPeers(signal: AbortSignal): Promise<TunnelPeerBeacon[]> {
+    const raw = listSchema.parse(await this.run([
+      'list',
+      '--labels',
+      TASKCONTINUUM_TUNNEL_LABEL,
+      '--limit',
+      '32',
+      '--json',
+    ], signal))
+    const beacons: TunnelPeerBeacon[] = []
+    for (const item of raw.tunnels ?? []) {
+      const decoded = decodeTunnelPeerBeacon(item.tunnelId, item.description)
+      if (decoded) beacons.push(decoded)
+    }
+    return beacons
+  }
+
+  async inspectPeerBeacon(id: string, signal: AbortSignal): Promise<TunnelPeerBeacon | undefined> {
+    const validId = devTunnelIdSchema.parse(id)
+    const value = infoSchema.parse(await this.run(['show', validId, '--json'], signal))
+    if (value.tunnel.tunnelId !== validId || value.tunnel.accessControl.length > 0) {
+      return undefined
+    }
+    return decodeTunnelPeerBeacon(validId, value.tunnel.description)
+  }
+
   async inspect(id: string, signal: AbortSignal, allowRunningHost = false): Promise<void> {
     const value = infoSchema.parse(await this.run(['show', devTunnelIdSchema.parse(id), '--json'], signal))
     if (value.tunnel.tunnelId !== id || value.tunnel.accessControl.length) throw new Error('This tunnel is no longer owner-only or its identity changed. Restore its access policy before publishing.')
     if (value.tunnel.hostConnections && !allowRunningHost) throw new Error('This tunnel already has a running host. Stop it in the owning desktop first.')
   }
-  async token(id: string, scope: 'host' | 'connect' | 'manage:ports', signal: AbortSignal): Promise<string> {
-    const value = await this.run(['token', devTunnelIdSchema.parse(id), '--scopes', scope, '--json'], signal)
-    return z.object({ token: z.string().min(20).max(16384) }).parse(value).token
+
+  async token(id: string, scope: 'host' | 'connect' | 'manage:ports', signal: AbortSignal, forceRefresh = false): Promise<string> {
+    const validId = devTunnelIdSchema.parse(id)
+    signal.throwIfAborted()
+    const cacheKey = `${validId}:${scope}`
+    const now = Date.now()
+    if (!forceRefresh) {
+      const cached = this.tokenCache.get(cacheKey)
+      if (cached && cached.expiresAt > now) {
+        return cached.token
+      }
+      const inFlight = this.pendingTokens.get(cacheKey)
+      if (inFlight && !signal.aborted) {
+        return inFlight
+      }
+    }
+    const op = (async () => {
+      const value = await this.run(['token', validId, '--scopes', scope, '--json'], signal)
+      const parsed = z.object({ token: z.string().min(20).max(16384) }).parse(value).token
+      const jwtExp = parseJwtExpiryMs(parsed)
+      const nowAfter = Date.now()
+      const expiresAt = jwtExp !== undefined
+        ? Math.min(nowAfter + MAX_TOKEN_TTL_MS, jwtExp - TOKEN_EXPIRY_BUFFER_MS)
+        : nowAfter + DEFAULT_TOKEN_TTL_MS
+      if (expiresAt > nowAfter) {
+        this.tokenCache.set(cacheKey, { token: parsed, expiresAt })
+      }
+      return parsed
+    })().finally(() => {
+      if (this.pendingTokens.get(cacheKey) === op) {
+        this.pendingTokens.delete(cacheKey)
+      }
+    })
+    if (!forceRefresh) {
+      this.pendingTokens.set(cacheKey, op)
+    }
+    return op
   }
 
   async remove(id: string, signal: AbortSignal): Promise<void> {
-    await this.run(['delete', devTunnelIdSchema.parse(id), '--force', '--json'], signal)
+    const validId = devTunnelIdSchema.parse(id)
+    this.invalidateTokens(validId)
+    await this.run(['delete', validId, '--force', '--json'], signal)
   }
 }

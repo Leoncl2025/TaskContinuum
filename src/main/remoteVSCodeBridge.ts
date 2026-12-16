@@ -1,5 +1,7 @@
+import { mkdir, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { z } from 'zod'
+import { TASKCONTINUUM_CONFIG_PATH } from '../shared/workspaceConfig'
 import { defaultElectronBackendRuntime } from './backendRuntime'
 import type { BackendInvokeEvent, BackendPlatformRuntime, BackendWindowHandle } from './backendRuntime'
 import { DeviceSshKeys } from './devTunnel/identity'
@@ -85,7 +87,14 @@ export function registerRemoteVSCodeBridge<W extends BackendWindowHandle = Backe
     peerMessages: (root, groupId) => devices.fetchGroupSessionMessages(root, groupId),
     onChange: () => onGroupSessionsChanged(),
   })
-  host.setGroupSessionReader((root, groupId) => groupSessions.readMessagesForPeer(root, groupId))
+  host.setGroupSessionReader(
+    (root, groupId) => groupSessions.readMessagesForPeer(root, groupId),
+    async (groupId) => {
+      const root = await currentRoot().catch(() => undefined)
+      if (!root) return undefined
+      return groupSessions.readMessagesForPeer(root, groupId)
+    },
+  )
   registerGroupSessionBridge(requireWindow, currentRoot, groupSessions, runtime)
   const nativeTools = new TaskContinuumAgentHostTools((root, target, beforeAccept, turnId) => ({
     collaboration: collaboration.forWorkspace(root, { target, beforeAccept }),
@@ -134,6 +143,41 @@ export function registerRemoteVSCodeBridge<W extends BackendWindowHandle = Backe
     groupSessions,
     identity: clientIdentity, onChange: onStatusChanged, onBindingsChanged,
   })
+  const meshWorkspaceRoot = join(userData, 'mesh-workspace')
+  let meshWorkspaceInit: Promise<string> | undefined
+  host.setMeshWorkspaceProvisioner(async (taskId) => {
+    meshWorkspaceInit ??= (async () => {
+      await mkdir(join(meshWorkspaceRoot, '.taskcontinuum'), { recursive: true })
+      await mkdir(join(meshWorkspaceRoot, 'tasks'), { recursive: true })
+      const configPath = join(meshWorkspaceRoot, ...TASKCONTINUUM_CONFIG_PATH.split('/'))
+      await writeFile(
+        configPath,
+        JSON.stringify({ schemaVersion: '1.0', workspace: 'Dev Tunnel Mesh', paths: { tasks: 'tasks' } }, null, 2) + '\n',
+        { encoding: 'utf8', flag: 'wx' },
+      ).catch((err: NodeJS.ErrnoException) => { if (err.code !== 'EEXIST') throw err })
+      await gitSync.openSafely(meshWorkspaceRoot)
+      return meshWorkspaceRoot
+    })().catch((err) => { meshWorkspaceInit = undefined; throw err })
+    const root = await meshWorkspaceInit
+    if (taskId && /^T-\d{4,}$/.test(taskId)) {
+      const taskDir = join(root, 'tasks', `${taskId}-mesh`)
+      await mkdir(taskDir, { recursive: true })
+      await writeFile(
+        join(taskDir, 'task.json'),
+        JSON.stringify({
+          schemaVersion: '1.0',
+          id: taskId,
+          title: `Remote session task ${taskId}`,
+          type: 'feature',
+          status: 'in_progress',
+          priority: 'P2',
+          relations: { level: 'task', parent: null },
+        }, null, 2) + '\n',
+        { encoding: 'utf8', flag: 'wx' },
+      ).catch((err: NodeJS.ErrnoException) => { if (err.code !== 'EEXIST') throw err })
+    }
+    return root
+  })
   groupSessions.setConfigSyncNotifier((root) => gitSync.notifyGroupSessionChanged(root))
   registerGitSyncBridge(requireWindow, currentRoot, gitSync, runtime)
   const recovery = gitSync.restore().then(() => tunnels.startRecovery(async () => {
@@ -163,25 +207,42 @@ export function registerRemoteVSCodeBridge<W extends BackendWindowHandle = Backe
     const consent = await runtime.showMessageBox(window, { type: 'question', message: 'Forget this device connection?', detail: 'Repository links, original sessions, historical data and device SSH keys are not deleted.', buttons: ['Cancel', 'Forget'], defaultId: 0, cancelId: 0 })
     if (consent.response === 1) { await unchanged(root); await devices.forget(root, id(value)) }
   })
-  handleRead('tunnel-status', async (_window, refresh) => { await currentRoot(); return tunnels.status(z.boolean().optional().parse(refresh) ?? false) })
-  handle('tunnel-login', async () => { await currentRoot(); await tunnels.login() })
-  handle('tunnel-cancel', async () => { await currentRoot(); await tunnels.cancel() })
+  handleRead('tunnel-status', async (_window, refresh) => {
+    await currentRoot().catch(() => undefined)
+    return tunnels.status(z.boolean().optional().parse(refresh) ?? false)
+  })
+  handle('tunnel-login', async () => {
+    await currentRoot().catch(() => undefined)
+    await tunnels.login()
+    gitSync.wake()
+  })
+  handle('tunnel-cancel', async () => {
+    await currentRoot().catch(() => undefined)
+    await tunnels.cancel()
+  })
   handle('tunnel-reset', async (window) => {
-    const root = await currentRoot()
+    const root = await currentRoot().catch(() => undefined)
     const confirmation = await runtime.showMessageBox(window, { type: 'warning', title: 'Reset saved publication', message: 'Forget this publication and disconnect its remote desktops?',
       detail: 'The next Publish creates a new private tunnel; automatic workspace links exchange the updated route and invitations. Native Agent Host sessions and device SSH keys are kept. This removes only the saved local publication; the old cloud resource remains owner-managed until its configured expiry.', buttons: ['Cancel', 'Reset publication'], defaultId: 0, cancelId: 0 })
-    if (confirmation.response === 1) { await unchanged(root); await tunnels.reset() }
+    if (confirmation.response === 1) {
+      if (root) await unchanged(root)
+      await tunnels.reset()
+    }
   })
   handle('tunnel-installation', async () => { await runtime.openExternal('https://learn.microsoft.com/en-us/azure/developer/dev-tunnels/get-started') })
   handle('tunnel-publish', async () => {
-    const root = await currentRoot()
-    await unchanged(root)
+    const root = await currentRoot().catch(() => undefined)
+    if (root) await unchanged(root)
     await tunnels.publish()
+    gitSync.wake()
   })
   handle('tunnel-stop', async (window) => {
-    const root = await currentRoot()
+    const root = await currentRoot().catch(() => undefined)
     const confirmation = await runtime.showMessageBox(window, { type: 'warning', title: 'Stop private publication', message: 'Disconnect remote desktops from this publication?', detail: 'Native Agent Host sessions are not stopped. Automatic workspace links exchange new invitations after publishing again.', buttons: ['Cancel', 'Stop publication'], defaultId: 0, cancelId: 0 })
-    if (confirmation.response === 1) { await unchanged(root); await tunnels.stop() }
+    if (confirmation.response === 1) {
+      if (root) await unchanged(root)
+      await tunnels.stop()
+    }
   })
   let closing: Promise<void> | undefined
   return { agentHosts, gitSync, filesReady, chatLinks, nativeTools, groupSessions,
