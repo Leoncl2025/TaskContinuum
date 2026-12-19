@@ -172,8 +172,8 @@ export class WorkspaceSyncService {
         devices: options.devices,
         identity: options.identity,
         hooks: {
-          getOutgoingPayload: (activeRoot, peerKnownOperationIds, peerKnownGroupIds) =>
-            this.getMeshOutgoingPayload(activeRoot, peerKnownOperationIds, peerKnownGroupIds),
+          getOutgoingPayload: (activeRoot, peerKnownOperationIds, peerKnownGroupIds, hookOpts) =>
+            this.getMeshOutgoingPayload(activeRoot, peerKnownOperationIds, peerKnownGroupIds, hookOpts),
           applyIncomingPayload: (senderId, senderIdentity, payload) =>
             this.applyMeshIncomingPayload(senderId, senderIdentity, payload),
           onMeshStateChanged: () => this.onMeshStateChanged(),
@@ -251,10 +251,20 @@ export class WorkspaceSyncService {
     }
   }
 
+  private computeMeshSyncRevision(
+    allRecords: readonly RemoteRecord[],
+    allGroups: readonly GroupSessionConfigRecord[],
+  ): string {
+    const ops = allRecords.map((r) => r.operationId).sort()
+    const groups = allGroups.map((g) => g.operationId).sort()
+    return createHash('sha256').update(canonicalJson({ ops, groups })).digest('hex')
+  }
+
   private async getMeshOutgoingPayload(
     activeRoot?: string,
     peerKnownOperationIds?: readonly string[],
     peerKnownGroupIds?: readonly string[],
+    options?: { omitDeltaRecords?: boolean },
   ) {
     const enabledFallback = [...this.runtimes.values()].find((r) => !r.closed && r.enrollment.enabled)?.root
     const targetRoot = activeRoot ?? this.activeWorkspaceRoot ?? enabledFallback
@@ -281,6 +291,46 @@ export class WorkspaceSyncService {
       readGroupSessionConfigRecords(runtime.groupOutboxRoot),
     ])
     const allGroups = unionGroupSessionConfigRecords(canonicalGroups, pendingGroups)
+    const syncRevision = this.computeMeshSyncRevision(allRecords, allGroups)
+
+    const orderedLocalRecords = [...allRecords].sort((a, b) =>
+      a.createdAt !== b.createdAt
+        ? (a.createdAt < b.createdAt ? -1 : 1)
+        : (a.operationId < b.operationId ? -1 : 1),
+    )
+    const allLocalOperationIds = orderedLocalRecords.map((r) => r.operationId)
+    const allLocalGroupOperationIds = allGroups.map((g) => g.operationId)
+    const peerKnownSet = new Set(peerKnownOperationIds ?? [])
+    const wireKnownOps: string[] = []
+    for (const id of allLocalOperationIds) {
+      if (!peerKnownSet.has(id) && wireKnownOps.length < 800) wireKnownOps.push(id)
+    }
+    if (wireKnownOps.length < 800) {
+      for (const id of allLocalOperationIds) {
+        if (peerKnownSet.has(id)) {
+          wireKnownOps.push(id)
+          if (wireKnownOps.length >= 800) break
+        }
+      }
+    }
+
+    if (options?.omitDeltaRecords) {
+      const hasAnyMissing = allLocalOperationIds.some((id) => !peerKnownSet.has(id))
+        || allLocalGroupOperationIds.some((id) => !(peerKnownGroupIds ?? []).includes(id))
+      return {
+        workspaceId: runtime.enrollment.workspaceId,
+        syncRevision,
+        knownOperationIds: wireKnownOps,
+        knownGroupOperationIds: allLocalGroupOperationIds.slice(0, 256),
+        allLocalOperationIds,
+        allLocalGroupOperationIds,
+        hasMoreRecords: hasAnyMissing,
+        records: [] as RemoteRecord[],
+        groupRecords: [] as GroupSessionConfigRecord[],
+        aliases: { ...(runtime.status.machineAliases ?? {}) },
+      }
+    }
+
     const delta = await this.planCausalRecordBatch(allRecords, peerKnownOperationIds ?? [], 128)
     // Strict 112 KiB delta budget + capped knownOperationIds (800 = ~54 KiB) + knownGroupOperationIds (256 = ~17 KiB)
     // guarantees the entire signed PeerControl frame (including invitation & aliasEntries) never exceeds 256 KiB!
@@ -310,31 +360,9 @@ export class WorkspaceSyncService {
     }
     const hasMoreGroups = budgetedGroups.length < missingGroups.length
 
-    // Order knownOperationIds chronologically (`createdAt ASC, operationId ASC`) and prioritize IDs
-    // not yet known by peer so early causal ancestors are never evicted when > 800 records exist:
-    const peerKnownSet = new Set(peerKnownOperationIds ?? [])
-    const orderedLocalRecords = [...allRecords].sort((a, b) =>
-      a.createdAt !== b.createdAt
-        ? (a.createdAt < b.createdAt ? -1 : 1)
-        : (a.operationId < b.operationId ? -1 : 1),
-    )
-    const allLocalOperationIds = orderedLocalRecords.map((r) => r.operationId)
-    const allLocalGroupOperationIds = allGroups.map((g) => g.operationId)
-    const wireKnownOps: string[] = []
-    for (const id of allLocalOperationIds) {
-      if (!peerKnownSet.has(id) && wireKnownOps.length < 800) wireKnownOps.push(id)
-    }
-    if (wireKnownOps.length < 800) {
-      for (const id of allLocalOperationIds) {
-        if (peerKnownSet.has(id)) {
-          wireKnownOps.push(id)
-          if (wireKnownOps.length >= 800) break
-        }
-      }
-    }
-
     return {
       workspaceId: runtime.enrollment.workspaceId,
+      syncRevision,
       knownOperationIds: wireKnownOps,
       knownGroupOperationIds: allLocalGroupOperationIds.slice(0, 256),
       allLocalOperationIds,
@@ -351,6 +379,7 @@ export class WorkspaceSyncService {
     senderIdentity: PinnedMeshPeer,
     payload: {
       workspaceId?: string
+      syncRevision?: string
       knownOperationIds: readonly string[]
       knownGroupOperationIds: readonly string[]
       records: Record<string, unknown>[]
@@ -361,6 +390,8 @@ export class WorkspaceSyncService {
     let matchedRuntime: Runtime | undefined
     const acceptedOperationIds: string[] = []
     const acceptedGroupOperationIds: string[] = []
+    let novelAcceptedCount = 0
+    let novelGroupAcceptedCount = 0
 
     for (const runtime of this.runtimes.values()) {
       if (runtime.closed || !runtime.enrollment.enabled) continue
@@ -379,6 +410,37 @@ export class WorkspaceSyncService {
 
       if (payload.workspaceId && runtime.enrollment.workspaceId === payload.workspaceId) {
         matchedRuntime = runtime
+
+        // 1-RTT fast short-circuit when incoming payload has 0 records and already matches our syncRevision:
+        if (payload.syncRevision && payload.records.length === 0 && payload.groupRecords.length === 0) {
+          const [curRecords, curCanonicalGroups, curPendingGroups] = await Promise.all([
+            runtime.snapshot
+              ? Promise.resolve(runtime.snapshot.records)
+              : Promise.all([readRecords(runtime.metadata.recordsRoot), runtime.store.getPendingRecords()])
+                  .then(([canonical, pending]) => unionRecords(canonical, pending)),
+            readGroupSessionConfigRecords(runtime.groupRecordsRoot),
+            readGroupSessionConfigRecords(runtime.groupOutboxRoot),
+          ])
+          const curGroups = unionGroupSessionConfigRecords(curCanonicalGroups, curPendingGroups)
+          const localSyncRev = this.computeMeshSyncRevision(curRecords, curGroups)
+          if (localSyncRev === payload.syncRevision) {
+            return {
+              workspaceId: runtime.enrollment.workspaceId,
+              syncRevision: localSyncRev,
+              knownOperationIds: [] as string[],
+              knownGroupOperationIds: [] as string[],
+              acceptedOperationIds: [] as string[],
+              acceptedGroupOperationIds: [] as string[],
+              novelAcceptedCount: 0,
+              novelGroupAcceptedCount: 0,
+              hasMoreRecords: false,
+              records: [] as RemoteRecord[],
+              groupRecords: [] as GroupSessionConfigRecord[],
+              aliases: { ...(runtime.status.machineAliases ?? {}) },
+            }
+          }
+        }
+
         let parsedIncoming: RemoteRecord[] = []
         for (const raw of payload.records) {
           try {
@@ -389,55 +451,95 @@ export class WorkspaceSyncService {
           }
         }
         if (parsedIncoming.length > 0) {
-          // Offload batch SHA-256 + Ed25519 verification to Rust Sidecar when available.
-          // Include all pinned keys (including blocked peers so `acceptedOperations` history remains verifiable)
-          // AND pre-extract valid self-signed `device` publications in this batch for 3-node transitive sync!
-          try {
-            const trustedKeys: Record<string, string> = {}
-            for (const [devId, pin] of Object.entries(runtime.enrollment.pins)) {
-              trustedKeys[devId] = pin.clientPublicKey
-            }
-            for (const rec of parsedIncoming) {
-              if (
-                rec.kind === 'device'
-                && rec.payload.action === 'publish'
-                && rec.actor.deviceId === rec.payload.deviceId
-                && !trustedKeys[rec.payload.deviceId]
-                && baselineAllowsRecord(runtime.baseline, rec)
-              ) {
-                try {
-                  verifyRecordSignature(rec, rec.payload.identity.clientPublicKey)
-                  trustedKeys[rec.payload.deviceId] = rec.payload.identity.clientPublicKey
-                } catch {
-                  // Invalid self-signed device record; leave untrusted.
-                }
+          const [existingRecords, existingClients, existingHosts] = await Promise.all([
+            runtime.snapshot
+              ? Promise.resolve(runtime.snapshot.records)
+              : Promise.all([readRecords(runtime.metadata.recordsRoot), runtime.store.getPendingRecords()])
+                  .then(([canonical, pending]) => unionRecords(canonical, pending)),
+            this.options.host.list(),
+            this.options.devices.publicIdentities(runtime.root),
+          ])
+          const existingSet = new Set(existingRecords.map((r) => r.operationId))
+
+          const trustedKeys: Record<string, string> = {}
+          for (const [devId, pin] of Object.entries(runtime.enrollment.pins)) {
+            trustedKeys[devId] = pin.clientPublicKey
+          }
+          for (const rec of parsedIncoming) {
+            if (
+              rec.kind === 'device'
+              && rec.payload.action === 'publish'
+              && rec.actor.deviceId === rec.payload.deviceId
+              && !trustedKeys[rec.payload.deviceId]
+              && baselineAllowsRecord(runtime.baseline, rec)
+            ) {
+              try {
+                verifyRecordSignature(rec, rec.payload.identity.clientPublicKey)
+                trustedKeys[rec.payload.deviceId] = rec.payload.identity.clientPublicKey
+              } catch {
+                // Invalid self-signed device record; leave untrusted.
               }
             }
+          }
+
+          let validSigIds: Set<string> | undefined
+          try {
             const verifications = await getSharedRustKernel().verifyRecordsBatch(
               runtime.enrollment.workspaceId,
               parsedIncoming,
               trustedKeys,
               true,
             )
-            const validIds = new Set(verifications.valid_operation_ids)
-            if (validIds.size < parsedIncoming.length) {
-              // Cascade-prune any record in the batch whose causal dependencies were rejected:
-              let pruned = parsedIncoming.filter((r) => validIds.has(r.operationId))
-              for (;;) {
-                const survivingSet = new Set(pruned.map((r) => r.operationId))
-                const existingSet = new Set((runtime.snapshot?.records ?? []).map((r) => r.operationId))
-                const next = pruned.filter((r) =>
-                  recordDependencies(r).every((dep) => survivingSet.has(dep) || existingSet.has(dep)),
-                )
-                if (next.length === pruned.length) break
-                pruned = next
-              }
-              parsedIncoming = pruned
-            }
+            validSigIds = new Set(verifications.valid_operation_ids)
           } catch {
-            // Fallback: `runtime.store.ingestPeerRecords` performs full cryptographic & causal validation under lock.
+            // Sidecar unavailable: fall back to store-level signature verification below.
           }
+
+          // Filter against local baseline, revoked-peer `acceptedOperations`, and SSH key-pinning conflicts
+          // BEFORE `admitRecords` and `ingestPeerRecords` so one revoked/rogue record cannot poison honest records!
+          let pruned = parsedIncoming.filter((r) => {
+            if (validSigIds && !validSigIds.has(r.operationId)) return false
+            if (runtime.baselineInvalid || !baselineAllowsRecord(runtime.baseline, r)) return false
+            const actorPin = runtime.enrollment.pins[r.actor.deviceId]
+            if (actorPin?.blocked && !actorPin.acceptedOperations?.includes(r.operationId)) {
+              return false
+            }
+            if (r.kind === 'device' && r.payload.action === 'publish') {
+              const pub = r.payload
+              if (r.actor.deviceId !== pub.deviceId) return false
+              const devPin = runtime.enrollment.pins[pub.deviceId]
+              if (
+                devPin
+                && (devPin.clientPublicKey !== pub.identity.clientPublicKey || devPin.hostPublicKey !== pub.identity.hostPublicKey)
+              ) {
+                return false
+              }
+              const priorClient = existingClients.find((pair) => pair.participant.clientId === pub.deviceId)
+              const priorHost = existingHosts.find((peer) => peer.deviceId === pub.deviceId)
+              if (
+                (priorClient && priorClient.publicKey !== pub.identity.clientPublicKey)
+                || (priorHost && priorHost.hostPublicKey !== pub.identity.hostPublicKey)
+              ) {
+                return false
+              }
+            }
+            return true
+          })
+
+          // Unconditionally converge dependency closure to strip orphans and descendants of rejected records:
+          for (;;) {
+            const survivingSet = new Set(pruned.map((r) => r.operationId))
+            const next = pruned.filter((r) =>
+              recordDependencies(r).every((dep) => survivingSet.has(dep) || existingSet.has(dep)),
+            )
+            if (next.length === pruned.length) break
+            pruned = next
+          }
+          parsedIncoming = pruned
         }
+
+        const existingGroupRecords = await readGroupSessionConfigRecords(runtime.groupRecordsRoot)
+        const existingGroupIds = new Set(existingGroupRecords.map((g) => g.operationId))
         const parsedGroups: GroupSessionConfigRecord[] = []
         for (const raw of payload.groupRecords) {
           try {
@@ -455,6 +557,7 @@ export class WorkspaceSyncService {
           await this.admitRecords(runtime, parsedIncoming).catch(() => undefined)
           try {
             const ingested = await runtime.store.ingestPeerRecords(parsedIncoming)
+            novelAcceptedCount += ingested.accepted.length
             this.applySnapshot(runtime, ingested.snapshot)
             appliedIngestSnapshot = true
             const canonicalNow = new Set(ingested.snapshot.records.map((r) => r.operationId))
@@ -467,7 +570,10 @@ export class WorkspaceSyncService {
         }
         if (parsedGroups.length > 0) {
           await this.cacheGroupRecords(parsedGroups, runtime.groupRecordsRoot)
-          for (const grp of parsedGroups) acceptedGroupOperationIds.push(grp.operationId)
+          for (const grp of parsedGroups) {
+            acceptedGroupOperationIds.push(grp.operationId)
+            if (!existingGroupIds.has(grp.operationId)) novelGroupAcceptedCount++
+          }
         }
         if (!appliedIngestSnapshot) {
           runtime.refreshGeneration++
@@ -491,6 +597,8 @@ export class WorkspaceSyncService {
         ...reply,
         acceptedOperationIds,
         acceptedGroupOperationIds,
+        novelAcceptedCount,
+        novelGroupAcceptedCount,
       }
     }
     return {
@@ -498,6 +606,8 @@ export class WorkspaceSyncService {
       knownGroupOperationIds: [] as string[],
       acceptedOperationIds: [] as string[],
       acceptedGroupOperationIds: [] as string[],
+      novelAcceptedCount: 0,
+      novelGroupAcceptedCount: 0,
       hasMoreRecords: false,
       records: [] as RemoteRecord[],
       groupRecords: [] as GroupSessionConfigRecord[],

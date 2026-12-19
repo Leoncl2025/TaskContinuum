@@ -79,6 +79,7 @@ export class RemoteConfigStore implements RepositorySessionLinksBackend {
   private readOnlyReleasing?: Promise<void>
   private pendingMutations = 0
   private activeTransactions = 0
+  private txSeq = 0
   private verifiedSnapshot?: {
     inputs: string; state: string; snapshot: RemoteConfigSnapshot; from: number
     trustedKey: RecordTrust['trustedKey']; authorize: RecordTrust['authorize']
@@ -135,6 +136,7 @@ export class RemoteConfigStore implements RepositorySessionLinksBackend {
   }
   private async transaction<T>(action: (state: StoreState, recovered: RemoteRecord[]) => Promise<TransactionResult<T>>, mutates = true): Promise<T> {
     // Read-only queue churn is not an authority change.
+    this.txSeq++
     this.activeTransactions++
     if (mutates) { this.generation++; this.pendingMutations++ }
     const previous = this.pending
@@ -305,12 +307,18 @@ export class RemoteConfigStore implements RepositorySessionLinksBackend {
   async readForAuthorization(): Promise<SessionLinksSnapshot> {
     if (!this.options.trust.authorizationVersion) return this.read()
     for (let attempt = 0; attempt < 3; attempt++) {
+      const seqBefore = this.txSeq
+      const hadActive = this.activeTransactions > 0
       this.authorizing ??= this.authorizationSnapshot().finally(() => { this.authorizing = undefined })
       try {
         const result = await this.authorizing
         if (!this.closed && result.generation === this.generation) return structuredClone(result.snapshot)
       } catch (error) {
-        if (error instanceof RemoteConfigError && error.code === 'store-busy' && this.activeTransactions > 0) {
+        if (
+          error instanceof RemoteConfigError
+          && error.code === 'store-busy'
+          && (hadActive || this.activeTransactions > 0 || this.txSeq !== seqBefore)
+        ) {
           return this.read()
         }
         throw error

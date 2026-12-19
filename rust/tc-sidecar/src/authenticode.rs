@@ -265,6 +265,42 @@ mod win_impl {
                     ));
                 }
 
+                // Also walk to the root of the validated chain and verify Microsoft Root CA:
+                let mut root_ctx = cert_ctx;
+                for idx in 1..16u32 {
+                    let next_cert = unsafe { WTHelperGetProvCertFromChain(prov_signer, idx) };
+                    if next_cert.is_null() {
+                        break;
+                    }
+                    let candidate = unsafe { (*next_cert).p_cert };
+                    if candidate.is_null() {
+                        break;
+                    }
+                    root_ctx = candidate;
+                }
+                let mut root_cn_buf = [0u16; 256];
+                let root_cn_len = unsafe {
+                    CertGetNameStringW(
+                        root_ctx,
+                        CERT_NAME_SIMPLE_DISPLAY_TYPE,
+                        0,
+                        null(),
+                        root_cn_buf.as_mut_ptr(),
+                        root_cn_buf.len() as u32,
+                    )
+                };
+                let root_cn = if root_cn_len > 1 {
+                    String::from_utf16_lossy(&root_cn_buf[..(root_cn_len as usize - 1)])
+                } else {
+                    String::new()
+                };
+                if !root_cn.to_ascii_lowercase().contains("microsoft") {
+                    return Err(format!(
+                        "Verified chain root CA '{}' is not a Microsoft Root Authority.",
+                        root_cn
+                    ));
+                }
+
                 Ok(subject_dn)
             })()
         };

@@ -1,7 +1,7 @@
 // @vitest-environment node
 import { spawn } from 'node:child_process'
 import { createConnection } from 'node:net'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { cp, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -15,6 +15,7 @@ import { sshFingerprint } from '../src/main/devTunnel/protocol'
 import { AgentHostManager } from '../src/main/agentHostManager'
 import { AgentHostRegistry } from '../src/main/agentHostRegistry'
 import { appendRecord, canonicalJson, createRecord } from '../src/main/remoteConfig/records'
+import { DevTunnelMeshNode } from '../src/main/remoteConfig/meshNode'
 import { WorkspaceSyncService } from '../src/main/remoteConfig/service'
 import { readWorkspaceDescriptor } from '../src/main/remoteConfig/trustBaseline'
 import {
@@ -710,5 +711,297 @@ describe('Gitless distributed consistency guarantees', () => {
     expect(afterDeleteA.machineAliases?.[peerA.deviceId]).toBeUndefined()
     expect(afterDeleteB.machineAliases?.[peerA.deviceId]).toBeUndefined()
     expect(afterDeleteA.revision).toBe(afterDeleteB.revision)
+
+    // Verify revoked-peer batch isolation: Peer B revokes Peer C locally, then Peer A relays BOTH
+    // a new post-revocation record signed by Peer C AND an honest new binding T-0004 by Peer A in the same batch:
+    await peerB.sync.revokeDevice(workspaceB, peerCId)
+    const postRevokeByC = await createRecord(
+      {
+        workspaceId: descriptorA!.workspaceId,
+        actor: actorC,
+        parents: [],
+        kind: 'binding',
+        payload: {
+          schemaVersion: '2.1',
+          action: 'set',
+          taskId: 'T-0099',
+          targets: [
+            {
+              provider: 'agent-host',
+              sessionId: 'ahp-session:/rogue-post-revoke-by-c',
+              chatId: 'ahp-chat:/main',
+              owner: { clientId: peerCId, machineName: 'Machine-C' },
+            },
+          ],
+        },
+      },
+      signC,
+    )
+    const syncDirsA = await (await import('node:fs/promises')).readdir(join(peerA.userData, 'workspace-sync'))
+    for (const sub of syncDirsA) {
+      const cacheCandidate = join(peerA.userData, 'workspace-sync', sub, 'records-cache')
+      await appendRecord(cacheCandidate, postRevokeByC).catch(() => undefined)
+    }
+    await retryCas(async () => {
+      const curRev = (await readRepositorySessionLinks(workspaceDeepA)).revision
+      await updateRepositoryAgentHostLink(
+        workspaceDeepA,
+        'T-0004',
+        {
+          sessionId: 'ahp-session:/honest-after-revoke-c',
+          chatId: 'ahp-chat:/main',
+          owner: { clientId: peerA.deviceId, machineName: 'Machine-A' },
+        },
+        curRev,
+      )
+    })
+    await peerA.sync.syncNow(workspaceDeepA)
+
+    const afterRevokeB = await peerB.sync.status(workspaceB)
+    expect(afterRevokeB.error).toBeUndefined()
+    const linksAfterRevokeB = await readRepositorySessionLinks(workspaceB)
+    // Honest T-0004 was accepted, post-revocation T-0099 from revoked Peer C was cleanly stripped,
+    // and pre-revocation history of C (`acceptedOperations`) remains valid so T-0003 stays active:
+    expect(linksAfterRevokeB.document.bindings['T-0004']?.[0]?.sessionId).toBe('ahp-session:/honest-after-revoke-c')
+    expect(linksAfterRevokeB.document.bindings['T-0099']).toBeUndefined()
+    expect(linksAfterRevokeB.document.bindings['T-0003']?.[0]?.sessionId).toBe('ahp-session:/updated-by-a-after-c')
   }, 120000)
+
+  it('converges >1,000 records across 800-ID wire slices in reverse pull mode and short-circuits steady state in 1 RTT', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'tc-mesh-1050-pull-'))
+    cleanup.push(() => rm(root, { recursive: true, force: true }))
+
+    const env = createSimulatedMeshEnv()
+    const baseA = env.createPeer('PullA', root)
+    const baseB = env.createPeer('PullB', root)
+    await mkdir(baseA.userData, { recursive: true })
+    await mkdir(baseA.discoveryDir, { recursive: true })
+    await mkdir(baseB.userData, { recursive: true })
+    await mkdir(baseB.discoveryDir, { recursive: true })
+    cleanup.push(async () => {
+      await baseA.agentManager.close()
+      await baseB.agentManager.close()
+      await baseA.sync.close()
+      await baseB.sync.close()
+      await baseA.devices.close()
+      await baseB.devices.close()
+      await baseA.host.close()
+      await baseB.host.close()
+      await baseA.tunnels.close()
+      await baseB.tunnels.close()
+      await baseA.registry.close()
+      await baseB.registry.close()
+    })
+
+    // Build 1,050 real signed causal records (`R_0..R_1049`, > 928 wire slice cap!) in memory:
+    const sharedWsId = randomUUID()
+    const keyPairB = await baseB.keys.get('client')
+    const parsedB = ssh2.utils.parseKey(keyPairB.privateKey)
+    if (parsedB instanceof Error || Array.isArray(parsedB)) throw new Error('Key parse B failed')
+    const signB = (bytes: Buffer) => {
+      const s = parsedB.sign(bytes)
+      if (s instanceof Error) throw s
+      return s
+    }
+    const actorB = { deviceId: baseB.deviceId, keyId: sshFingerprint(keyPairB.publicKey) }
+    const storeB = new Map<string, Awaited<ReturnType<typeof createRecord>>>()
+    const storeA = new Map<string, Awaited<ReturnType<typeof createRecord>>>()
+    let prevParents: string[] = []
+    for (let i = 0; i < 1050; i++) {
+      const rec = await createRecord(
+        {
+          workspaceId: sharedWsId,
+          actor: actorB,
+          parents: prevParents,
+          createdAt: new Date(Date.UTC(2026, 3, 17, 0, 0, 0, i)).toISOString(),
+          kind: 'setting',
+          payload: {
+            scope: 'device',
+            deviceId: baseB.deviceId,
+            action: 'set',
+            settingKey: 'connectTimeoutMs',
+            value: 5000 + i,
+          },
+        },
+        signB,
+      )
+      storeB.set(rec.operationId, rec)
+      prevParents = [rec.operationId]
+    }
+
+    let incomingRpcCountOnB = 0
+    const kernel = new RustKernelClient()
+    cleanup.push(() => kernel.close())
+
+    function makeHooks(localMap: Map<string, Awaited<ReturnType<typeof createRecord>>>, isB: boolean) {
+      const computeRev = () =>
+        createHash('sha256')
+          .update(canonicalJson({ ops: [...localMap.keys()].sort(), groups: [] }))
+          .digest('hex')
+
+      return {
+        getOutgoingPayload: async (
+          _root?: string,
+          peerKnownOps?: readonly string[],
+          _peerKnownGroups?: readonly string[],
+          opts?: { omitDeltaRecords?: boolean },
+        ) => {
+          const ordered = [...localMap.values()].sort((a, b) =>
+            a.createdAt !== b.createdAt
+              ? (a.createdAt < b.createdAt ? -1 : 1)
+              : (a.operationId < b.operationId ? -1 : 1),
+          )
+          const allLocalOperationIds = ordered.map((r) => r.operationId)
+          const knownSet = new Set(peerKnownOps ?? [])
+          const wireKnown: string[] = []
+          for (const id of allLocalOperationIds) {
+            if (!knownSet.has(id) && wireKnown.length < 800) wireKnown.push(id)
+          }
+          if (wireKnown.length < 800) {
+            for (const id of allLocalOperationIds) {
+              if (knownSet.has(id)) {
+                wireKnown.push(id)
+                if (wireKnown.length >= 800) break
+              }
+            }
+          }
+          if (opts?.omitDeltaRecords) {
+            return {
+              workspaceId: sharedWsId,
+              syncRevision: computeRev(),
+              knownOperationIds: wireKnown,
+              knownGroupOperationIds: [],
+              allLocalOperationIds,
+              allLocalGroupOperationIds: [],
+              hasMoreRecords: allLocalOperationIds.some((id) => !knownSet.has(id)),
+              records: [],
+              groupRecords: [],
+              aliases: {},
+            }
+          }
+          const planned = await kernel.planCausalDelta(
+            ordered.map((r) => ({
+              operation_id: r.operationId,
+              parents: [...r.parents],
+              created_at: r.createdAt,
+            })),
+            peerKnownOps ?? [],
+            128,
+          )
+          const records = planned.delta_ids.map((id) => localMap.get(id)!).filter(Boolean)
+          return {
+            workspaceId: sharedWsId,
+            syncRevision: computeRev(),
+            knownOperationIds: wireKnown,
+            knownGroupOperationIds: [],
+            allLocalOperationIds,
+            allLocalGroupOperationIds: [],
+            hasMoreRecords: planned.has_more,
+            records,
+            groupRecords: [],
+            aliases: {},
+          }
+        },
+        applyIncomingPayload: async (
+          _senderId: string,
+          _pin: unknown,
+          payload: {
+            workspaceId?: string
+            syncRevision?: string
+            knownOperationIds: readonly string[]
+            knownGroupOperationIds: readonly string[]
+            records: Record<string, unknown>[]
+            groupRecords: Record<string, unknown>[]
+            aliases: Record<string, string>
+          },
+        ) => {
+          if (isB) incomingRpcCountOnB++
+          if (payload.syncRevision && payload.records.length === 0 && payload.syncRevision === computeRev()) {
+            return {
+              workspaceId: sharedWsId,
+              syncRevision: computeRev(),
+              knownOperationIds: [],
+              knownGroupOperationIds: [],
+              acceptedOperationIds: [],
+              acceptedGroupOperationIds: [],
+              novelAcceptedCount: 0,
+              novelGroupAcceptedCount: 0,
+              hasMoreRecords: false,
+              records: [],
+              groupRecords: [],
+              aliases: {},
+            }
+          }
+          let novel = 0
+          const accepted: string[] = []
+          for (const raw of payload.records) {
+            const rec = raw as unknown as Awaited<ReturnType<typeof createRecord>>
+            // Enforce strict causal closure on every incoming page:
+            for (const p of rec.parents) {
+              expect(localMap.has(p)).toBe(true)
+            }
+            if (!localMap.has(rec.operationId)) {
+              localMap.set(rec.operationId, rec)
+              novel++
+            }
+            accepted.push(rec.operationId)
+          }
+          const reply = await makeHooks(localMap, isB).getOutgoingPayload(
+            undefined,
+            payload.knownOperationIds,
+            payload.knownGroupOperationIds,
+          )
+          return {
+            ...reply,
+            acceptedOperationIds: accepted,
+            acceptedGroupOperationIds: [],
+            novelAcceptedCount: novel,
+            novelGroupAcceptedCount: 0,
+          }
+        },
+        onMeshStateChanged: () => {},
+      }
+    }
+
+    const meshA = new DevTunnelMeshNode({
+      directory: join(root, 'mesh-only-A'),
+      keys: baseA.keys,
+      tunnels: baseA.tunnels,
+      host: baseA.host,
+      devices: baseA.devices,
+      identity: async () => ({ clientId: baseA.deviceId, username: 'uA', machineName: 'PullA' }),
+      hooks: makeHooks(storeA, false),
+    })
+    const meshB = new DevTunnelMeshNode({
+      directory: join(root, 'mesh-only-B'),
+      keys: baseB.keys,
+      tunnels: baseB.tunnels,
+      host: baseB.host,
+      devices: baseB.devices,
+      identity: async () => ({ clientId: baseB.deviceId, username: 'uB', machineName: 'PullB' }),
+      hooks: makeHooks(storeB, true),
+    })
+    await mkdir(join(root, 'mesh-only-A'), { recursive: true })
+    await mkdir(join(root, 'mesh-only-B'), { recursive: true })
+    cleanup.push(async () => {
+      await meshA.close()
+      await meshB.close()
+    })
+    await meshB.start()
+    await meshA.start()
+    await baseB.tunnels.publish()
+    await baseB.tunnels.syncBeacon()
+    await baseA.tunnels.publish()
+    await baseA.tunnels.syncBeacon()
+
+    // 1. Pull all 1,050 records (`> 928` boundary!) from B into empty A in a single `meshA.syncMesh()` call:
+    await meshA.syncMesh()
+    expect(storeA.size).toBe(1050)
+    expect(incomingRpcCountOnB).toBeLessThanOrEqual(12)
+
+    // 2. Steady-state sync when both A and B hold 1,050 records MUST short-circuit in EXACTLY 1 RTT!
+    const rpcsBeforeSteady = incomingRpcCountOnB
+    await meshA.syncMesh()
+    expect(incomingRpcCountOnB - rpcsBeforeSteady).toBe(1)
+  }, 45000)
 })

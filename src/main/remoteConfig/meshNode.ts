@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 import { join } from 'node:path'
 import ssh2 from 'ssh2'
 import { z } from 'zod'
@@ -56,6 +57,7 @@ type MeshState = z.infer<typeof meshStateSchema>
 const meshSyncResponseSchema = z.object({
   invitation: deviceInvitationSchema,
   workspaceId: z.uuid().optional(),
+  syncRevision: z.string().regex(/^[a-f0-9]{64}$/).optional(),
   knownOperationIds: z.array(z.string().regex(/^[a-f0-9]{64}$/)).max(10000).default([]),
   knownGroupOperationIds: z.array(z.string().regex(/^[a-f0-9]{64}$/)).max(4096).default([]),
   acceptedOperationIds: z.array(z.string().regex(/^[a-f0-9]{64}$/)).max(512).default([]),
@@ -69,12 +71,15 @@ const meshSyncResponseSchema = z.object({
 
 export interface MeshWorkspaceExchangePayload {
   workspaceId?: string
+  syncRevision?: string
   knownOperationIds: string[]
   knownGroupOperationIds: string[]
   allLocalOperationIds?: readonly string[]
   allLocalGroupOperationIds?: readonly string[]
   acceptedOperationIds?: string[]
   acceptedGroupOperationIds?: string[]
+  novelAcceptedCount?: number
+  novelGroupAcceptedCount?: number
   hasMoreRecords: boolean
   records: RemoteRecord[]
   groupRecords: GroupSessionConfigRecord[]
@@ -86,12 +91,14 @@ export interface MeshNodeExchangeHooks {
     activeRoot?: string,
     peerKnownOperationIds?: readonly string[],
     peerKnownGroupIds?: readonly string[],
+    options?: { omitDeltaRecords?: boolean },
   ): Promise<MeshWorkspaceExchangePayload>
   applyIncomingPayload(
     senderId: string,
     senderIdentity: PinnedMeshPeer,
     payload: {
       workspaceId?: string
+      syncRevision?: string
       knownOperationIds: readonly string[]
       knownGroupOperationIds: readonly string[]
       records: Record<string, unknown>[]
@@ -133,6 +140,13 @@ export class DevTunnelMeshNode {
   private pendingGlobalSync = false
   private localIdentity?: Awaited<ReturnType<typeof readClientIdentity>>
   private readonly liveStates = new Map<string, { state: GitSyncPeer['state']; error?: string }>()
+  private readonly responderSessions = new Map<string, {
+    sessionId: string
+    ops: Set<string>
+    groups: Set<string>
+    updatedAt: number
+  }>()
+  private readonly lastConvergedRevision = new Map<string, string>()
   private closed = false
 
   constructor(private readonly options: DevTunnelMeshNodeOptions) {
@@ -502,11 +516,56 @@ export class DevTunnelMeshNode {
 
     await this.mergeIncomingAliasEntries(payload.aliasEntries, payload.aliases)
 
+    // Accumulate caller's known operation IDs across paginated requests within a bounded syncSessionId:
+    const now = Date.now()
+    for (const [k, s] of this.responderSessions) {
+      if (now - s.updatedAt > 120_000) this.responderSessions.delete(k)
+    }
+    let effectiveKnownOps: readonly string[] = payload.knownOperationIds
+    let effectiveKnownGroups: readonly string[] = payload.knownGroupOperationIds
+    if (payload.workspaceId && payload.syncSessionId) {
+      const sessionKey = `${senderId}:${payload.workspaceId}`
+      let session = this.responderSessions.get(sessionKey)
+      if (!session || session.sessionId !== payload.syncSessionId || payload.page === 0) {
+        if (!session && this.responderSessions.size >= 32) {
+          const oldestKey = this.responderSessions.keys().next().value
+          if (oldestKey) this.responderSessions.delete(oldestKey)
+        }
+        session = {
+          sessionId: payload.syncSessionId,
+          ops: new Set<string>(),
+          groups: new Set<string>(),
+          updatedAt: now,
+        }
+        this.responderSessions.set(sessionKey, session)
+      }
+      session.updatedAt = now
+      for (const id of payload.knownOperationIds) {
+        if (session.ops.size < 10000) session.ops.add(id)
+      }
+      for (const id of payload.knownGroupOperationIds) {
+        if (session.groups.size < 4096) session.groups.add(id)
+      }
+      for (const raw of payload.records) {
+        if (typeof raw.operationId === 'string' && /^[a-f0-9]{64}$/.test(raw.operationId) && session.ops.size < 10000) {
+          session.ops.add(raw.operationId)
+        }
+      }
+      for (const raw of payload.groupRecords) {
+        if (typeof raw.operationId === 'string' && /^[a-f0-9]{64}$/.test(raw.operationId) && session.groups.size < 4096) {
+          session.groups.add(raw.operationId)
+        }
+      }
+      effectiveKnownOps = [...session.ops]
+      effectiveKnownGroups = [...session.groups]
+    }
+
     const invitation = await this.issueDeviceInvitation(pin)
     const replyState = await this.options.hooks.applyIncomingPayload(senderId, pin, {
       workspaceId: payload.workspaceId,
-      knownOperationIds: payload.knownOperationIds,
-      knownGroupOperationIds: payload.knownGroupOperationIds,
+      syncRevision: payload.syncRevision,
+      knownOperationIds: effectiveKnownOps,
+      knownGroupOperationIds: effectiveKnownGroups,
       records: payload.records,
       groupRecords: payload.groupRecords,
       aliases: { ...this.state.aliases },
@@ -517,6 +576,7 @@ export class DevTunnelMeshNode {
     return {
       invitation,
       ...(replyState.workspaceId ? { workspaceId: replyState.workspaceId } : {}),
+      ...(replyState.syncRevision ? { syncRevision: replyState.syncRevision } : {}),
       knownOperationIds: replyState.knownOperationIds,
       knownGroupOperationIds: replyState.knownGroupOperationIds,
       acceptedOperationIds: replyState.acceptedOperationIds ?? [],
@@ -555,9 +615,15 @@ export class DevTunnelMeshNode {
     storeAliases: Readonly<Record<string, string>>,
     storeEntities?: Readonly<Record<string, { state: string; value?: { createdAt: string } }>>,
   ): Record<string, string> {
-    const out: Record<string, string> = { ...this.state.aliases }
+    const out: Record<string, string> = {}
+    for (const [deviceId, alias] of Object.entries(this.state.aliases)) {
+      const entry = this.state.aliasEntries[deviceId]
+      if (entry && this.state.peers[entry.actorId]?.blocked) continue
+      out[deviceId] = alias
+    }
     for (const [deviceId, storeAlias] of Object.entries(storeAliases)) {
-      const meshEntry = this.state.aliasEntries[deviceId]
+      const rawEntry = this.state.aliasEntries[deviceId]
+      const meshEntry = rawEntry && !this.state.peers[rawEntry.actorId]?.blocked ? rawEntry : undefined
       const storeCreatedAt = storeEntities?.[`alias:${deviceId}`]?.value?.createdAt
       if (!meshEntry || (storeCreatedAt && storeCreatedAt > meshEntry.updatedAt)) {
         out[deviceId] = storeAlias
@@ -571,7 +637,8 @@ export class DevTunnelMeshNode {
       for (const [key, entity] of Object.entries(storeEntities)) {
         if (!key.startsWith('alias:') || entity.state !== 'deleted') continue
         const deviceId = key.slice('alias:'.length)
-        const meshEntry = this.state.aliasEntries[deviceId]
+        const rawEntry = this.state.aliasEntries[deviceId]
+        const meshEntry = rawEntry && !this.state.peers[rawEntry.actorId]?.blocked ? rawEntry : undefined
         const deletedAt = entity.value?.createdAt
         if (!meshEntry || (deletedAt && deletedAt >= meshEntry.updatedAt)) {
           delete out[deviceId]
@@ -741,19 +808,48 @@ export class DevTunnelMeshNode {
 
               try {
                 const grantId = meshPeerGrantId(peer.deviceId, local.clientId)
+                const syncSessionId = randomUUID()
                 const accumulatedPeerKnownOps = new Set<string>()
                 const accumulatedPeerKnownGroups = new Set<string>()
+                const sentKnownOpsToPeer = new Set<string>()
+                const sentKnownGroupsToPeer = new Set<string>()
                 let initializedPeerKnown = false
                 let lastInvitation: z.infer<typeof deviceInvitationSchema> | undefined
 
                 // Bounded multi-page anti-entropy loop guarantees full causal DAG convergence up to 10,000 records!
                 for (let page = 0; page < 128; page++) {
                   cycleSignal.throwIfAborted()
+                  // Probe without delta records on page 0 when we already converged at this revision or have a large store,
+                  // avoiding 112 KiB blind pushes on every 15s steady-state heartbeat!
+                  const probeOnlyPage0 = page === 0
                   const outgoing = await this.options.hooks.getOutgoingPayload(
                     currentRoot,
                     initializedPeerKnown ? [...accumulatedPeerKnownOps] : undefined,
                     initializedPeerKnown ? [...accumulatedPeerKnownGroups] : undefined,
+                    { omitDeltaRecords: probeOnlyPage0 },
                   )
+
+                  const allLocalOps = outgoing.allLocalOperationIds ?? outgoing.knownOperationIds
+                  const allLocalGroups = outgoing.allLocalGroupOperationIds ?? outgoing.knownGroupOperationIds
+                  const wireOpsSlice: string[] = []
+                  for (const id of allLocalOps) {
+                    if (!sentKnownOpsToPeer.has(id)) {
+                      wireOpsSlice.push(id)
+                      sentKnownOpsToPeer.add(id)
+                      if (wireOpsSlice.length >= 800) break
+                    }
+                  }
+                  const wireGroupsSlice: string[] = []
+                  for (const id of allLocalGroups) {
+                    if (!sentKnownGroupsToPeer.has(id)) {
+                      wireGroupsSlice.push(id)
+                      sentKnownGroupsToPeer.add(id)
+                      if (wireGroupsSlice.length >= 256) break
+                    }
+                  }
+                  const knownIdsComplete =
+                    allLocalOps.every((id) => sentKnownOpsToPeer.has(id))
+                    && allLocalGroups.every((id) => sentKnownGroupsToPeer.has(id))
 
                   const rawResponse = await callPeer({
                     workspaceId: MESH_CONTROL_WORKSPACE_ID,
@@ -788,8 +884,12 @@ export class DevTunnelMeshNode {
                       ...(this.state.controlPort ? { controlPort: this.state.controlPort } : {}),
                     },
                     ...(outgoing.workspaceId ? { workspaceId: outgoing.workspaceId } : {}),
-                    knownOperationIds: outgoing.knownOperationIds,
-                    knownGroupOperationIds: outgoing.knownGroupOperationIds,
+                    syncSessionId,
+                    page,
+                    ...(outgoing.syncRevision ? { syncRevision: outgoing.syncRevision } : {}),
+                    knownIdsComplete,
+                    knownOperationIds: wireOpsSlice,
+                    knownGroupOperationIds: wireGroupsSlice,
                     records: outgoing.records as unknown as Record<string, unknown>[],
                     groupRecords: outgoing.groupRecords as unknown as Record<string, unknown>[],
                     aliases: { ...this.state.aliases },
@@ -800,11 +900,25 @@ export class DevTunnelMeshNode {
                   lastInvitation = response.invitation
                   await this.mergeIncomingAliasEntries(response.aliasEntries, response.aliases)
 
+                  // 1-RTT steady-state short-circuit when workspace syncRevisions already match!
+                  if (
+                    outgoing.workspaceId
+                    && response.workspaceId === outgoing.workspaceId
+                    && outgoing.syncRevision
+                    && response.syncRevision === outgoing.syncRevision
+                    && response.records.length === 0
+                    && response.groupRecords.length === 0
+                  ) {
+                    this.lastConvergedRevision.set(`${peer.deviceId}:${outgoing.workspaceId}`, outgoing.syncRevision)
+                    break
+                  }
+
                   const incomingApplied = await this.options.hooks.applyIncomingPayload(
                     peer.deviceId,
                     this.state.peers[peer.deviceId],
                     {
                       workspaceId: response.workspaceId,
+                      syncRevision: response.syncRevision,
                       knownOperationIds: response.knownOperationIds,
                       knownGroupOperationIds: response.knownGroupOperationIds,
                       records: response.records,
@@ -812,6 +926,16 @@ export class DevTunnelMeshNode {
                       aliases: { ...this.state.aliases },
                     },
                   )
+
+                  if (
+                    outgoing.workspaceId
+                    && response.workspaceId === outgoing.workspaceId
+                    && response.syncRevision
+                    && incomingApplied.syncRevision === response.syncRevision
+                  ) {
+                    this.lastConvergedRevision.set(`${peer.deviceId}:${outgoing.workspaceId}`, response.syncRevision)
+                    break
+                  }
 
                   const prevOpsSize = accumulatedPeerKnownOps.size
                   const prevGroupsSize = accumulatedPeerKnownGroups.size
@@ -822,28 +946,27 @@ export class DevTunnelMeshNode {
 
                   const gainedOps = accumulatedPeerKnownOps.size - prevOpsSize
                   const gainedGroups = accumulatedPeerKnownGroups.size - prevGroupsSize
-                  const weIngestedOps = (incomingApplied.acceptedOperationIds?.length ?? 0) > 0
-                  const weIngestedGroups = (incomingApplied.acceptedGroupOperationIds?.length ?? 0) > 0
+                  const weIngestedNovelOps = (incomingApplied.novelAcceptedCount ?? 0) > 0
+                  const weIngestedNovelGroups = (incomingApplied.novelGroupAcceptedCount ?? 0) > 0
 
                   if (
                     initializedPeerKnown
+                    && knownIdsComplete
                     && gainedOps === 0
                     && gainedGroups === 0
-                    && !weIngestedOps
-                    && !weIngestedGroups
-                    && response.records.length === 0
-                    && response.groupRecords.length === 0
+                    && !weIngestedNovelOps
+                    && !weIngestedNovelGroups
                   ) {
                     break
                   }
                   initializedPeerKnown = true
 
-                  if (!response.hasMoreRecords && !outgoing.hasMoreRecords) {
+                  if (!response.hasMoreRecords && !outgoing.hasMoreRecords && !probeOnlyPage0 && knownIdsComplete) {
                     if (response.workspaceId && response.workspaceId === outgoing.workspaceId) {
-                      const localOps = outgoing.allLocalOperationIds ?? outgoing.knownOperationIds
-                      const localGroups = outgoing.allLocalGroupOperationIds ?? outgoing.knownGroupOperationIds
-                      const missingAnyOps = localOps.some((id) => !accumulatedPeerKnownOps.has(id))
-                      const missingAnyGroups = localGroups.some((id) => !accumulatedPeerKnownGroups.has(id))
+                      const latestOps = incomingApplied.allLocalOperationIds ?? allLocalOps
+                      const latestGroups = incomingApplied.allLocalGroupOperationIds ?? allLocalGroups
+                      const missingAnyOps = latestOps.some((id) => !accumulatedPeerKnownOps.has(id))
+                      const missingAnyGroups = latestGroups.some((id) => !accumulatedPeerKnownGroups.has(id))
                       if (missingAnyOps || missingAnyGroups) continue
                     }
                     break
@@ -890,6 +1013,9 @@ export class DevTunnelMeshNode {
     if (!peer) return
     peer.blocked = true
     this.liveStates.set(deviceId, { state: 'blocked', error: 'This device is locally revoked.' })
+    for (const key of this.responderSessions.keys()) {
+      if (key.startsWith(`${deviceId}:`)) this.responderSessions.delete(key)
+    }
     if (this.localIdentity) {
       const grantId = meshPeerGrantId(this.localIdentity.clientId, deviceId)
       this.server?.revoke(grantId)
@@ -901,7 +1027,15 @@ export class DevTunnelMeshNode {
       await this.options.host.revoke(peer.pairId).catch(() => undefined)
       delete peer.pairId
     }
-    await this.saveState()
+    await this.queueAliasWork(async () => {
+      for (const [targetId, entry] of Object.entries(this.state.aliasEntries)) {
+        if (entry.actorId === deviceId) {
+          delete this.state.aliasEntries[targetId]
+          delete this.state.aliases[targetId]
+        }
+      }
+      await this.saveState()
+    })
     await Promise.allSettled(activeRoots.map((root) => this.options.devices.disconnectOwner(root, deviceId)))
     this.options.hooks.onMeshStateChanged()
   }

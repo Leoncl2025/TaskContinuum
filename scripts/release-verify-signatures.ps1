@@ -12,7 +12,9 @@ Expand-Archive -LiteralPath (Join-Path $Directory "TaskContinuum-$Version-win-x6
 $files = @(
   (Join-Path $Directory "TaskContinuum-$Version-win-x64-setup.exe"),
   (Join-Path $Directory 'win-unpacked\TaskContinuum.exe'),
-  (Join-Path $extracted 'TaskContinuum.exe')
+  (Join-Path $Directory 'win-unpacked\resources\sidecar\tc-sidecar.exe'),
+  (Join-Path $extracted 'TaskContinuum.exe'),
+  (Join-Path $extracted 'resources\sidecar\tc-sidecar.exe')
 )
 foreach ($file in $files) {
   $signature = Get-AuthenticodeSignature -LiteralPath $file
