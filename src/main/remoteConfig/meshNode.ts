@@ -428,7 +428,11 @@ export class DevTunnelMeshNode {
       }
       for (const [id, raw] of Object.entries(legacyAliases)) {
         const trimmed = raw.trim()
-        if (!this.state.aliasEntries[id] && machineAliasSchema.safeParse(trimmed).success) {
+        if (
+          !this.state.aliasEntries[id]
+          && !Object.hasOwn(incoming, id)
+          && machineAliasSchema.safeParse(trimmed).success
+        ) {
           preservedLegacy[id] = trimmed
         }
       }
@@ -561,6 +565,9 @@ export class DevTunnelMeshNode {
     }
 
     const invitation = await this.issueDeviceInvitation(pin)
+    const activeSession = payload.workspaceId && payload.syncSessionId
+      ? this.responderSessions.get(`${senderId}:${payload.workspaceId}`)
+      : undefined
     const replyState = await this.options.hooks.applyIncomingPayload(senderId, pin, {
       workspaceId: payload.workspaceId,
       syncRevision: payload.syncRevision,
@@ -570,6 +577,14 @@ export class DevTunnelMeshNode {
       groupRecords: payload.groupRecords,
       aliases: { ...this.state.aliases },
     })
+    if (activeSession) {
+      for (const rec of replyState.records) {
+        if (activeSession.ops.size < 10000) activeSession.ops.add(rec.operationId)
+      }
+      for (const grp of replyState.groupRecords) {
+        if (activeSession.groups.size < 4096) activeSession.groups.add(grp.operationId)
+      }
+    }
     this.liveStates.set(senderId, { state: 'linked' })
     this.options.hooks.onMeshStateChanged()
 
@@ -811,6 +826,8 @@ export class DevTunnelMeshNode {
                 const syncSessionId = randomUUID()
                 const accumulatedPeerKnownOps = new Set<string>()
                 const accumulatedPeerKnownGroups = new Set<string>()
+                const attemptedOutgoingOps = new Set<string>()
+                const attemptedOutgoingGroups = new Set<string>()
                 const sentKnownOpsToPeer = new Set<string>()
                 const sentKnownGroupsToPeer = new Set<string>()
                 let initializedPeerKnown = false
@@ -819,15 +836,15 @@ export class DevTunnelMeshNode {
                 // Bounded multi-page anti-entropy loop guarantees full causal DAG convergence up to 10,000 records!
                 for (let page = 0; page < 128; page++) {
                   cycleSignal.throwIfAborted()
-                  // Probe without delta records on page 0 when we already converged at this revision or have a large store,
-                  // avoiding 112 KiB blind pushes on every 15s steady-state heartbeat!
                   const probeOnlyPage0 = page === 0
                   const outgoing = await this.options.hooks.getOutgoingPayload(
                     currentRoot,
-                    initializedPeerKnown ? [...accumulatedPeerKnownOps] : undefined,
-                    initializedPeerKnown ? [...accumulatedPeerKnownGroups] : undefined,
+                    initializedPeerKnown ? [...new Set([...accumulatedPeerKnownOps, ...attemptedOutgoingOps])] : undefined,
+                    initializedPeerKnown ? [...new Set([...accumulatedPeerKnownGroups, ...attemptedOutgoingGroups])] : undefined,
                     { omitDeltaRecords: probeOnlyPage0 },
                   )
+                  for (const r of outgoing.records) attemptedOutgoingOps.add(r.operationId)
+                  for (const g of outgoing.groupRecords) attemptedOutgoingGroups.add(g.operationId)
 
                   const allLocalOps = outgoing.allLocalOperationIds ?? outgoing.knownOperationIds
                   const allLocalGroups = outgoing.allLocalGroupOperationIds ?? outgoing.knownGroupOperationIds
@@ -900,19 +917,6 @@ export class DevTunnelMeshNode {
                   lastInvitation = response.invitation
                   await this.mergeIncomingAliasEntries(response.aliasEntries, response.aliases)
 
-                  // 1-RTT steady-state short-circuit when workspace syncRevisions already match!
-                  if (
-                    outgoing.workspaceId
-                    && response.workspaceId === outgoing.workspaceId
-                    && outgoing.syncRevision
-                    && response.syncRevision === outgoing.syncRevision
-                    && response.records.length === 0
-                    && response.groupRecords.length === 0
-                  ) {
-                    this.lastConvergedRevision.set(`${peer.deviceId}:${outgoing.workspaceId}`, outgoing.syncRevision)
-                    break
-                  }
-
                   const incomingApplied = await this.options.hooks.applyIncomingPayload(
                     peer.deviceId,
                     this.state.peers[peer.deviceId],
@@ -927,11 +931,17 @@ export class DevTunnelMeshNode {
                     },
                   )
 
+                  // 1-RTT steady-state short-circuit when workspace syncRevisions already match!
                   if (
                     outgoing.workspaceId
                     && response.workspaceId === outgoing.workspaceId
                     && response.syncRevision
-                    && incomingApplied.syncRevision === response.syncRevision
+                    && (
+                      (response.syncRevision === outgoing.syncRevision
+                        && response.records.length === 0
+                        && response.groupRecords.length === 0)
+                      || incomingApplied.syncRevision === response.syncRevision
+                    )
                   ) {
                     this.lastConvergedRevision.set(`${peer.deviceId}:${outgoing.workspaceId}`, response.syncRevision)
                     break
@@ -948,10 +958,12 @@ export class DevTunnelMeshNode {
                   const gainedGroups = accumulatedPeerKnownGroups.size - prevGroupsSize
                   const weIngestedNovelOps = (incomingApplied.novelAcceptedCount ?? 0) > 0
                   const weIngestedNovelGroups = (incomingApplied.novelGroupAcceptedCount ?? 0) > 0
+                  const moreToAttempt = outgoing.hasMoreRecords || response.hasMoreRecords
 
                   if (
                     initializedPeerKnown
                     && knownIdsComplete
+                    && !moreToAttempt
                     && gainedOps === 0
                     && gainedGroups === 0
                     && !weIngestedNovelOps
@@ -965,8 +977,12 @@ export class DevTunnelMeshNode {
                     if (response.workspaceId && response.workspaceId === outgoing.workspaceId) {
                       const latestOps = incomingApplied.allLocalOperationIds ?? allLocalOps
                       const latestGroups = incomingApplied.allLocalGroupOperationIds ?? allLocalGroups
-                      const missingAnyOps = latestOps.some((id) => !accumulatedPeerKnownOps.has(id))
-                      const missingAnyGroups = latestGroups.some((id) => !accumulatedPeerKnownGroups.has(id))
+                      const missingAnyOps = latestOps.some(
+                        (id) => !accumulatedPeerKnownOps.has(id) && !attemptedOutgoingOps.has(id),
+                      )
+                      const missingAnyGroups = latestGroups.some(
+                        (id) => !accumulatedPeerKnownGroups.has(id) && !attemptedOutgoingGroups.has(id),
+                      )
                       if (missingAnyOps || missingAnyGroups) continue
                     }
                     break

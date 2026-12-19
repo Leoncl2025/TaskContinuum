@@ -388,6 +388,7 @@ export class WorkspaceSyncService {
     },
   ) {
     let matchedRuntime: Runtime | undefined
+    let fastMatchedSyncRevision: string | undefined
     const acceptedOperationIds: string[] = []
     const acceptedGroupOperationIds: string[] = []
     let novelAcceptedCount = 0
@@ -407,6 +408,14 @@ export class WorkspaceSyncService {
         const updatedEnrollment = await this.enrollments.get(runtime.root)
         if (updatedEnrollment) runtime.enrollment = updatedEnrollment
       }
+      if (this.mesh) {
+        for (const mp of this.mesh.getPinnedPeers()) {
+          if (mp.blocked || runtime.enrollment.pins[mp.deviceId]) continue
+          await this.enrollments.admit(runtime.root, mp.deviceId, mp.clientPublicKey, mp.hostPublicKey, true).catch(() => undefined)
+        }
+        const refreshed = await this.enrollments.get(runtime.root)
+        if (refreshed) runtime.enrollment = refreshed
+      }
 
       if (payload.workspaceId && runtime.enrollment.workspaceId === payload.workspaceId) {
         matchedRuntime = runtime
@@ -424,20 +433,8 @@ export class WorkspaceSyncService {
           const curGroups = unionGroupSessionConfigRecords(curCanonicalGroups, curPendingGroups)
           const localSyncRev = this.computeMeshSyncRevision(curRecords, curGroups)
           if (localSyncRev === payload.syncRevision) {
-            return {
-              workspaceId: runtime.enrollment.workspaceId,
-              syncRevision: localSyncRev,
-              knownOperationIds: [] as string[],
-              knownGroupOperationIds: [] as string[],
-              acceptedOperationIds: [] as string[],
-              acceptedGroupOperationIds: [] as string[],
-              novelAcceptedCount: 0,
-              novelGroupAcceptedCount: 0,
-              hasMoreRecords: false,
-              records: [] as RemoteRecord[],
-              groupRecords: [] as GroupSessionConfigRecord[],
-              aliases: { ...(runtime.status.machineAliases ?? {}) },
-            }
+            fastMatchedSyncRevision = localSyncRev
+            continue
           }
         }
 
@@ -473,9 +470,18 @@ export class WorkspaceSyncService {
               && !trustedKeys[rec.payload.deviceId]
               && baselineAllowsRecord(runtime.baseline, rec)
             ) {
+              const pub = rec.payload
+              const priorClient = existingClients.find((pair) => pair.participant.clientId === pub.deviceId)
+              const priorHost = existingHosts.find((peer) => peer.deviceId === pub.deviceId)
+              if (
+                (priorClient && priorClient.publicKey !== pub.identity.clientPublicKey)
+                || (priorHost && priorHost.hostPublicKey !== pub.identity.hostPublicKey)
+              ) {
+                continue
+              }
               try {
-                verifyRecordSignature(rec, rec.payload.identity.clientPublicKey)
-                trustedKeys[rec.payload.deviceId] = rec.payload.identity.clientPublicKey
+                verifyRecordSignature(rec, pub.identity.clientPublicKey)
+                trustedKeys[pub.deviceId] = pub.identity.clientPublicKey
               } catch {
                 // Invalid self-signed device record; leave untrusted.
               }
@@ -492,13 +498,24 @@ export class WorkspaceSyncService {
             )
             validSigIds = new Set(verifications.valid_operation_ids)
           } catch {
-            // Sidecar unavailable: fall back to store-level signature verification below.
+            // Sidecar unavailable: verify signatures in-process against trustedKeys:
+            validSigIds = new Set<string>()
+            for (const rec of parsedIncoming) {
+              const pub = trustedKeys[rec.actor.deviceId]
+              if (!pub) continue
+              try {
+                verifyRecordSignature(rec, pub)
+                validSigIds.add(rec.operationId)
+              } catch {
+                continue
+              }
+            }
           }
 
           // Filter against local baseline, revoked-peer `acceptedOperations`, and SSH key-pinning conflicts
           // BEFORE `admitRecords` and `ingestPeerRecords` so one revoked/rogue record cannot poison honest records!
           let pruned = parsedIncoming.filter((r) => {
-            if (validSigIds && !validSigIds.has(r.operationId)) return false
+            if (!validSigIds.has(r.operationId)) return false
             if (runtime.baselineInvalid || !baselineAllowsRecord(runtime.baseline, r)) return false
             const actorPin = runtime.enrollment.pins[r.actor.deviceId]
             if (actorPin?.blocked && !actorPin.acceptedOperations?.includes(r.operationId)) {
@@ -526,11 +543,18 @@ export class WorkspaceSyncService {
             return true
           })
 
-          // Unconditionally converge dependency closure to strip orphans and descendants of rejected records:
+          // Unconditionally converge dependency + unpinned-actor closure:
           for (;;) {
             const survivingSet = new Set(pruned.map((r) => r.operationId))
-            const next = pruned.filter((r) =>
-              recordDependencies(r).every((dep) => survivingSet.has(dep) || existingSet.has(dep)),
+            const survivingDevices = new Set(
+              pruned
+                .filter((r) => r.kind === 'device' && r.payload.action === 'publish')
+                .map((r) => r.actor.deviceId),
+            )
+            const next = pruned.filter(
+              (r) =>
+                (Boolean(runtime.enrollment.pins[r.actor.deviceId]) || survivingDevices.has(r.actor.deviceId))
+                && recordDependencies(r).every((dep) => survivingSet.has(dep) || existingSet.has(dep)),
             )
             if (next.length === pruned.length) break
             pruned = next
@@ -584,6 +608,23 @@ export class WorkspaceSyncService {
         }
       } else if (runtime.snapshot) {
         this.applySnapshot(runtime, runtime.snapshot)
+      }
+    }
+
+    if (matchedRuntime && fastMatchedSyncRevision) {
+      return {
+        workspaceId: matchedRuntime.enrollment.workspaceId,
+        syncRevision: fastMatchedSyncRevision,
+        knownOperationIds: [] as string[],
+        knownGroupOperationIds: [] as string[],
+        acceptedOperationIds: [] as string[],
+        acceptedGroupOperationIds: [] as string[],
+        novelAcceptedCount: 0,
+        novelGroupAcceptedCount: 0,
+        hasMoreRecords: false,
+        records: [] as RemoteRecord[],
+        groupRecords: [] as GroupSessionConfigRecord[],
+        aliases: { ...(matchedRuntime.status.machineAliases ?? {}) },
       }
     }
 
