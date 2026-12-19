@@ -16,6 +16,8 @@ files:
 extraResources:
   - from: out/cli
     to: cli
+  - from: out/sidecar
+    to: sidecar
   - from: build/icon.png
     to: icon.png
 extraFiles:

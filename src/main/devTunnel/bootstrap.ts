@@ -2,6 +2,7 @@ import { spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import * as fsPromises from 'node:fs/promises'
 import { join } from 'node:path'
+import { getSharedRustKernel, resolveRustSidecarBinary } from '../sidecar/rustKernelClient'
 
 const MIN_BINARY_BYTES = 5 * 1024 * 1024
 const MAX_BINARY_BYTES = 80 * 1024 * 1024
@@ -150,6 +151,21 @@ function runBoundedProcess(
 }
 
 export async function verifyOfficialDevTunnelSignature(filePath: string, signal: AbortSignal): Promise<void> {
+  let hasRustSidecar = false
+  try {
+    await resolveRustSidecarBinary()
+    hasRustSidecar = true
+  } catch {
+    hasRustSidecar = false
+  }
+  if (hasRustSidecar) {
+    const res = await getSharedRustKernel().verifyAuthenticode(filePath, AbortSignal.any([signal, AbortSignal.timeout(15000)]))
+    if (!res.valid) {
+      throw new Error('The downloaded Dev Tunnel CLI did not pass native signature verification.')
+    }
+    return
+  }
+
   if (process.platform === 'win32') {
     const psExe = join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
     const script = '$s = Get-AuthenticodeSignature -LiteralPath $env:TC_DT_VERIFY_PATH; @{ Status = [string]$s.Status; Subject = [string]$s.SignerCertificate.Subject } | ConvertTo-Json -Compress'

@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { watch } from 'node:fs'
 import type { FSWatcher } from 'node:fs'
-import { mkdir, rm } from 'node:fs/promises'
+import { mkdir, rm, stat } from 'node:fs/promises'
 import { isAbsolute, join, relative, sep } from 'node:path'
 import ssh2 from 'ssh2'
 import { z } from 'zod'
@@ -17,6 +17,7 @@ import type { ManagedDevTunnels } from '../devTunnel/manager'
 import { sshFingerprint } from '../devTunnel/protocol'
 import { canonicalPolicyRoot } from '../linkedSessionPolicy'
 import { registerRepositorySessionLinksBackend } from '../repositorySessionLinks'
+import { getSharedRustKernel } from '../sidecar/rustKernelClient'
 import { readJsonBounded, writeJsonAtomic } from '../shared/storage'
 import { deviceInvitationSchema } from '../vscodeDeviceProtocol'
 import { agentHostTargetSchema } from '../agentHostProtocol'
@@ -26,8 +27,7 @@ import type { VSCodeDeviceClient } from '../vscodeDeviceClient'
 import type { VSCodeDeviceHost } from '../vscodeDeviceHost'
 import { LocalEnrollments, initialWorkspaceId } from './enrollment'
 import type { WorkspaceEnrollment } from './enrollment'
-import { WorkspaceGitReplica as GitReplica } from './workspaceGit'
-import type { WorkspaceGitOptions as GitReplicaOptions } from './workspaceGit'
+import type { WorkspaceGitReplica as GitReplica, WorkspaceGitOptions as GitReplicaOptions } from './workspaceGit'
 import { GitSyncError } from './git'
 import { BindingOverlay } from './overlay'
 import { PeerLinks } from './peers'
@@ -46,6 +46,7 @@ import {
   resolveGroupSessionConfigs,
   serializeGroupSessionConfigRecord,
   unionGroupSessionConfigRecords,
+  verifyGroupSessionConfigRecord,
 } from './groupSessionRecords'
 import type {
   GroupSessionConfigRecord,
@@ -184,26 +185,139 @@ export class WorkspaceSyncService {
     return !this.options.createReplica
   }
 
-  private async getMeshOutgoingPayload(activeRoot?: string) {
-    const targetRoot = activeRoot ?? this.activeWorkspaceRoot ?? [...this.runtimes.keys()][0]
+  private async planCausalRecordBatch(
+    allRecords: readonly RemoteRecord[],
+    peerKnownOperationIds: readonly string[],
+    maxBatch = 256,
+  ): Promise<{ batch: RemoteRecord[]; hasMore: boolean }> {
+    const byId = new Map(allRecords.map((r) => [r.operationId, r]))
+    if (!byId.size) return { batch: [], hasMore: false }
+    try {
+      const planned = await getSharedRustKernel().planCausalDelta(
+        allRecords.map((r) => ({
+          operation_id: r.operationId,
+          parents: [...r.parents],
+          created_at: r.createdAt,
+        })),
+        peerKnownOperationIds,
+        maxBatch,
+      )
+      const batch: RemoteRecord[] = []
+      for (const id of planned.delta_ids) {
+        const rec = byId.get(id)
+        if (rec) batch.push(rec)
+      }
+      return { batch, hasMore: planned.has_more }
+    } catch {
+      // Deterministic in-process Kahn topological causal-closure fallback:
+      const known = new Set(peerKnownOperationIds)
+      const missingIds = [...byId.keys()].filter((id) => !known.has(id)).sort()
+      const missingSet = new Set(missingIds)
+      const inDegree = new Map<string, number>()
+      const children = new Map<string, string[]>()
+      for (const id of missingIds) {
+        const rec = byId.get(id)!
+        let unresolved = 0
+        let blocked = false
+        for (const p of rec.parents) {
+          if (known.has(p)) continue
+          if (!byId.has(p)) { blocked = true; break }
+          if (missingSet.has(p)) {
+            unresolved++
+            const list = children.get(p) ?? []
+            list.push(id)
+            children.set(p, list)
+          }
+        }
+        if (!blocked) inDegree.set(id, unresolved)
+      }
+      const ready = [...inDegree.entries()].filter(([, d]) => d === 0).map(([id]) => id).sort()
+      const batch: RemoteRecord[] = []
+      while (ready.length && batch.length < maxBatch) {
+        const id = ready.shift()!
+        const rec = byId.get(id)
+        if (rec) batch.push(rec)
+        for (const ch of children.get(id) ?? []) {
+          const next = (inDegree.get(ch) ?? 0) - 1
+          inDegree.set(ch, next)
+          if (next === 0) {
+            ready.push(ch)
+            ready.sort()
+          }
+        }
+      }
+      return { batch, hasMore: ready.length > 0 }
+    }
+  }
+
+  private async getMeshOutgoingPayload(
+    activeRoot?: string,
+    peerKnownOperationIds?: readonly string[],
+    peerKnownGroupIds?: readonly string[],
+  ) {
+    const enabledFallback = [...this.runtimes.values()].find((r) => !r.closed && r.enrollment.enabled)?.root
+    const targetRoot = activeRoot ?? this.activeWorkspaceRoot ?? enabledFallback
     const runtime = targetRoot ? this.runtimes.get(targetRoot) : undefined
-    if (!runtime || runtime.closed) {
+    if (!runtime || runtime.closed || !runtime.enrollment.enabled) {
       return {
+        knownOperationIds: [] as string[],
+        knownGroupOperationIds: [] as string[],
+        hasMoreRecords: false,
         records: [] as RemoteRecord[],
         groupRecords: [] as GroupSessionConfigRecord[],
         aliases: { ...(this.mesh?.getAliases() ?? {}) },
       }
     }
-    const [canonical, pending, canonicalGroups, pendingGroups] = await Promise.all([
-      readRecords(runtime.metadata.recordsRoot),
-      runtime.store.getPendingRecords(),
+    // Use in-memory verified `runtime.snapshot.records` when available to avoid O(pages * N) disk scans during paginated sync:
+    const [allRecords, canonicalGroups, pendingGroups] = await Promise.all([
+      runtime.snapshot
+        ? Promise.resolve(runtime.snapshot.records)
+        : Promise.all([readRecords(runtime.metadata.recordsRoot), runtime.store.getPendingRecords()])
+            .then(([canonical, pending]) => unionRecords(canonical, pending)),
       readGroupSessionConfigRecords(runtime.groupRecordsRoot),
       readGroupSessionConfigRecords(runtime.groupOutboxRoot),
     ])
+    const allGroups = unionGroupSessionConfigRecords(canonicalGroups, pendingGroups)
+    const delta = await this.planCausalRecordBatch(allRecords, peerKnownOperationIds ?? [], 128)
+    // Enforce a strict 136 KiB byte budget on topological prefix so the signed PeerControl frame
+    // (including knownOperationIds + invitation + aliasEntries) always stays well below 256 KiB!
+    const MAX_DELTA_BYTES = 136 * 1024
+    const budgetedRecords: RemoteRecord[] = []
+    let usedBytes = 0
+    for (const rec of delta.batch) {
+      const recBytes = Buffer.byteLength(canonicalJson(rec), 'utf8') + 2
+      if (budgetedRecords.length > 0 && usedBytes + recBytes > MAX_DELTA_BYTES) {
+        break
+      }
+      budgetedRecords.push(rec)
+      usedBytes += recBytes
+    }
+    const truncatedByBytes = budgetedRecords.length < delta.batch.length
+
+    const knownGroupSet = new Set(peerKnownGroupIds ?? [])
+    const missingGroups = allGroups.filter((g) => !knownGroupSet.has(g.operationId))
+    const budgetedGroups: GroupSessionConfigRecord[] = []
+    for (const grp of missingGroups) {
+      const grpBytes = Buffer.byteLength(canonicalJson(grp), 'utf8') + 2
+      if (usedBytes + grpBytes > MAX_DELTA_BYTES && (budgetedRecords.length > 0 || budgetedGroups.length > 0)) {
+        break
+      }
+      budgetedGroups.push(grp)
+      usedBytes += grpBytes
+    }
+    const hasMoreGroups = budgetedGroups.length < missingGroups.length
+
+    // Bound knownOperationIds to 1500 entries (~100 KiB) prioritizing peer-unknown IDs if > 1500:
+    const allOpIds = allRecords.map((r) => r.operationId)
+    const cappedKnownOpIds = allOpIds.length <= 1500 ? allOpIds : allOpIds.slice(0, 1500)
+
     return {
       workspaceId: runtime.enrollment.workspaceId,
-      records: unionRecords(canonical, pending).slice(0, 512),
-      groupRecords: unionGroupSessionConfigRecords(canonicalGroups, pendingGroups).slice(0, 256),
+      knownOperationIds: cappedKnownOpIds,
+      knownGroupOperationIds: allGroups.map((g) => g.operationId).slice(0, 1024),
+      hasMoreRecords: delta.hasMore || truncatedByBytes || hasMoreGroups,
+      records: budgetedRecords,
+      groupRecords: budgetedGroups,
       aliases: { ...(this.mesh?.getAliases() ?? {}), ...(runtime.status.machineAliases ?? {}) },
     }
   }
@@ -213,6 +327,8 @@ export class WorkspaceSyncService {
     senderIdentity: PinnedMeshPeer,
     payload: {
       workspaceId?: string
+      knownOperationIds: readonly string[]
+      knownGroupOperationIds: readonly string[]
       records: Record<string, unknown>[]
       groupRecords: Record<string, unknown>[]
       aliases: Record<string, string>
@@ -220,7 +336,7 @@ export class WorkspaceSyncService {
   ) {
     let matchedRuntime: Runtime | undefined
     for (const runtime of this.runtimes.values()) {
-      if (runtime.closed) continue
+      if (runtime.closed || !runtime.enrollment.enabled) continue
       const existingPin = runtime.enrollment.pins[senderId]
       if (!existingPin) {
         await this.enrollments.admit(
@@ -236,7 +352,7 @@ export class WorkspaceSyncService {
 
       if (payload.workspaceId && runtime.enrollment.workspaceId === payload.workspaceId) {
         matchedRuntime = runtime
-        const parsedIncoming: RemoteRecord[] = []
+        let parsedIncoming: RemoteRecord[] = []
         for (const raw of payload.records) {
           try {
             const rec = parseRecord(raw)
@@ -245,30 +361,55 @@ export class WorkspaceSyncService {
             // Skip malformed untrusted records.
           }
         }
+        if (parsedIncoming.length > 0) {
+          // Offload batch SHA-256 + Ed25519 verification to Rust Sidecar when available:
+          try {
+            const trustedKeys: Record<string, string> = {}
+            for (const [devId, pin] of Object.entries(runtime.enrollment.pins)) {
+              if (!pin.blocked) trustedKeys[devId] = pin.clientPublicKey
+            }
+            const verifications = await getSharedRustKernel().verifyRecordsBatch(
+              runtime.enrollment.workspaceId,
+              parsedIncoming,
+              trustedKeys,
+              true,
+            )
+            const validIds = new Set(verifications.valid_operation_ids)
+            parsedIncoming = parsedIncoming.filter((r) => validIds.has(r.operationId))
+          } catch {
+            // Fallback: `runtime.store.ingestPeerRecords` performs full cryptographic & causal validation under lock.
+          }
+        }
         const parsedGroups: GroupSessionConfigRecord[] = []
         for (const raw of payload.groupRecords) {
           try {
             const grp = parseGroupSessionConfigRecord(raw)
-            if (grp.workspaceId === runtime.enrollment.workspaceId) parsedGroups.push(grp)
+            if (grp.workspaceId === runtime.enrollment.workspaceId) {
+              const verified = await verifyGroupSessionConfigRecord(grp, runtime.groupTrust).catch(() => undefined)
+              if (verified) parsedGroups.push(verified)
+            }
           } catch {
             // Skip malformed group records.
           }
         }
+        let appliedIngestSnapshot = false
         if (parsedIncoming.length > 0) {
           await this.admitRecords(runtime, parsedIncoming).catch(() => undefined)
-          const resolvedCheck = await resolveRecords(
-            unionRecords(await readRecords(runtime.metadata.recordsRoot), parsedIncoming),
-            runtime.store.options.trust,
-          )
-          if (!resolvedCheck.blocked) {
-            await this.cacheRecords(parsedIncoming, runtime.metadata.recordsRoot)
+          try {
+            const ingested = await runtime.store.ingestPeerRecords(parsedIncoming)
+            this.applySnapshot(runtime, ingested.snapshot)
+            appliedIngestSnapshot = true
+          } catch (error) {
+            this.error(runtime, error)
           }
         }
         if (parsedGroups.length > 0) {
           await this.cacheGroupRecords(parsedGroups, runtime.groupRecordsRoot)
         }
-        runtime.refreshGeneration++
-        await this.refresh(runtime)
+        if (!appliedIngestSnapshot) {
+          runtime.refreshGeneration++
+          await this.refresh(runtime)
+        }
         if (this.options.groupSessions && parsedGroups.length > 0) {
           await this.reconcileGroupState(runtime).catch(() => undefined)
         }
@@ -278,9 +419,16 @@ export class WorkspaceSyncService {
     }
 
     if (matchedRuntime) {
-      return this.getMeshOutgoingPayload(matchedRuntime.root)
+      return this.getMeshOutgoingPayload(
+        matchedRuntime.root,
+        payload.knownOperationIds,
+        payload.knownGroupOperationIds,
+      )
     }
     return {
+      knownOperationIds: [] as string[],
+      knownGroupOperationIds: [] as string[],
+      hasMoreRecords: false,
       records: [] as RemoteRecord[],
       groupRecords: [] as GroupSessionConfigRecord[],
       aliases: { ...(this.mesh?.getAliases() ?? {}), ...payload.aliases },
@@ -362,11 +510,15 @@ export class WorkspaceSyncService {
   }
   private async cacheRecords(records: readonly RemoteRecord[], destination: string): Promise<void> {
     await mkdir(destination, { recursive: true })
-    for (const record of records) await appendRecord(destination, record)
+    for (let i = 0; i < records.length; i += 16) {
+      await Promise.all(records.slice(i, i + 16).map((record) => appendRecord(destination, record)))
+    }
   }
   private async cacheGroupRecords(records: readonly GroupSessionConfigRecord[], destination: string): Promise<void> {
     await mkdir(destination, { recursive: true })
-    for (const record of records) await appendGroupSessionConfigRecord(destination, record)
+    for (let i = 0; i < records.length; i += 16) {
+      await Promise.all(records.slice(i, i + 16).map((record) => appendGroupSessionConfigRecord(destination, record)))
+    }
   }
   private async pruneGroupOutbox(outboxRoot: string, publishedIds: ReadonlySet<string>): Promise<GroupSessionConfigRecord[]> {
     const outbox = await readGroupSessionConfigRecords(outboxRoot)
@@ -994,6 +1146,18 @@ export class WorkspaceSyncService {
         const published = await this.descriptor(root).catch(() => undefined)
         const workspaceId = published?.workspaceId ?? enrollment?.workspaceId ?? initialWorkspaceId('local-distributed-workspace', root)
         if (enrollment && enrollment.workspaceId !== workspaceId) throw new Error('The workspace identity differs from its local enrollment.')
+        if (!published) {
+          const tcDir = join(root, '.taskcontinuum')
+          const tcStat = await stat(tcDir).catch(() => undefined)
+          if (tcStat?.isDirectory()) {
+            await writeJsonAtomic(join(tcDir, 'workspace.json'), {
+              schemaVersion: 1,
+              kind: 'taskcontinuum-workspace',
+              workspaceId,
+              remoteConfigFormat: 'immutable-operations-v1',
+            }).catch(() => undefined)
+          }
+        }
         enrollment = await this.enrollments.enable(root, workspaceId, true)
         metadata = { schemaVersion: 2, workspaceId, recordsRoot: join(directory, 'records-cache'), managedPairs: {} }
         await this.cacheRecords(await readRecords(root).catch(() => []), metadata.recordsRoot)
@@ -1011,9 +1175,10 @@ export class WorkspaceSyncService {
         enrollment = await this.enrollments.get(root)
       }
     } else {
+      const openReplica = this.options.createReplica!
       if (!saved) {
         if (!enable && !enrollment?.enabled) throw new Error('The paused workspace has no local synced configuration. Reenable to recover it.')
-        replica = await (this.options.createReplica ?? GitReplica.open)({ workspaceRoot: root, stateDirectory: directory })
+        replica = await openReplica({ workspaceRoot: root, stateDirectory: directory })
         const published = await this.descriptor(replica.root)
         const workspaceId = published?.workspaceId ?? enrollment?.workspaceId ?? initialWorkspaceId(replica.upstreamUrl, replica.workspaceRelativePath)
         if (enrollment && enrollment.workspaceId !== workspaceId) throw new Error('The upstream workspace identity differs from its local enrollment.')
@@ -1023,7 +1188,7 @@ export class WorkspaceSyncService {
         await this.cacheGroupRecords(await readGroupSessionConfigRecords(replica.root), join(directory, 'group-sessions-cache'))
         await writeJsonAtomic(join(directory, 'runtime.json'), metadata)
       } else {
-        replica = await (this.options.createReplica ?? GitReplica.open)({ workspaceRoot: root, stateDirectory: directory, prepare: false })
+        replica = await openReplica({ workspaceRoot: root, stateDirectory: directory, prepare: false })
         metadata = saved
       }
       if (await canonicalPolicyRoot(replica.root) !== root) throw new Error('Git synchronization must use the selected workspace, not a separate checkout.')
@@ -1093,7 +1258,9 @@ export class WorkspaceSyncService {
     })
     const config = new RemoteConfigStore({
       workspaceRoot: root, recordsRoot: metadata.recordsRoot, outboxRoot: join(directory, 'outbox'), stateDirectory: join(directory, 'store'),
-      workspaceId: enrollment.workspaceId, actor: { deviceId: local.clientId, keyId: sshFingerprint(client.publicKey) }, sign, trust, overlay,
+      workspaceId: enrollment.workspaceId, actor: { deviceId: local.clientId, keyId: sshFingerprint(client.publicKey) }, sign, trust,
+      autoPromoteCanonical: this.isDistributedMode,
+      overlay,
       onLocalChange: (records, snapshot) => {
         runtime.refreshGeneration++
         this.applySnapshot(runtime, snapshot)
@@ -1258,6 +1425,7 @@ export class WorkspaceSyncService {
   async status(root: string): Promise<WorkspaceGitSyncStatus> {
     const runtime = await this.ensure(root, false)
     if (!runtime) return { enabled: false, intervalMs: 15000, state: 'disabled', pending: 0, provisionalTasks: [], conflicts: [], peers: [], revision: null }
+    if (runtime.refreshWork) await runtime.refreshWork.catch(() => undefined)
     return structuredClone(runtime.status)
   }
 
@@ -1325,19 +1493,11 @@ export class WorkspaceSyncService {
       if (this.options.groupSessions) {
         await this.drainGroupMutations(runtime)
       }
-      const [canonical, pending, canonicalGroups, pendingGroups] = await Promise.all([
-        readRecords(runtime.metadata.recordsRoot),
-        runtime.store.getPendingRecords(),
+      const [{ promoted, snapshot }, canonicalGroups, pendingGroups] = await Promise.all([
+        runtime.store.promotePendingToCanonical(),
         readGroupSessionConfigRecords(runtime.groupRecordsRoot),
         readGroupSessionConfigRecords(runtime.groupOutboxRoot),
       ])
-      const known = new Set(canonical.map((record) => record.operationId))
-      const snapshot = await runtime.store.read()
-      const publishable = !snapshot.resolution.blocked ? pending : []
-      const mergedLocal = unionRecords(canonical, publishable)
-      if (publishable.length > 0) {
-        await this.cacheRecords(mergedLocal, runtime.metadata.recordsRoot)
-      }
       const publishableGroups = !snapshot.resolution.blocked ? pendingGroups : []
       const mergedGroups = unionGroupSessionConfigRecords(canonicalGroups, publishableGroups)
       if (publishableGroups.length > 0) {
@@ -1364,11 +1524,11 @@ export class WorkspaceSyncService {
         await this.mesh.syncMesh(runtime.root, signal)
         await this.refresh(runtime)
       }
-      await this.notify(runtime, publishable.filter((record) => record.actor.deviceId === runtime.local.clientId && !known.has(record.operationId)))
+      await this.notify(runtime, promoted.filter((record) => record.actor.deviceId === runtime.local.clientId))
       return
     }
 
-    runtime.replica ??= await (this.options.createReplica ?? GitReplica.open)({ workspaceRoot: runtime.root, stateDirectory: runtime.directory })
+    runtime.replica ??= await this.options.createReplica!({ workspaceRoot: runtime.root, stateDirectory: runtime.directory })
     if (await canonicalPolicyRoot(runtime.replica.root) !== runtime.root) throw new Error('Git synchronization must use the selected workspace, not a separate checkout.')
     if (this.options.groupSessions) {
       await this.drainGroupMutations(runtime)

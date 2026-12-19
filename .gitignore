@@ -1,6 +1,7 @@
 node_modules/
 out/
 dist/
+rust/**/target/
 coverage/
 test-results/
 playwright-report/

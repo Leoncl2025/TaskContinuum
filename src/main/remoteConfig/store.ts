@@ -40,6 +40,7 @@ export interface RemoteConfigStoreOptions {
   actor: RemoteActor
   sign: RecordSigner
   trust: RecordTrust
+  autoPromoteCanonical?: boolean
   overlay?: BindingOverlay
   onLocalChange?: LocalChangeListener
   onChange?(): void
@@ -75,6 +76,7 @@ export class RemoteConfigStore implements RepositorySessionLinksBackend {
   private transactionLock?: AuthorizationTransactionLock
   private readOnlyLock?: AuthorizationTransactionLock
   private readOnlyPreparing?: Promise<void>
+  private readOnlyReleasing?: Promise<void>
   private pendingMutations = 0
   private verifiedSnapshot?: {
     inputs: string; state: string; snapshot: RemoteConfigSnapshot; from: number
@@ -162,9 +164,22 @@ export class RemoteConfigStore implements RepositorySessionLinksBackend {
         }
         return await action(state, recovered)
       } finally {
+        let releaseDone: (() => void) | undefined
+        let releasing: Promise<void> | undefined
+        if (!mutates) {
+          releasing = new Promise<void>((r) => { releaseDone = r })
+          this.readOnlyReleasing = releasing
+        }
         this.readOnlyLock = undefined
         this.transactionLock = undefined
-        await lock.release()
+        try {
+          await lock.release()
+        } finally {
+          releaseDone?.()
+          if (releasing && this.readOnlyReleasing === releasing) {
+            this.readOnlyReleasing = undefined
+          }
+        }
       }
     }).catch((error: unknown) => { this.verifiedSnapshot = undefined; this.accessWatch.invalidate(); throw error })
       .finally(() => {
@@ -190,7 +205,11 @@ export class RemoteConfigStore implements RepositorySessionLinksBackend {
       await verifyRecord(record, this.options.trust)
     }
     // Replays the exact previously persisted intentions; never reparent after a restart.
-    for (const record of operations) await appendRecord(this.options.outboxRoot, record)
+    const targetRoot = this.options.autoPromoteCanonical ? this.options.recordsRoot : this.options.outboxRoot
+    await mkdir(targetRoot, { recursive: true })
+    for (let i = 0; i < operations.length; i += 16) {
+      await Promise.all(operations.slice(i, i + 16).map((record) => appendRecord(targetRoot, record)))
+    }
     parsed.state.localIds = [...new Set([...parsed.state.localIds, ...operations.map((record) => record.operationId)])].sort()
     await writeLocalState(this.options.stateDirectory, 'store.json', parsed.state)
     await rm(join(this.options.stateDirectory, 'pending-operations.json'))
@@ -337,6 +356,11 @@ export class RemoteConfigStore implements RepositorySessionLinksBackend {
 
   private async retryReadOnlyInputs(error: unknown, lock: AuthorizationTransactionLock | undefined): Promise<boolean> {
     if (this.readOnlyLock !== lock) return true
+    const releasing = this.readOnlyReleasing
+    if (error instanceof RemoteConfigError && error.code === 'store-busy' && releasing) {
+      await releasing
+      return true
+    }
     const preparing = this.readOnlyPreparing
     if (!(error instanceof RemoteConfigError) || error.code !== 'store-busy' || !preparing) return false
     // Wait for our own verified lock context, not the full background read.
@@ -474,6 +498,67 @@ export class RemoteConfigStore implements RepositorySessionLinksBackend {
 
   /** Reconcile only against accepted Git records, never against an SSH-provided snapshot. */
   reconcileSynced(): Promise<RemoteConfigSnapshot> { return this.read() }
+
+  /**
+   * Atomically promotes pending local outbox records into `recordsRoot` under the store transaction lock
+   * in Gitless distributed mode, validating causal resolution and invalidating authorization caches.
+   */
+  promotePendingToCanonical(): Promise<{ promoted: RemoteRecord[]; snapshot: RemoteConfigSnapshot }> {
+    return this.transaction(async (state, recovered) => {
+      const { canonical, outbox } = await this.sources(state)
+      const pending = this.pendingRecords({ canonical, outbox })
+      if (!pending.length) {
+        const snapshot = await this.snapshot(state, { canonical, outbox })
+        return { value: { promoted: [], snapshot }, changed: recovered, snapshot }
+      }
+      const merged = unionRecords(canonical, pending)
+      const check = await resolveRecords(merged, this.options.trust)
+      if (check.blocked) {
+        const snapshot = await this.snapshot(state, { canonical, outbox })
+        return { value: { promoted: [], snapshot }, changed: recovered, snapshot }
+      }
+      this.accessWatch.invalidate()
+      this.verifiedSnapshot = undefined
+      this.authorizationCache = undefined
+      await mkdir(this.options.recordsRoot, { recursive: true })
+      for (let i = 0; i < pending.length; i += 16) {
+        await Promise.all(pending.slice(i, i + 16).map((record) => appendRecord(this.options.recordsRoot, record)))
+      }
+      const snapshot = await this.snapshot(state)
+      return { value: { promoted: pending, snapshot }, changed: recovered, snapshot }
+    })
+  }
+
+  /**
+   * Atomically validates and ingests peer-replicated canonical records under the store transaction lock,
+   * rejecting the batch before touching disk if causal or signature validation blocks the configuration.
+   */
+  ingestPeerRecords(incoming: readonly RemoteRecord[]): Promise<{ accepted: RemoteRecord[]; snapshot: RemoteConfigSnapshot }> {
+    return this.transaction(async (state, recovered) => {
+      const { canonical, outbox } = await this.sources(state)
+      const existingIds = new Set(canonical.map((r) => r.operationId))
+      const novel = incoming.filter((r) => !existingIds.has(r.operationId))
+      if (!novel.length) {
+        const snapshot = await this.snapshot(state, { canonical, outbox })
+        return { value: { accepted: [], snapshot }, changed: recovered, snapshot }
+      }
+      const candidateAll = unionRecords(canonical, outbox, novel)
+      const check = await resolveRecords(candidateAll, this.options.trust)
+      if (check.blocked) {
+        const reason = check.diagnostics.map((d) => d.message).join('; ').slice(0, 1000) || 'Invalid peer record batch.'
+        throw new RemoteConfigError('blocked-config', reason)
+      }
+      this.accessWatch.invalidate()
+      this.verifiedSnapshot = undefined
+      this.authorizationCache = undefined
+      await mkdir(this.options.recordsRoot, { recursive: true })
+      for (let i = 0; i < novel.length; i += 16) {
+        await Promise.all(novel.slice(i, i + 16).map((record) => appendRecord(this.options.recordsRoot, record)))
+      }
+      const snapshot = await this.snapshot(state, { canonical: unionRecords(canonical, novel), outbox })
+      return { value: { accepted: novel, snapshot }, changed: recovered, snapshot }
+    })
+  }
 
   private async ensureRevision(state: StoreState, expected: string | null): Promise<RemoteConfigSnapshot> {
     if (expected !== null) operationIdSchema.parse(expected)

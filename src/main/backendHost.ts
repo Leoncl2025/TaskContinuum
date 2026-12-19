@@ -15,6 +15,7 @@ import type {
 import type { BackendInvokeEvent, BackendPlatformRuntime, BackendWindowHandle } from './backendRuntime'
 import { registerAgentHostBridge } from './agentHostBridge'
 import { startAgentHostDiagnostics, stopAgentHostDiagnostics } from './agentHostDiagnostics'
+import { closeSharedRustKernel } from './sidecar/rustKernelClient'
 import { registerChatLinkBridge } from './chatLinkBridge'
 import { desktopOperations } from './desktopOperations'
 import { registerRemoteVSCodeBridge } from './remoteVSCodeBridge'
@@ -304,7 +305,10 @@ function shutdownBackend(): Promise<void> {
       Promise.resolve().then(() => agentHost?.close()),
       Promise.resolve().then(() => remoteVSCode?.close()),
     ])
-    const diagnostics = await Promise.allSettled([stopAgentHostDiagnostics()])
+    const diagnostics = await Promise.allSettled([
+      stopAgentHostDiagnostics(),
+      closeSharedRustKernel(),
+    ])
     const failures = [...results, ...diagnostics].filter(
       (result): result is PromiseRejectedResult => result.status === 'rejected',
     )

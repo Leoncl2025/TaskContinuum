@@ -22,6 +22,16 @@ const bindingPayloadSchema = z.object({
   operation: z.record(z.string(), z.unknown()),
   dependencies: z.array(z.record(z.string(), z.unknown())).max(64),
 }).strict()
+const signedMeshAliasWireSchema = z.object({
+  deviceId: z.uuid(),
+  alias: z.string().min(1).max(64).nullable(),
+  version: z.number().int().positive(),
+  updatedAt: z.iso.datetime(),
+  actorId: z.uuid(),
+  actorPublicKey: sshPublicKeySchema,
+  signature: signatureSchema,
+}).strict()
+
 const meshSyncPayloadSchema = z.object({
   caller: z.object({
     deviceId: z.uuid(),
@@ -34,9 +44,12 @@ const meshSyncPayloadSchema = z.object({
     controlPort: z.number().int().min(1024).max(65535).optional(),
   }).strict(),
   workspaceId: z.uuid().optional(),
+  knownOperationIds: z.array(z.string().regex(/^[a-f0-9]{64}$/)).max(10000).default([]),
+  knownGroupOperationIds: z.array(z.string().regex(/^[a-f0-9]{64}$/)).max(4096).default([]),
   records: z.array(z.record(z.string(), z.unknown())).max(512).default([]),
   groupRecords: z.array(z.record(z.string(), z.unknown())).max(256).default([]),
   aliases: z.record(z.uuid(), z.string().max(128)).default({}),
+  aliasEntries: z.record(z.uuid(), signedMeshAliasWireSchema).default({}),
 }).strict()
 export type PeerControlKind = z.infer<typeof kindSchema>
 export type PeerBindingPayload = z.infer<typeof bindingPayloadSchema>
