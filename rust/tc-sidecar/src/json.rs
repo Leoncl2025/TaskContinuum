@@ -3,6 +3,8 @@ use std::fmt::Write as _;
 
 const MAX_NODES: usize = 200_000;
 const MAX_DEPTH: usize = 24;
+const MAX_RPC_NODES: usize = 2_000_000;
+const MAX_RPC_DEPTH: usize = 48;
 pub const MAX_SAFE_INT: i64 = 9_007_199_254_740_991;
 pub const MIN_SAFE_INT: i64 = -9_007_199_254_740_991;
 
@@ -69,6 +71,8 @@ struct Parser<'a> {
     bytes: &'a [u8],
     pos: usize,
     nodes: usize,
+    max_nodes: usize,
+    max_depth: usize,
 }
 
 impl<'a> Parser<'a> {
@@ -219,7 +223,7 @@ impl<'a> Parser<'a> {
 
     fn parse_value(&mut self, depth: usize) -> Result<JsonValue, String> {
         self.nodes += 1;
-        if self.nodes > MAX_NODES || depth > MAX_DEPTH {
+        if self.nodes > self.max_nodes || depth > self.max_depth {
             return Err("JSON exceeds structural depth or node limit.".to_string());
         }
         self.skip_ws();
@@ -281,6 +285,10 @@ impl<'a> Parser<'a> {
                 }
                 loop {
                     self.skip_ws();
+                    self.nodes += 1;
+                    if self.nodes > self.max_nodes || depth + 1 > self.max_depth {
+                        return Err("JSON exceeds structural depth or node limit.".to_string());
+                    }
                     let key = self.parse_string()?;
                     self.skip_ws();
                     if self.next_byte()? != b':' {
@@ -301,11 +309,17 @@ impl<'a> Parser<'a> {
     }
 }
 
-pub fn parse_json_bytes(bytes: &[u8]) -> Result<JsonValue, String> {
+pub fn parse_json_bytes_with_limits(
+    bytes: &[u8],
+    max_nodes: usize,
+    max_depth: usize,
+) -> Result<JsonValue, String> {
     let mut parser = Parser {
         bytes,
         pos: 0,
         nodes: 0,
+        max_nodes,
+        max_depth,
     };
     let val = parser.parse_value(0)?;
     parser.skip_ws();
@@ -313,6 +327,15 @@ pub fn parse_json_bytes(bytes: &[u8]) -> Result<JsonValue, String> {
         return Err("Trailing characters after JSON value.".to_string());
     }
     Ok(val)
+}
+
+#[allow(dead_code)]
+pub fn parse_json_bytes(bytes: &[u8]) -> Result<JsonValue, String> {
+    parse_json_bytes_with_limits(bytes, MAX_NODES, MAX_DEPTH)
+}
+
+pub fn parse_rpc_json_bytes(bytes: &[u8]) -> Result<JsonValue, String> {
+    parse_json_bytes_with_limits(bytes, MAX_RPC_NODES, MAX_RPC_DEPTH)
 }
 
 #[allow(dead_code)]
@@ -389,6 +412,11 @@ fn encode_canonical(
                 }
                 if idx > 0 {
                     out.push(',');
+                }
+                // Match `records.ts::canonicalJson` which calls `encode(key, depth + 1)` on every key:
+                *nodes += 1;
+                if *nodes > MAX_NODES || depth + 1 > MAX_DEPTH {
+                    return Err("Canonical JSON exceeds structural limit.".to_string());
                 }
                 encode_js_string(k, out);
                 out.push(':');

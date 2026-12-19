@@ -11,7 +11,7 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread;
 
-use crate::json::{canonical_json, parse_json_bytes, JsonValue};
+use crate::json::{canonical_json, parse_rpc_json_bytes, JsonValue};
 use crate::os_hash::sha256_hex;
 
 const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
@@ -48,9 +48,25 @@ fn spawn_parent_watchdog(parent_pid: u32) {
         });
     }
 
-    #[cfg(not(windows))]
+    #[cfg(unix)]
     {
-        let _ = parent_pid;
+        use std::time::Duration;
+        #[link(name = "c")]
+        extern "C" {
+            fn kill(pid: i32, sig: i32) -> i32;
+            fn getppid() -> i32;
+        }
+        thread::spawn(move || {
+            let target = parent_pid as i32;
+            loop {
+                thread::sleep(Duration::from_millis(250));
+                let ppid = unsafe { getppid() };
+                let alive = unsafe { kill(target, 0) == 0 };
+                if ppid == 1 || !alive {
+                    std::process::exit(0);
+                }
+            }
+        });
     }
 }
 
@@ -131,8 +147,48 @@ fn dispatch_request(req: &RpcRequest) -> String {
     }
 }
 
-fn read_bounded_line<R: BufRead>(reader: &mut R, buf: &mut Vec<u8>) -> io::Result<Option<bool>> {
+/// Best-effort extraction of integer `"id": <int>` from the first 256 bytes of a raw JSON-RPC frame
+/// so parse / frame-size errors echo the caller's exact request ID instead of hanging on `id: 0`.
+fn extract_request_id_hint(prefix: &[u8]) -> i64 {
+    let head = &prefix[..prefix.len().min(256)];
+    let needle = b"\"id\"";
+    let Some(pos) = head.windows(needle.len()).position(|w| w == needle) else {
+        return 0;
+    };
+    let mut i = pos + needle.len();
+    while i < head.len() && matches!(head[i], b' ' | b'\t' | b'\r' | b'\n') {
+        i += 1;
+    }
+    if i >= head.len() || head[i] != b':' {
+        return 0;
+    }
+    i += 1;
+    while i < head.len() && matches!(head[i], b' ' | b'\t' | b'\r' | b'\n') {
+        i += 1;
+    }
+    let start = i;
+    if i < head.len() && head[i] == b'-' {
+        i += 1;
+    }
+    while i < head.len() && head[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i == start || (i == start + 1 && head[start] == b'-') {
+        return 0;
+    }
+    std::str::from_utf8(&head[start..i])
+        .ok()
+        .and_then(|s| s.parse::<i64>().ok())
+        .unwrap_or(0)
+}
+
+fn read_bounded_line<R: BufRead>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    prefix_hint: &mut Vec<u8>,
+) -> io::Result<Option<bool>> {
     buf.clear();
+    prefix_hint.clear();
     let mut exceeded = false;
     loop {
         let available = reader.fill_buf()?;
@@ -142,6 +198,10 @@ fn read_bounded_line<R: BufRead>(reader: &mut R, buf: &mut Vec<u8>) -> io::Resul
             } else {
                 Ok(Some(!exceeded))
             };
+        }
+        if prefix_hint.len() < 256 {
+            let take = (256 - prefix_hint.len()).min(available.len());
+            prefix_hint.extend_from_slice(&available[..take]);
         }
         if let Some(newline_idx) = available.iter().position(|&b| b == b'\n') {
             if !exceeded {
@@ -186,7 +246,7 @@ fn parse_parent_pid() -> Option<u32> {
 }
 
 fn parse_rpc_frame(bytes: &[u8]) -> Result<RpcRequest, String> {
-    let parsed = parse_json_bytes(bytes)?;
+    let parsed = parse_rpc_json_bytes(bytes)?;
     let obj = parsed
         .as_object()
         .ok_or_else(|| "JSON-RPC frame must be an object.".to_string())?;
@@ -194,6 +254,9 @@ fn parse_rpc_frame(bytes: &[u8]) -> Result<RpcRequest, String> {
         .get("id")
         .and_then(JsonValue::as_i64)
         .ok_or_else(|| "Missing integer request id.".to_string())?;
+    if id <= 0 {
+        return Err("Request id must be a positive integer.".to_string());
+    }
     let method = obj
         .get("method")
         .and_then(JsonValue::as_str)
@@ -246,11 +309,13 @@ fn main() {
 
     let mut reader = BufReader::new(io::stdin());
     let mut line_buf = Vec::with_capacity(4096);
+    let mut prefix_hint = Vec::with_capacity(256);
 
-    while let Ok(Some(within_limit)) = read_bounded_line(&mut reader, &mut line_buf) {
+    while let Ok(Some(within_limit)) = read_bounded_line(&mut reader, &mut line_buf, &mut prefix_hint) {
         if !within_limit {
+            let id_hint = extract_request_id_hint(&prefix_hint);
             write_line(
-                &err_response(0, -32600, "Sidecar request frame exceeds 4 MiB limit."),
+                &err_response(id_hint, -32600, "Sidecar request frame exceeds 4 MiB limit."),
                 &stdout,
             );
             continue;
@@ -268,7 +333,8 @@ fn main() {
                 }
             }
             Err(msg) => {
-                write_line(&err_response(0, -32700, &msg), &stdout);
+                let id_hint = extract_request_id_hint(&line_buf);
+                write_line(&err_response(id_hint, -32700, &msg), &stdout);
             }
         }
     }

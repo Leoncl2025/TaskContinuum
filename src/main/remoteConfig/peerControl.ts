@@ -22,10 +22,11 @@ const bindingPayloadSchema = z.object({
   operation: z.record(z.string(), z.unknown()),
   dependencies: z.array(z.record(z.string(), z.unknown())).max(64),
 }).strict()
+import { machineAliasSchema } from './machineAlias'
 const signedMeshAliasWireSchema = z.object({
   deviceId: z.uuid(),
-  alias: z.string().min(1).max(64).nullable(),
-  version: z.number().int().positive(),
+  alias: machineAliasSchema.nullable(),
+  version: z.number().int().min(1).max(1_000_000_000),
   updatedAt: z.iso.datetime(),
   actorId: z.uuid(),
   actorPublicKey: sshPublicKeySchema,

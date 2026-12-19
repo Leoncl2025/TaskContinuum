@@ -55,7 +55,9 @@ jobs:
         with:
           node-version: '24'
           cache: npm
+      - uses: dtolnay/rust-toolchain@stable
       - run: npm ci
+      - run: npm run test:sidecar
       - run: npm test
       - run: npm run typecheck
       - run: npm run lint

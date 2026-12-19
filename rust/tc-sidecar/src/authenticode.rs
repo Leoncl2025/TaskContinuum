@@ -99,58 +99,41 @@ mod win_impl {
         h_cert_store: *mut c_void,
     }
 
+    #[repr(C)]
+    struct CryptProviderCert {
+        cb_struct: u32,
+        p_cert: *const CertContext,
+    }
+
     const WTD_UI_NONE: u32 = 2;
     const WTD_REVOKE_NONE: u32 = 0;
     const WTD_CHOICE_FILE: u32 = 1;
     const WTD_STATEACTION_VERIFY: u32 = 1;
     const WTD_STATEACTION_CLOSE: u32 = 2;
+    const WTD_CACHE_ONLY_URL_RETRIEVAL: u32 = 0x0000_1000;
 
-    const CERT_QUERY_OBJECT_FILE: u32 = 1;
-    const CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED_EMBED: u32 = 1 << 10;
-    const CERT_QUERY_FORMAT_FLAG_BINARY: u32 = 1 << 1;
-    const CMSG_SIGNER_CERT_INFO_PARAM: u32 = 7;
     const X509_ASN_ENCODING: u32 = 0x0000_0001;
-    const PKCS_7_ASN_ENCODING: u32 = 0x0001_0000;
-    const CERT_FIND_SUBJECT_CERT: u32 = 11 << 16;
     const CERT_NAME_SIMPLE_DISPLAY_TYPE: u32 = 4;
     const X500_NAME_STR: u32 = 3;
 
     #[link(name = "wintrust")]
     extern "system" {
         fn WinVerifyTrust(hwnd: isize, pg_action_id: *mut Guid, p_wvt_data: *mut c_void) -> i32;
+        fn WTHelperProvDataFromStateData(h_state_data: *mut c_void) -> *mut c_void;
+        fn WTHelperGetProvSignerFromChain(
+            p_prov_data: *mut c_void,
+            idx_signer: u32,
+            f_counter_signer: i32,
+            idx_counter_signer: u32,
+        ) -> *mut c_void;
+        fn WTHelperGetProvCertFromChain(
+            p_sgnr: *mut c_void,
+            idx_cert: u32,
+        ) -> *const CryptProviderCert;
     }
 
     #[link(name = "crypt32")]
     extern "system" {
-        fn CryptQueryObject(
-            dw_object_type: u32,
-            pv_object: *const c_void,
-            dw_expected_content_type_flags: u32,
-            dw_expected_format_type_flags: u32,
-            dw_flags: u32,
-            pdw_msg_and_cert_encoding_type: *mut u32,
-            pdw_content_type: *mut u32,
-            pdw_format_type: *mut u32,
-            ph_cert_store: *mut *mut c_void,
-            ph_msg: *mut *mut c_void,
-            ppv_context: *mut *const c_void,
-        ) -> i32;
-        fn CryptMsgGetParam(
-            h_crypt_msg: *mut c_void,
-            dw_param_type: u32,
-            dw_index: u32,
-            pv_data: *mut c_void,
-            pcb_data: *mut u32,
-        ) -> i32;
-        fn CryptMsgClose(h_crypt_msg: *mut c_void) -> i32;
-        fn CertFindCertificateInStore(
-            h_cert_store: *mut c_void,
-            dw_cert_encoding_type: u32,
-            dw_find_flags: u32,
-            dw_find_type: u32,
-            pv_find_para: *const c_void,
-            p_prev_cert_context: *const CertContext,
-        ) -> *const CertContext;
         fn CertGetNameStringW(
             p_cert_context: *const CertContext,
             dw_type: u32,
@@ -166,8 +149,6 @@ mod win_impl {
             psz: *mut u16,
             csz: u32,
         ) -> u32;
-        fn CertFreeCertificateContext(p_cert_context: *const CertContext) -> i32;
-        fn CertCloseStore(h_cert_store: *mut c_void, dw_flags: u32) -> i32;
     }
 
     pub fn verify_microsoft_authenticode(file_path: &str) -> Result<String, String> {
@@ -202,7 +183,7 @@ mod win_impl {
             dw_state_action: WTD_STATEACTION_VERIFY,
             h_wvt_state_data: null_mut(),
             pwsz_url_reference: null_mut(),
-            dw_prov_flags: 0,
+            dw_prov_flags: WTD_CACHE_ONLY_URL_RETRIEVAL,
             dw_ui_context: 0,
             p_signature_settings: null_mut(),
         };
@@ -216,6 +197,78 @@ mod win_impl {
             )
         };
 
+        // Inspect the exact leaf certificate from WinVerifyTrust's validated state BEFORE closing state:
+        let inspect_result = if status != 0 {
+            Err(format!(
+                "WinVerifyTrust rejected PE signature (0x{:08x}).",
+                status as u32
+            ))
+        } else {
+            (|| -> Result<String, String> {
+                let prov_data = unsafe { WTHelperProvDataFromStateData(trust_data.h_wvt_state_data) };
+                if prov_data.is_null() {
+                    return Err("WinVerifyTrust state returned null provider data.".to_string());
+                }
+                let prov_signer = unsafe { WTHelperGetProvSignerFromChain(prov_data, 0, 0, 0) };
+                if prov_signer.is_null() {
+                    return Err("WinVerifyTrust state returned null signer chain.".to_string());
+                }
+                let prov_cert = unsafe { WTHelperGetProvCertFromChain(prov_signer, 0) };
+                if prov_cert.is_null() {
+                    return Err("WinVerifyTrust signer chain has no leaf certificate.".to_string());
+                }
+                let cert_ctx = unsafe { (*prov_cert).p_cert };
+                if cert_ctx.is_null() {
+                    return Err("Leaf certificate context in verified chain is null.".to_string());
+                }
+
+                let mut cn_buf = [0u16; 256];
+                let cn_len = unsafe {
+                    CertGetNameStringW(
+                        cert_ctx,
+                        CERT_NAME_SIMPLE_DISPLAY_TYPE,
+                        0,
+                        null(),
+                        cn_buf.as_mut_ptr(),
+                        cn_buf.len() as u32,
+                    )
+                };
+                let simple_cn = if cn_len > 1 {
+                    String::from_utf16_lossy(&cn_buf[..(cn_len as usize - 1)])
+                } else {
+                    String::new()
+                };
+
+                let mut dn_buf = [0u16; 512];
+                let cert_info_ref = unsafe { &*((*cert_ctx).p_cert_info) };
+                let dn_len = unsafe {
+                    CertNameToStrW(
+                        X509_ASN_ENCODING,
+                        &cert_info_ref.subject,
+                        X500_NAME_STR,
+                        dn_buf.as_mut_ptr(),
+                        dn_buf.len() as u32,
+                    )
+                };
+                let subject_dn = if dn_len > 1 {
+                    String::from_utf16_lossy(&dn_buf[..(dn_len as usize - 1)])
+                } else {
+                    simple_cn.clone()
+                };
+
+                if !simple_cn.eq_ignore_ascii_case("Microsoft Corporation")
+                    || !subject_dn.contains("Microsoft Corporation")
+                {
+                    return Err(format!(
+                        "Verified signer certificate '{}' ({}) is not Microsoft Corporation.",
+                        simple_cn, subject_dn
+                    ));
+                }
+
+                Ok(subject_dn)
+            })()
+        };
+
         trust_data.dw_state_action = WTD_STATEACTION_CLOSE;
         unsafe {
             let _ = WinVerifyTrust(
@@ -225,151 +278,7 @@ mod win_impl {
             );
         }
 
-        if status != 0 {
-            return Err(format!(
-                "WinVerifyTrust rejected PE signature (0x{:08x}).",
-                status as u32
-            ));
-        }
-
-        let mut cert_store: *mut c_void = null_mut();
-        let mut crypt_msg: *mut c_void = null_mut();
-        let ok = unsafe {
-            CryptQueryObject(
-                CERT_QUERY_OBJECT_FILE,
-                wide_path.as_ptr() as *const c_void,
-                CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED_EMBED,
-                CERT_QUERY_FORMAT_FLAG_BINARY,
-                0,
-                null_mut(),
-                null_mut(),
-                null_mut(),
-                &mut cert_store,
-                &mut crypt_msg,
-                null_mut(),
-            )
-        };
-        if ok == 0 || cert_store.is_null() || crypt_msg.is_null() {
-            unsafe {
-                if !crypt_msg.is_null() {
-                    let _ = CryptMsgClose(crypt_msg);
-                }
-                if !cert_store.is_null() {
-                    let _ = CertCloseStore(cert_store, 0);
-                }
-            }
-            return Err("Could not query embedded PKCS#7 Authenticode signer certificate.".to_string());
-        }
-
-        struct StoreGuard(*mut c_void, *mut c_void);
-        impl Drop for StoreGuard {
-            fn drop(&mut self) {
-                unsafe {
-                    if !self.1.is_null() {
-                        let _ = CryptMsgClose(self.1);
-                    }
-                    if !self.0.is_null() {
-                        let _ = CertCloseStore(self.0, 0);
-                    }
-                }
-            }
-        }
-        let _guard = StoreGuard(cert_store, crypt_msg);
-
-        let mut signer_len: u32 = 0;
-        let size_ok = unsafe {
-            CryptMsgGetParam(
-                crypt_msg,
-                CMSG_SIGNER_CERT_INFO_PARAM,
-                0,
-                null_mut(),
-                &mut signer_len,
-            )
-        };
-        if size_ok == 0 || signer_len == 0 || signer_len > 65536 {
-            return Err("Could not read PKCS#7 signer info size.".to_string());
-        }
-
-        let mut signer_buf = vec![0u8; signer_len as usize];
-        let param_ok = unsafe {
-            CryptMsgGetParam(
-                crypt_msg,
-                CMSG_SIGNER_CERT_INFO_PARAM,
-                0,
-                signer_buf.as_mut_ptr() as *mut c_void,
-                &mut signer_len,
-            )
-        };
-        if param_ok == 0 {
-            return Err("Could not extract PKCS#7 signer info.".to_string());
-        }
-
-        let cert_ctx = unsafe {
-            CertFindCertificateInStore(
-                cert_store,
-                X509_ASN_ENCODING | PKCS_7_ASN_ENCODING,
-                0,
-                CERT_FIND_SUBJECT_CERT,
-                signer_buf.as_ptr() as *const c_void,
-                null(),
-            )
-        };
-        if cert_ctx.is_null() {
-            return Err("Signer certificate not found in PKCS#7 store.".to_string());
-        }
-
-        struct CertGuard(*const CertContext);
-        impl Drop for CertGuard {
-            fn drop(&mut self) {
-                unsafe {
-                    let _ = CertFreeCertificateContext(self.0);
-                }
-            }
-        }
-        let _cert_guard = CertGuard(cert_ctx);
-
-        let mut cn_buf = [0u16; 256];
-        let cn_len = unsafe {
-            CertGetNameStringW(
-                cert_ctx,
-                CERT_NAME_SIMPLE_DISPLAY_TYPE,
-                0,
-                null(),
-                cn_buf.as_mut_ptr(),
-                cn_buf.len() as u32,
-            )
-        };
-        let simple_cn = if cn_len > 1 {
-            String::from_utf16_lossy(&cn_buf[..(cn_len as usize - 1)])
-        } else {
-            String::new()
-        };
-
-        let mut dn_buf = [0u16; 512];
-        let cert_info_ref = unsafe { &*((*cert_ctx).p_cert_info) };
-        let dn_len = unsafe {
-            CertNameToStrW(
-                X509_ASN_ENCODING,
-                &cert_info_ref.subject,
-                X500_NAME_STR,
-                dn_buf.as_mut_ptr(),
-                dn_buf.len() as u32,
-            )
-        };
-        let subject_dn = if dn_len > 1 {
-            String::from_utf16_lossy(&dn_buf[..(dn_len as usize - 1)])
-        } else {
-            simple_cn.clone()
-        };
-
-        if !simple_cn.eq_ignore_ascii_case("Microsoft Corporation") {
-            return Err(format!(
-                "Signer certificate CN '{}' is not 'Microsoft Corporation'.",
-                simple_cn
-            ));
-        }
-
-        Ok(subject_dn)
+        inspect_result
     }
 }
 
@@ -402,7 +311,7 @@ pub fn verify_file_signature(path: &str) -> Result<String, String> {
             return Err("macOS codesign verification failed.".to_string());
         }
         let info = Command::new("/usr/bin/codesign")
-            .args(["-dv", path])
+            .args(["-dvv", path])
             .output()
             .map_err(|e| format!("Failed to inspect codesign info: {e}"))?;
         let combined = format!(
@@ -410,18 +319,38 @@ pub fn verify_file_signature(path: &str) -> Result<String, String> {
             String::from_utf8_lossy(&info.stdout),
             String::from_utf8_lossy(&info.stderr)
         );
-        if !combined.contains("TeamIdentifier=UBF8T346G9") {
-            return Err("Binary is not signed by Microsoft Apple TeamIdentifier UBF8T346G9.".to_string());
+        let has_team = combined.lines().any(|l| l.trim() == "TeamIdentifier=UBF8T346G9");
+        let has_authority = combined
+            .lines()
+            .any(|l| l.trim().starts_with("Authority=Developer ID Application: Microsoft Corporation"));
+        if !has_team || !has_authority {
+            return Err("Binary is not signed by Microsoft Apple Developer ID (UBF8T346G9).".to_string());
         }
         Ok("TeamIdentifier=UBF8T346G9 (Microsoft Corporation)".to_string())
     }
     #[cfg(not(any(windows, target_os = "macos")))]
     {
-        let bytes = std::fs::read(path).map_err(|e| format!("Cannot read binary: {e}"))?;
-        if bytes.len() < 4 || &bytes[0..4] != b"\x7fELF" {
+        use std::io::Read;
+        let mut f = std::fs::File::open(path).map_err(|e| format!("Cannot open binary: {e}"))?;
+        let mut magic = [0u8; 4];
+        f.read_exact(&mut magic)
+            .map_err(|_| "Not a valid Linux ELF executable.".to_string())?;
+        if &magic != b"\x7fELF" {
             return Err("Not a valid Linux ELF executable.".to_string());
         }
-        Ok("ELF-verified".to_string())
+        let pinned = std::env::var("TC_TRUSTED_DEVTUNNEL_SHA256").unwrap_or_default();
+        if pinned.len() != 64 || !pinned.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(
+                "Linux ELF binaries lack embedded OS Authenticode signatures; install `devtunnel` via system package manager or set TC_TRUSTED_DEVTUNNEL_SHA256."
+                    .to_string(),
+            );
+        }
+        let bytes = std::fs::read(path).map_err(|e| format!("Cannot read binary: {e}"))?;
+        let actual = crate::os_hash::sha256_hex(&bytes);
+        if !actual.eq_ignore_ascii_case(&pinned) {
+            return Err("Downloaded Linux devtunnel binary SHA-256 did not match pinned TC_TRUSTED_DEVTUNNEL_SHA256.".to_string());
+        }
+        Ok(format!("ELF-SHA256:{actual}"))
     }
 }
 

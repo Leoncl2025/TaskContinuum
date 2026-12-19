@@ -2,7 +2,7 @@ use std::cmp::Reverse;
 use std::collections::{BinaryHeap, BTreeMap, HashMap, HashSet};
 
 use crate::crypto::verify_ed25519_base64;
-use crate::json::{canonical_json, JsonValue, MAX_SAFE_INT};
+use crate::json::{canonical_json, JsonValue};
 
 #[derive(Debug, Clone)]
 pub struct DagNodeSummary {
@@ -245,12 +245,14 @@ impl SignedMeshAlias {
     }
 }
 
+const MAX_ALIAS_VERSION: i64 = 1_000_000_000;
+
 pub fn verify_signed_alias(
     entry: &SignedMeshAlias,
     blocked: &HashSet<&str>,
     pinned_keys: &HashMap<String, String>,
 ) -> Result<(), String> {
-    if entry.version <= 0 || entry.version > MAX_SAFE_INT {
+    if entry.version <= 0 || entry.version > MAX_ALIAS_VERSION {
         return Err("Invalid alias Lamport version.".to_string());
     }
     if entry.device_id.is_empty() || entry.actor_id.is_empty() || entry.updated_at.is_empty() {
@@ -259,15 +261,16 @@ pub fn verify_signed_alias(
     if blocked.contains(entry.actor_id.as_str()) {
         return Err("Alias signer is locally revoked.".to_string());
     }
-    if let Some(pinned) = pinned_keys.get(&entry.actor_id) {
-        if pinned != &entry.actor_public_key {
-            return Err("Alias signer public key does not match local pin.".to_string());
-        }
+    let Some(pinned) = pinned_keys.get(&entry.actor_id) else {
+        return Err("Alias signer is not a pinned mesh peer.".to_string());
+    };
+    if pinned != &entry.actor_public_key {
+        return Err("Alias signer public key does not match local pin.".to_string());
     }
     if let Some(ref text) = entry.alias {
         let trimmed = text.trim();
-        if trimmed.is_empty() || trimmed != text || text.chars().count() > 64 {
-            return Err("Alias text must be trimmed, non-empty, and <= 64 chars.".to_string());
+        if trimmed.is_empty() || trimmed != text || text.encode_utf16().count() > 64 {
+            return Err("Alias text must be trimmed, non-empty, and <= 64 UTF-16 code units.".to_string());
         }
         if text.chars().any(|c| c.is_control() || c == '\u{2028}' || c == '\u{2029}') {
             return Err("Alias contains invalid control characters.".to_string());

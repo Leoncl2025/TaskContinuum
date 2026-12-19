@@ -17,8 +17,10 @@
     "start": "electron-vite preview",
     "typecheck": "tsc --noEmit -p tsconfig.node.json && tsc --noEmit -p tsconfig.web.json && tsc --noEmit -p tsconfig.test.json",
     "lint": "eslint . --max-warnings 0",
+    "pretest": "npm run build:sidecar",
     "test": "vitest run",
     "test:watch": "vitest",
+    "test:sidecar": "node scripts/build-sidecar.mjs --test",
     "icon:generate": "node scripts/generate-icon.mjs",
     "task-documents": "node scripts/task-documents.mjs",
     "build:sidecar": "node scripts/build-sidecar.mjs",
@@ -27,7 +29,7 @@
     "dist:win": "npm run build && electron-builder --win --x64 --publish never",
     "test:e2e": "npm run build && playwright test",
     "test:packaged": "playwright test --config playwright.packaged.config.ts",
-    "check": "npm run lint && npm run test && npm run build"
+    "check": "npm run lint && npm run test:sidecar && npm run test && npm run build"
   },
   "dependencies": {
     "@microsoft/agent-host-protocol": "1.1.0",

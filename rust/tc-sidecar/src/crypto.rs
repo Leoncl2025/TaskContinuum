@@ -124,6 +124,12 @@ fn verify_single_record(
     let obj = record
         .as_object()
         .ok_or_else(|| ("invalid-record".to_string(), "Record must be an object.".to_string()))?;
+    if obj.len() != 10 {
+        return Err((
+            "invalid-record".to_string(),
+            "Record must contain exact 10 top-level fields.".to_string(),
+        ));
+    }
 
     let ws_id = obj
         .get("workspaceId")
@@ -201,6 +207,45 @@ fn verify_single_record(
         .get("keyId")
         .and_then(JsonValue::as_str)
         .ok_or_else(|| ("invalid-record".to_string(), "Missing actor.keyId.".to_string()))?;
+
+    let kind_str = obj
+        .get("kind")
+        .and_then(JsonValue::as_str)
+        .ok_or_else(|| ("invalid-record".to_string(), "Missing kind.".to_string()))?;
+    let payload_obj = obj
+        .get("payload")
+        .and_then(JsonValue::as_object)
+        .ok_or_else(|| ("invalid-record".to_string(), "Missing payload object.".to_string()))?;
+
+    // Enforce actor-to-payload ownership invariants matching `records.ts::verifyRecord`:
+    match kind_str {
+        "device" => {
+            if payload_obj.get("deviceId").and_then(JsonValue::as_str) != Some(actor_device_id) {
+                return Err((
+                    "wrong-actor".to_string(),
+                    "Device record must be signed by its own deviceId.".to_string(),
+                ));
+            }
+        }
+        "invitation" => {
+            if payload_obj.get("issuerId").and_then(JsonValue::as_str) != Some(actor_device_id) {
+                return Err((
+                    "wrong-actor".to_string(),
+                    "Invitation record must be signed by its issuerId.".to_string(),
+                ));
+            }
+        }
+        "setting"
+            if payload_obj.get("scope").and_then(JsonValue::as_str) == Some("device")
+                && payload_obj.get("deviceId").and_then(JsonValue::as_str) != Some(actor_device_id) =>
+        {
+            return Err((
+                "wrong-actor".to_string(),
+                "Device-scoped setting must be signed by its own deviceId.".to_string(),
+            ));
+        }
+        _ => {}
+    }
 
     let composite = format!("{actor_device_id}:{actor_key_id}");
     let mut candidate_pub = trusted_keys

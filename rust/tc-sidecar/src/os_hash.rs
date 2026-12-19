@@ -75,42 +75,115 @@ mod imp {
 
 #[cfg(target_os = "macos")]
 mod imp {
+    use std::ffi::c_void;
+
+    #[repr(C)]
+    struct CcSha256Ctx {
+        count: [u32; 2],
+        hash: [u32; 8],
+        wbuf: [u32; 16],
+    }
+
+    #[repr(C)]
+    struct CcSha512Ctx {
+        count: [u64; 2],
+        hash: [u64; 8],
+        wbuf: [u64; 16],
+    }
+
     #[link(name = "System")]
     extern "C" {
-        fn CC_SHA256(data: *const u8, len: u32, md: *mut u8) -> *mut u8;
-        fn CC_SHA512(data: *const u8, len: u32, md: *mut u8) -> *mut u8;
+        fn CC_SHA256_Init(c: *mut CcSha256Ctx) -> i32;
+        fn CC_SHA256_Update(c: *mut CcSha256Ctx, data: *const c_void, len: u32) -> i32;
+        fn CC_SHA256_Final(md: *mut u8, c: *mut CcSha256Ctx) -> i32;
+        fn CC_SHA512_Init(c: *mut CcSha512Ctx) -> i32;
+        fn CC_SHA512_Update(c: *mut CcSha512Ctx, data: *const c_void, len: u32) -> i32;
+        fn CC_SHA512_Final(md: *mut u8, c: *mut CcSha512Ctx) -> i32;
     }
 
     pub fn sha256(data: &[u8]) -> [u8; 32] {
+        let mut ctx = CcSha256Ctx { count: [0; 2], hash: [0; 8], wbuf: [0; 16] };
         let mut out = [0u8; 32];
-        unsafe { CC_SHA256(data.as_ptr(), data.len() as u32, out.as_mut_ptr()) };
+        unsafe {
+            let _ = CC_SHA256_Init(&mut ctx);
+            for chunk in data.chunks(u32::MAX as usize) {
+                let _ = CC_SHA256_Update(&mut ctx, chunk.as_ptr() as *const c_void, chunk.len() as u32);
+            }
+            let _ = CC_SHA256_Final(out.as_mut_ptr(), &mut ctx);
+        }
         out
     }
 
     pub fn sha512(data: &[u8]) -> [u8; 64] {
+        let mut ctx = CcSha512Ctx { count: [0; 2], hash: [0; 8], wbuf: [0; 16] };
         let mut out = [0u8; 64];
-        unsafe { CC_SHA512(data.as_ptr(), data.len() as u32, out.as_mut_ptr()) };
+        unsafe {
+            let _ = CC_SHA512_Init(&mut ctx);
+            for chunk in data.chunks(u32::MAX as usize) {
+                let _ = CC_SHA512_Update(&mut ctx, chunk.as_ptr() as *const c_void, chunk.len() as u32);
+            }
+            let _ = CC_SHA512_Final(out.as_mut_ptr(), &mut ctx);
+        }
         out
     }
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
 mod imp {
-    #[link(name = "crypto")]
+    use std::ffi::c_void;
+    use std::sync::OnceLock;
+
+    const RTLD_LAZY: i32 = 1;
+
+    #[link(name = "dl")]
     extern "C" {
-        fn SHA256(d: *const u8, n: usize, md: *mut u8) -> *mut u8;
-        fn SHA512(d: *const u8, n: usize, md: *mut u8) -> *mut u8;
+        fn dlopen(filename: *const u8, flags: i32) -> *mut c_void;
+        fn dlsym(handle: *mut c_void, symbol: *const u8) -> *mut c_void;
+    }
+
+    type HashFn = unsafe extern "C" fn(*const u8, usize, *mut u8) -> *mut u8;
+
+    struct CryptoSyms {
+        sha256: HashFn,
+        sha512: HashFn,
+    }
+
+    fn load_syms() -> &'static CryptoSyms {
+        static SYMS: OnceLock<CryptoSyms> = OnceLock::new();
+        SYMS.get_or_init(|| {
+            for candidate in [
+                b"libcrypto.so.3\0".as_slice(),
+                b"libcrypto.so.1.1\0".as_slice(),
+                b"libcrypto.so\0".as_slice(),
+            ] {
+                let handle = unsafe { dlopen(candidate.as_ptr(), RTLD_LAZY) };
+                if handle.is_null() {
+                    continue;
+                }
+                let s256 = unsafe { dlsym(handle, b"SHA256\0".as_ptr()) };
+                let s512 = unsafe { dlsym(handle, b"SHA512\0".as_ptr()) };
+                if !s256.is_null() && !s512.is_null() {
+                    return CryptoSyms {
+                        sha256: unsafe { std::mem::transmute::<*mut c_void, HashFn>(s256) },
+                        sha512: unsafe { std::mem::transmute::<*mut c_void, HashFn>(s512) },
+                    };
+                }
+            }
+            panic!("OpenSSL libcrypto (libcrypto.so.3 / libcrypto.so.1.1) unavailable on system");
+        })
     }
 
     pub fn sha256(data: &[u8]) -> [u8; 32] {
         let mut out = [0u8; 32];
-        unsafe { SHA256(data.as_ptr(), data.len(), out.as_mut_ptr()) };
+        let ptr = if data.is_empty() { std::ptr::null() } else { data.as_ptr() };
+        unsafe { (load_syms().sha256)(ptr, data.len(), out.as_mut_ptr()) };
         out
     }
 
     pub fn sha512(data: &[u8]) -> [u8; 64] {
         let mut out = [0u8; 64];
-        unsafe { SHA512(data.as_ptr(), data.len(), out.as_mut_ptr()) };
+        let ptr = if data.is_empty() { std::ptr::null() } else { data.as_ptr() };
+        unsafe { (load_syms().sha512)(ptr, data.len(), out.as_mut_ptr()) };
         out
     }
 }

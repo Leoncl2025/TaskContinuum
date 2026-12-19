@@ -78,6 +78,7 @@ export class RemoteConfigStore implements RepositorySessionLinksBackend {
   private readOnlyPreparing?: Promise<void>
   private readOnlyReleasing?: Promise<void>
   private pendingMutations = 0
+  private activeTransactions = 0
   private verifiedSnapshot?: {
     inputs: string; state: string; snapshot: RemoteConfigSnapshot; from: number
     trustedKey: RecordTrust['trustedKey']; authorize: RecordTrust['authorize']
@@ -134,6 +135,7 @@ export class RemoteConfigStore implements RepositorySessionLinksBackend {
   }
   private async transaction<T>(action: (state: StoreState, recovered: RemoteRecord[]) => Promise<TransactionResult<T>>, mutates = true): Promise<T> {
     // Read-only queue churn is not an authority change.
+    this.activeTransactions++
     if (mutates) { this.generation++; this.pendingMutations++ }
     const previous = this.pending
     let readOnlyReady: (() => void) | undefined
@@ -186,6 +188,7 @@ export class RemoteConfigStore implements RepositorySessionLinksBackend {
         if (this.readOnlyPreparing === preparing) this.readOnlyPreparing = undefined
         readOnlyReady?.()
         if (mutates) this.pendingMutations--
+        this.activeTransactions--
       })
     this.pending = operation.then(() => undefined, () => undefined)
     const result = await operation
@@ -303,8 +306,15 @@ export class RemoteConfigStore implements RepositorySessionLinksBackend {
     if (!this.options.trust.authorizationVersion) return this.read()
     for (let attempt = 0; attempt < 3; attempt++) {
       this.authorizing ??= this.authorizationSnapshot().finally(() => { this.authorizing = undefined })
-      const result = await this.authorizing
-      if (!this.closed && result.generation === this.generation) return structuredClone(result.snapshot)
+      try {
+        const result = await this.authorizing
+        if (!this.closed && result.generation === this.generation) return structuredClone(result.snapshot)
+      } catch (error) {
+        if (error instanceof RemoteConfigError && error.code === 'store-busy' && this.activeTransactions > 0) {
+          return this.read()
+        }
+        throw error
+      }
     }
     // Active synchronization may keep invalidating reuse. Preserve the original verified read in that case.
     return this.read()
@@ -503,7 +513,13 @@ export class RemoteConfigStore implements RepositorySessionLinksBackend {
    * Atomically promotes pending local outbox records into `recordsRoot` under the store transaction lock
    * in Gitless distributed mode, validating causal resolution and invalidating authorization caches.
    */
-  promotePendingToCanonical(): Promise<{ promoted: RemoteRecord[]; snapshot: RemoteConfigSnapshot }> {
+  async promotePendingToCanonical(): Promise<{ promoted: RemoteRecord[]; snapshot: RemoteConfigSnapshot }> {
+    if (this.options.autoPromoteCanonical) {
+      const outbox = await readRecords(this.options.outboxRoot).catch(() => [])
+      if (!outbox.length) {
+        return { promoted: [], snapshot: await this.read() }
+      }
+    }
     return this.transaction(async (state, recovered) => {
       const { canonical, outbox } = await this.sources(state)
       const pending = this.pendingRecords({ canonical, outbox })

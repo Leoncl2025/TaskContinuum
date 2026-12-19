@@ -3,6 +3,7 @@ import { access } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import type { Readable, Writable } from 'node:stream'
 import { z } from 'zod'
+import { machineAliasSchema } from '../remoteConfig/machineAlias'
 
 const MAX_RESPONSE_LINE_BYTES = 4 * 1024 * 1024
 const MAX_PENDING_CALLS = 128
@@ -35,10 +36,12 @@ const planDeltaResultSchema = z.object({
   total_missing: z.number().int().nonnegative(),
 })
 
+export const MAX_ALIAS_LAMPORT_VERSION = 1_000_000_000
+
 export const signedMeshAliasSchema = z.object({
   deviceId: z.uuid(),
-  alias: z.string().min(1).max(64).nullable(),
-  version: z.number().int().positive(),
+  alias: machineAliasSchema.nullable(),
+  version: z.number().int().min(1).max(MAX_ALIAS_LAMPORT_VERSION),
   updatedAt: z.iso.datetime(),
   actorId: z.uuid(),
   actorPublicKey: z.string().min(20).max(120),
@@ -49,7 +52,7 @@ export type SignedMeshAlias = z.infer<typeof signedMeshAliasSchema>
 
 const reconcileAliasesResultSchema = z.object({
   entries: z.record(z.uuid(), signedMeshAliasSchema),
-  activeAliases: z.record(z.uuid(), z.string()),
+  activeAliases: z.record(z.uuid(), machineAliasSchema),
   changed: z.boolean(),
 })
 
@@ -61,16 +64,27 @@ export interface DagNodeSummary {
 
 export async function resolveRustSidecarBinary(explicitPath?: string): Promise<string> {
   const exeName = process.platform === 'win32' ? 'tc-sidecar.exe' : 'tc-sidecar'
-  const candidates: string[] = []
-  if (explicitPath) candidates.push(explicitPath)
+  if (explicitPath) {
+    await access(explicitPath)
+    return explicitPath
+  }
   const resourcesPath = (process as NodeJS.Process & { resourcesPath?: string }).resourcesPath
+  const isPackagedAsar = Boolean(resourcesPath && __dirname.replaceAll('\\', '/').includes('/app.asar'))
+  if (isPackagedAsar && resourcesPath) {
+    const packagedCandidate = join(resourcesPath, 'sidecar', exeName)
+    await access(packagedCandidate)
+    return packagedCandidate
+  }
+  const candidates: string[] = []
   if (resourcesPath) {
     candidates.push(join(resourcesPath, 'sidecar', exeName))
   }
+  // Anchor strictly to `__dirname` (never untrusted `process.cwd()`):
   candidates.push(
     join(__dirname, '..', 'sidecar', exeName),
-    resolve(process.cwd(), 'out', 'sidecar', exeName),
-    resolve(process.cwd(), 'rust', 'tc-sidecar', 'target', 'release', exeName),
+    resolve(__dirname, '..', '..', 'out', 'sidecar', exeName),
+    resolve(__dirname, '..', '..', '..', 'out', 'sidecar', exeName),
+    resolve(__dirname, '..', '..', '..', 'rust', 'tc-sidecar', 'target', 'release', exeName),
   )
   for (const file of candidates) {
     try {
@@ -196,9 +210,13 @@ export class RustKernelClient {
       return
     }
     if (typeof parsed.id !== 'number') return
-    const waiter = this.pending.get(parsed.id)
+    let targetId = parsed.id
+    if (targetId === 0 && parsed.error && this.pending.size === 1) {
+      targetId = this.pending.keys().next().value!
+    }
+    const waiter = this.pending.get(targetId)
     if (!waiter) return
-    this.pending.delete(parsed.id)
+    this.pending.delete(targetId)
     waiter.cleanup()
     if (parsed.error) {
       waiter.reject(new Error(parsed.error.message ?? 'Rust sidecar RPC error.'))
@@ -214,8 +232,14 @@ export class RustKernelClient {
     }
     const proc = await this.ensureProcess()
     signal.throwIfAborted()
+    if (this.pending.size >= MAX_PENDING_CALLS) {
+      throw new Error('Rust sidecar request queue is full.')
+    }
     const id = this.nextId++
     const frame = `${JSON.stringify({ id, method, params })}\n`
+    if (Buffer.byteLength(frame, 'utf8') > MAX_RESPONSE_LINE_BYTES) {
+      throw new Error('Rust sidecar request frame exceeds 4 MiB limit.')
+    }
 
     return new Promise<unknown>((resolveCall, rejectCall) => {
       const onAbort = () => {

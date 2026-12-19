@@ -339,19 +339,68 @@ describe('Rust Execution Kernel Sidecar (tc-sidecar)', () => {
 
     const v1Set = signAlias('DevBox-GPU', 1, '2026-04-17T01:00:00.000Z')
     const v2Tombstone = signAlias(null, 2, '2026-04-17T01:01:00.000Z')
+    const pinnedKeys = { [actorId]: clientPair.publicKey }
+
+    // Unpinned unknown actor MUST be rejected even with a higher Lamport version:
+    const unpinnedKeys = new DeviceSshKeys(join(dir, 'unpinned'), protector)
+    const roguePair = await unpinnedKeys.get('client')
+    const rogueParsed = ssh2.utils.parseKey(roguePair.privateKey)
+    if (rogueParsed instanceof Error || Array.isArray(rogueParsed)) throw new Error('Rogue key parse failed')
+    const rogueActor = randomUUID()
+    const rogueBytes = Buffer.from(
+      `TaskCon.MeshAlias.v1\n${canonicalJson({
+        actorId: rogueActor,
+        alias: 'Spoofed-Host',
+        deviceId: targetDevice,
+        updatedAt: '2026-04-17T02:00:00.000Z',
+        version: 999,
+      })}`,
+      'utf8',
+    )
+    const rogueSig = rogueParsed.sign(rogueBytes)
+    if (rogueSig instanceof Error) throw rogueSig
+    const rogueEntry: SignedMeshAlias = {
+      deviceId: targetDevice,
+      alias: 'Spoofed-Host',
+      version: 999,
+      updatedAt: '2026-04-17T02:00:00.000Z',
+      actorId: rogueActor,
+      actorPublicKey: roguePair.publicKey,
+      signature: rogueSig.toString('base64'),
+    }
 
     const forward = await kernel.reconcileSignedAliases({
       local: { [targetDevice]: v1Set },
       incoming: { [targetDevice]: v2Tombstone },
+      pinnedKeys,
     })
     const reverse = await kernel.reconcileSignedAliases({
       local: { [targetDevice]: v2Tombstone },
       incoming: { [targetDevice]: v1Set },
+      pinnedKeys,
+    })
+    const withRogue = await kernel.reconcileSignedAliases({
+      local: { [targetDevice]: v1Set },
+      incoming: { [targetDevice]: rogueEntry },
+      pinnedKeys,
     })
     expect(forward.activeAliases).toEqual({})
     expect(reverse.activeAliases).toEqual({})
     expect(forward.entries[targetDevice]?.version).toBe(2)
     expect(reverse.entries[targetDevice]?.version).toBe(2)
+    // Rogue unpinned actor was rejected; v1Set remains intact:
+    expect(withRogue.activeAliases).toEqual({ [targetDevice]: 'DevBox-GPU' })
+
+    // 4. Depth-24 canonical_json parity & immediate request-id error echo (zero 15s hang):
+    let nested24: unknown = 'leaf'
+    for (let d = 0; d < 24; d++) nested24 = [nested24]
+    const depth24Res = await kernel.call('crypto.canonical_sha256', nested24) as { canonical: string }
+    expect(depth24Res.canonical).toBe(canonicalJson(nested24))
+
+    const nested25 = [nested24]
+    const errStart = performance.now()
+    await expect(kernel.call('crypto.canonical_sha256', nested25)).rejects.toThrow()
+    expect(performance.now() - errStart).toBeLessThan(1000)
   })
 
   it('terminates tc-sidecar automatically via parent-pid watchdog when parent process dies abruptly', async () => {
@@ -504,8 +553,94 @@ describe('Gitless distributed consistency guarantees', () => {
       chainRecords.push(rec)
       parents = [rec.operationId]
     }
-    // Persist the 540-link causal chain into workspaceA's canonical records-cache via Peer A's store ingestion:
-    // Re-create workspaceA fresh with the 540-link chain pre-seeded in `.taskcontinuum/records/v1` so enrollment caches it cleanly:
+    // Also include a 3-node transitive causal chain (`Peer C` self-signed device + binding -> `Peer A` child binding)
+    // so `Peer B` (who has never directly discovered `Peer C`) must admit `Peer C` from the batch without stripping `B_C_1`:
+    const peerCId = randomUUID()
+    const peerCKeys = new DeviceSshKeys(join(root, 'userdata-C-offline'), protector)
+    const [clientPairC, hostPairC] = await Promise.all([peerCKeys.get('client'), peerCKeys.get('host')])
+    const parsedKeyC = ssh2.utils.parseKey(clientPairC.privateKey)
+    if (parsedKeyC instanceof Error || Array.isArray(parsedKeyC)) throw new Error('Failed to parse key C')
+    const signC = (bytes: Buffer) => {
+      const s = parsedKeyC.sign(bytes)
+      if (s instanceof Error) throw s
+      return s
+    }
+    const actorC = { deviceId: peerCId, keyId: sshFingerprint(clientPairC.publicKey) }
+    const devicePublishC = await createRecord(
+      {
+        workspaceId: descriptorA!.workspaceId,
+        actor: actorC,
+        parents: [],
+        kind: 'device',
+        payload: {
+          action: 'publish',
+          deviceId: peerCId,
+          identity: {
+            username: 'user-C',
+            machineName: 'Machine-C',
+            clientPublicKey: clientPairC.publicKey,
+            hostPublicKey: hostPairC.publicKey,
+            clientKeyId: sshFingerprint(clientPairC.publicKey),
+            hostKeyId: sshFingerprint(hostPairC.publicKey),
+          },
+          routes: [
+            {
+              kind: 'dev-tunnel',
+              tunnelId: 'taskcontinuum-peerc001.usw2',
+              sshPort: 2222,
+              controlPort: 3333,
+            },
+          ],
+        },
+      },
+      signC,
+    )
+    const bindingByC = await createRecord(
+      {
+        workspaceId: descriptorA!.workspaceId,
+        actor: actorC,
+        parents: [],
+        kind: 'binding',
+        payload: {
+          schemaVersion: '2.1',
+          action: 'set',
+          taskId: 'T-0003',
+          targets: [
+            {
+              provider: 'agent-host',
+              sessionId: 'ahp-session:/from-peer-c',
+              chatId: 'ahp-chat:/main',
+              owner: { clientId: peerCId, machineName: 'Machine-C' },
+            },
+          ],
+        },
+      },
+      signC,
+    )
+    const childBindingByA = await createRecord(
+      {
+        workspaceId: descriptorA!.workspaceId,
+        actor: actorA,
+        parents: [bindingByC.operationId],
+        kind: 'binding',
+        payload: {
+          schemaVersion: '2.1',
+          action: 'set',
+          taskId: 'T-0003',
+          targets: [
+            {
+              provider: 'agent-host',
+              sessionId: 'ahp-session:/updated-by-a-after-c',
+              chatId: 'ahp-chat:/main',
+              owner: { clientId: peerA.deviceId, machineName: 'Machine-A' },
+            },
+          ],
+        },
+      },
+      signA,
+    )
+    chainRecords.push(devicePublishC, bindingByC, childBindingByA)
+
     const workspaceDeepA = join(root, 'workspace-deep-A')
     await cp(workspaceA, workspaceDeepA, { recursive: true })
     for (let i = 0; i < chainRecords.length; i += 32) {
@@ -514,14 +649,11 @@ describe('Gitless distributed consistency guarantees', () => {
     await peerA.sync.disable(workspaceA)
     await peerA.sync.enable(workspaceDeepA)
 
-    // Bring both peers online over Dev Tunnel mesh AND perform concurrent live writes during multi-page catch-up!
+    // Bring both peers online and verify ONE-SIDED OUTBOUND PUSH (`peerA.sync.syncNow` ONLY!) replicates all 3 pages to passive Peer B!
     await peerA.tunnels.publish()
     await peerB.tunnels.publish()
 
-    const bgSync = Promise.all([
-      peerA.sync.syncNow(workspaceDeepA),
-      peerB.sync.syncNow(workspaceB),
-    ])
+    const pushOnly = peerA.sync.syncNow(workspaceDeepA)
     await retryCas(async () => {
       const curRev = (await readRepositorySessionLinks(workspaceDeepA)).revision
       await updateRepositoryAgentHostLink(
@@ -538,22 +670,21 @@ describe('Gitless distributed consistency guarantees', () => {
         curRev,
       )
     })
-    await bgSync
+    await pushOnly
+    // One more outbound push from A (still zero `peerB.sync.syncNow`!) to push the live concurrent T-0002 write:
+    await peerA.sync.syncNow(workspaceDeepA)
 
-    // Set a machine alias on Peer A and sync both peers:
+    // Set a machine alias on Peer A and push from Peer A:
     await retryCas(async () => {
       const stA = await readRepositorySessionLinks(workspaceDeepA)
       await peerA.sync.setMachineAlias(workspaceDeepA, peerA.deviceId, 'Alpha-Workstation', stA.revision)
     })
-
-    await peerA.sync.syncNow(workspaceDeepA)
-    await peerB.sync.syncNow(workspaceB)
     await peerA.sync.syncNow(workspaceDeepA)
 
     const convergedA = await peerA.sync.status(workspaceDeepA)
     const convergedB = await peerB.sync.status(workspaceB)
 
-    // Zero blocked errors, identical revisions across >540 deep causal operations!
+    // Zero blocked errors, identical revisions across >285 deep + 3-node transitive causal operations via outbound push alone!
     expect(convergedA.error).toBeUndefined()
     expect(convergedB.error).toBeUndefined()
     expect(convergedB.revision).toBe(convergedA.revision)
@@ -562,6 +693,7 @@ describe('Gitless distributed consistency guarantees', () => {
     const linksOnB = await readRepositorySessionLinks(workspaceB)
     expect(linksOnB.document.bindings['T-0001']?.[0]?.sessionId).toBe('ahp-session:/chain-step-279')
     expect(linksOnB.document.bindings['T-0002']?.[0]?.sessionId).toBe('ahp-session:/live-concurrent-task-2')
+    expect(linksOnB.document.bindings['T-0003']?.[0]?.sessionId).toBe('ahp-session:/updated-by-a-after-c')
 
     // Now clear the alias on Peer B -> creates a signed v2 tombstone!
     await retryCas(async () => {
